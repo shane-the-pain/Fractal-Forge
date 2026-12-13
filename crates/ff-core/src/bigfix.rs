@@ -36,6 +36,17 @@ pub fn frac_limbs_for_log2(log2_step: f64) -> usize {
     ((bits / 64.0).ceil() as usize).max(1)
 }
 
+/// Fraction limbs that hold every digit of the decimal number `text` (such
+/// as `-0.00125` or `1.5e-300`): its decimal places, with guard bits.
+pub fn frac_limbs_for_text(text: &str) -> usize {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.trim().parse::<i64>().unwrap_or(0)),
+        None => (text, 0),
+    };
+    let places = mantissa.split_once('.').map_or(0, |(_, f)| f.len()) as i64 - exponent;
+    frac_limbs_for_log2(-(places.max(0) as f64) * std::f64::consts::LOG2_10)
+}
+
 /// A signed fixed-point number: `limbs` read as one two's complement integer,
 /// divided by `2^(64 × fraction limbs)`.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -343,38 +354,52 @@ impl BigFix {
         Some(out)
     }
 
-    /// Decimal text with at most `digits` fraction digits (truncated, trailing
-    /// zeros dropped).
+    /// Decimal text with at most `digits` fraction digits (rounded to nearest,
+    /// trailing zeros dropped).
     pub fn to_decimal(&self, digits: usize) -> String {
         let negative = self.is_negative();
         let a = self.abs();
         let frac = a.frac_limbs();
-        let mut out = String::new();
-        if negative {
-            out.push('-');
-        }
-        out.push_str(&a.limbs[frac].to_string());
+        let mut int = u128::from(a.limbs[frac]);
         let mut fraction: Vec<u64> = a.limbs[..frac].to_vec();
-        let mut text = String::new();
-        for _ in 0..digits {
-            if fraction.iter().all(|&l| l == 0) {
-                break;
-            }
+        let mut next_digit = || {
             let mut carry: u128 = 0;
             for limb in &mut fraction {
                 let t = u128::from(*limb) * 10 + carry;
                 *limb = t as u64;
                 carry = t >> 64;
             }
-            text.push(char::from(b'0' + carry as u8));
+            carry as u8
+        };
+        let mut text: Vec<u8> = (0..digits).map(|_| next_digit()).collect();
+        // Round half up on the first dropped digit.
+        if next_digit() >= 5 {
+            let mut i = text.len();
+            loop {
+                if i == 0 {
+                    int += 1;
+                    break;
+                }
+                i -= 1;
+                if text[i] == 9 {
+                    text[i] = 0;
+                } else {
+                    text[i] += 1;
+                    break;
+                }
+            }
         }
-        let text = text.trim_end_matches('0');
+        while text.last() == Some(&0) {
+            text.pop();
+        }
+        let mut out = String::new();
+        if negative && (int != 0 || !text.is_empty()) {
+            out.push('-');
+        }
+        out.push_str(&int.to_string());
         if !text.is_empty() {
             out.push('.');
-            out.push_str(text);
-        }
-        if out == "-0" {
-            out = "0".into();
+            out.extend(text.iter().map(|&d| char::from(b'0' + d)));
         }
         out
     }
@@ -519,6 +544,31 @@ impl BigComplex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_text_is_rounded() {
+        let x = BigFix::parse(&format!("0.{}6", "0".repeat(300)), 17).unwrap();
+        assert_eq!(x.to_decimal(301), format!("0.{}6", "0".repeat(300)));
+        assert_eq!(BigFix::parse("0.96", 2).unwrap().to_decimal(1), "1");
+        assert_eq!(BigFix::parse("-1.25", 2).unwrap().to_decimal(1), "-1.3");
+        assert_eq!(BigFix::parse("-0.004", 2).unwrap().to_decimal(2), "0");
+        assert_eq!(BigFix::parse("2.5", 1).unwrap().to_decimal(3), "2.5");
+    }
+
+    #[test]
+    fn limbs_hold_every_decimal_place() {
+        assert_eq!(frac_limbs_for_text("0.5"), 2);
+        let deep = format!("0.{}6", "0".repeat(300));
+        let limbs = frac_limbs_for_text(&deep);
+        assert_eq!(
+            limbs,
+            ((301.0 * std::f64::consts::LOG2_10 + 64.0) / 64.0_f64).ceil() as usize
+        );
+        assert_eq!(frac_limbs_for_text("6e-301"), limbs);
+        assert_eq!(frac_limbs_for_text("1.5e3"), 1);
+        let x = BigFix::parse(&deep, limbs).unwrap();
+        assert!((x.to_floatexp().log2() - 6e-301_f64.log2()).abs() < 1e-9);
+    }
 
     #[test]
     fn f64_values_round_trip() {

@@ -37,4 +37,4 @@ pub use floatexp::{FeComplex, FloatExp};
 pub use ir::{BailoutTest, Func, Predef, Program, ProgramParams, Symmetry};
 pub use precision::PrecisionMode;
 pub use record::{PixelRecord, RecordFlags};
-pub use view::{Location, PixelMap, View, Viewport, DEFAULT_MAX_ITER};
+pub use view::{Location, PixelMap, View, Viewport, DEFAULT_MAX_ITER, MAX_MAG};

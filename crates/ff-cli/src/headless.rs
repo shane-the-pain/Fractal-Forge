@@ -6,13 +6,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ff_color::{ColorFrame, ColorPass, ColorSettings, Palette};
-use ff_core::bigfix::{frac_limbs_for, BigComplex};
-use ff_core::deep::{DeepFormula, DeepSettings, PerturbOptions};
+use ff_core::bigfix::{self, frac_limbs_for, BigComplex};
+use ff_core::deep::{DeepSettings, PerturbOptions};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
-use ff_core::{
-    FeComplex, InsideTrack, Location, OutsideTrack, PixelMap, PixelRecord, PrecisionMode, View,
-    DEFAULT_MAX_ITER,
-};
+use ff_core::{FeComplex, Location, PixelMap, PixelRecord, PrecisionMode, View, DEFAULT_MAX_ITER};
 use ff_formats::save::{self, SaveState};
 use ff_formula::builtins::{self, BuiltinType};
 use ff_render::{
@@ -239,12 +236,6 @@ impl RenderRequest {
     }
 }
 
-/// Fraction limbs that keep every digit of `text`.
-fn frac_limbs_for_text(text: &str) -> usize {
-    let digits = ff_formats::par::significant_digits(text) as f64;
-    ((digits * std::f64::consts::LOG2_10 + 64.0) / 64.0).ceil() as usize
-}
-
 /// What a deep-zoom render needs (see [`RenderRequest::deep_plan`]).
 #[derive(Clone, Debug)]
 pub struct DeepPlan {
@@ -288,7 +279,9 @@ impl RenderRequest {
         let map = self.location.pixel_map([self.width, self.height]);
         let mut frac = frac_limbs_for(map.pixel_step());
         if let Some([x, y]) = &self.center_text {
-            frac = frac.max(frac_limbs_for_text(x)).max(frac_limbs_for_text(y));
+            frac = frac
+                .max(bigfix::frac_limbs_for_text(x))
+                .max(bigfix::frac_limbs_for_text(y));
             BigComplex::parse(x, y, frac).ok_or_else(|| format!("`{x}/{y}` is not a centre"))
         } else {
             Ok(BigComplex::from_complex(map.center, frac))
@@ -304,29 +297,19 @@ impl RenderRequest {
             return Ok(None);
         }
         let name = self.fractal.builtin.map_or("formula", |t| t.name);
-        let formula = DeepFormula::for_builtin(name).ok_or_else(|| {
-            format!("`{name}` has no deep-zoom mode yet (mandel, julia, mandel4 and julia4 do)")
-        })?;
         let params = self.formula_params();
-        let p = &params.program;
-        if p.inside_track != InsideTrack::FinalZ || p.outside_track != OutsideTrack::FinalZ {
-            return Err(
-                "this inside= or outside= mode follows the whole orbit, which deep zoom does not keep"
-                    .into(),
-            );
-        }
+        let pp = PerturbParams::for_type(
+            name,
+            &params.program,
+            params.map,
+            mode == PrecisionMode::PerturbationFloatExp,
+        )?;
         Ok(Some(DeepPlan {
-            settings: DeepSettings {
-                formula,
-                p1: p.p[0],
-                max_iter: p.effective_max_iter(),
-                bailout: p.bailout,
-                bailout_test: p.bailout_test,
-            },
+            settings: pp.settings,
             center: self.deep_center()?,
-            map: params.map,
+            map: pp.map,
             mode,
-            smooth_degree: p.smooth_degree,
+            smooth_degree: pp.smooth_degree,
         }))
     }
 }

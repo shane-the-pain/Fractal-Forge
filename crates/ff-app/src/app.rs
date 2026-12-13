@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, RichText, Theme};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
 use ff_core::ir::{BailoutTest, Func};
-use ff_core::{Location, PrecisionMode, Viewport};
+use ff_core::{Location, PrecisionMode};
 
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer};
 use crate::colors::ColorTools;
@@ -354,20 +354,11 @@ impl ForgeApp {
             ui.separator();
             ui.label(mono(format!("iter {}", self.doc.max_iter())));
             ui.separator();
-            let viewport = Viewport::new(
-                self.doc.view,
-                self.canvas.size_px[0],
-                self.canvas.size_px[1],
-            );
-            if PrecisionMode::recommended(&viewport) == PrecisionMode::F32 {
-                ui.label(mono("f32".to_owned()))
-                    .on_hover_text("Precision mode. Perturbation for deep zoom arrives in M4.");
-            } else {
-                ui.label(mono("f32 · precision limit".to_owned()).color(theme::colors::ACCENT2))
-                    .on_hover_text(
-                        "f32 cannot resolve this depth: pixels will look blocky. \
-                         Deep zoom with perturbation arrives in milestone M4.",
-                    );
+            match &self.renderer {
+                Some(r) => precision_label(ui, r),
+                None => {
+                    ui.label(mono("f32".to_owned()));
+                }
             }
             ui.separator();
             if let Some(r) = &self.renderer {
@@ -515,6 +506,10 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
+/// Magnification from which the inspector shows the centre as full-precision
+/// text instead of `f64` fields.
+const DEEP_CENTER_MAG: f64 = 1e12;
+
 fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document, colors: &mut ColorTools) {
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Parameters")
@@ -524,22 +519,42 @@ fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document, colors: &mut ColorTools) 
         .default_open(true)
         .show(ui, |ui| {
             let step = 1e-3 / doc.view.mag;
-            let decimals = (doc.view.mag.log10().max(0.0) as usize) + 6;
+            // f64 holds about 17 digits; deeper centres show at full precision.
+            let decimals = ((doc.view.mag.log10().max(0.0) as usize) + 6).min(17);
+            let deep = doc.view.mag >= DEEP_CENTER_MAG;
             egui::Grid::new("location").num_columns(2).show(ui, |ui| {
-                ui.label("Center x");
-                ui.add(
-                    egui::DragValue::new(&mut doc.view.center.re)
-                        .speed(step)
-                        .max_decimals(decimals),
-                );
-                ui.end_row();
-                ui.label("Center y");
-                ui.add(
-                    egui::DragValue::new(&mut doc.view.center.im)
-                        .speed(step)
-                        .max_decimals(decimals),
-                );
-                ui.end_row();
+                if deep {
+                    doc.sync_precise_center();
+                    let digits = doc.view.mag.log10() as usize + 8;
+                    let x = doc.precise_center.re.to_decimal(digits);
+                    let y = doc.precise_center.im.to_decimal(digits);
+                    for (name, value) in [("Center x", x), ("Center y", y)] {
+                        ui.label(name);
+                        let short = if value.len() > 28 {
+                            format!("{}…{}", &value[..14], &value[value.len() - 10..])
+                        } else {
+                            value.clone()
+                        };
+                        ui.label(RichText::new(short).monospace())
+                            .on_hover_text(format!("{value}\n\n{} digits", value.len()));
+                        ui.end_row();
+                    }
+                } else {
+                    ui.label("Center x");
+                    ui.add(
+                        egui::DragValue::new(&mut doc.view.center.re)
+                            .speed(step)
+                            .max_decimals(decimals),
+                    );
+                    ui.end_row();
+                    ui.label("Center y");
+                    ui.add(
+                        egui::DragValue::new(&mut doc.view.center.im)
+                            .speed(step)
+                            .max_decimals(decimals),
+                    );
+                    ui.end_row();
+                }
                 ui.label("Magnification");
                 let mut exponent = doc.view.mag.log10();
                 let changed = ui
@@ -664,6 +679,44 @@ fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
             doc.params.fns = fns;
         }
     }
+}
+
+/// The status-bar label for the arithmetic of the image on screen.
+fn precision_label(ui: &mut egui::Ui, r: &CanvasRenderer) {
+    let mono = |s: String| RichText::new(s).monospace();
+    if let Some(notice) = &r.notice {
+        ui.label(mono("f32 · precision limit".to_owned()).color(theme::colors::ACCENT2))
+            .on_hover_text(notice.as_str());
+        return;
+    }
+    let name = match r.precision {
+        PrecisionMode::F32 | PrecisionMode::CpuBignum => {
+            ui.label(mono("f32".to_owned())).on_hover_text(
+                "Plain f32 iteration. Deeper views switch to perturbation by themselves.",
+            );
+            return;
+        }
+        PrecisionMode::PerturbationF32 => "perturbation",
+        PrecisionMode::PerturbationFloatExp => "floatexp",
+    };
+    let detail = match &r.deep_status {
+        Some(d) if !d.finished => format!(" · {:.0}%", d.progress * 100.0),
+        Some(d) => {
+            let refs = if d.references > 1 {
+                format!(" · {} refs", d.references)
+            } else {
+                String::new()
+            };
+            format!(" · {:.2} s{refs}", d.seconds)
+        }
+        None => String::new(),
+    };
+    ui.label(mono(format!("{name}{detail}")).color(theme::colors::ACCENT2))
+        .on_hover_text(
+            "Deep zoom by perturbation: one reference orbit at full precision on the CPU, \
+             every pixel as a small difference from it on the GPU (f32 differences, or \
+             floatexp ones past about 1e-25 per pixel). Glitched pixels get extra references.",
+        );
 }
 
 #[cfg(test)]

@@ -15,10 +15,11 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use ff_core::bigfix::BigComplex;
 use ff_core::deep::{
-    self, BlaTable, DeepInit, DeepSettings, PerturbOptions, Reference, BLA_EPSILON, GLITCH_LOG2,
+    self, BlaTable, DeepFormula, DeepInit, DeepSettings, PerturbOptions, Reference, BLA_EPSILON,
+    GLITCH_LOG2,
 };
-use ff_core::ir::BailoutTest;
-use ff_core::{FeComplex, PixelMap, PixelRecord, RecordFlags};
+use ff_core::ir::{BailoutTest, ProgramParams};
+use ff_core::{FeComplex, InsideTrack, OutsideTrack, PixelMap, PixelRecord, RecordFlags};
 
 use crate::codegen::{validate, CodegenError, COMMON};
 use crate::readback::map_and_copy;
@@ -63,6 +64,47 @@ pub struct PerturbParams {
     pub options: PerturbOptions,
     /// Floatexp deltas (needed once pixels are below about 1e-30).
     pub floatexp: bool,
+}
+
+impl PerturbParams {
+    /// Settings for the built-in type `type_name` with `program` over `map`,
+    /// the reference at the image centre, or why there are none: only the
+    /// types [`DeepFormula::for_builtin`] knows have a deep mode, and only
+    /// with coloring that needs nothing but the final `z`.
+    pub fn for_type(
+        type_name: &str,
+        program: &ProgramParams,
+        map: PixelMap,
+        floatexp: bool,
+    ) -> Result<Self, String> {
+        let formula = DeepFormula::for_builtin(type_name).ok_or_else(|| {
+            format!(
+                "`{type_name}` has no deep-zoom mode yet (mandel, julia, mandel4 and julia4 do)"
+            )
+        })?;
+        if program.inside_track != InsideTrack::FinalZ
+            || program.outside_track != OutsideTrack::FinalZ
+        {
+            return Err(
+                "this inside= or outside= mode follows the whole orbit, which deep zoom does not keep"
+                    .into(),
+            );
+        }
+        Ok(Self {
+            settings: DeepSettings {
+                formula,
+                p1: program.p[0],
+                max_iter: program.effective_max_iter(),
+                bailout: program.bailout,
+                bailout_test: program.bailout_test,
+            },
+            map,
+            offset: FeComplex::ZERO,
+            smooth_degree: program.smooth_degree,
+            options: PerturbOptions::default(),
+            floatexp,
+        })
+    }
 }
 
 /// Matches `struct Params` in `perturb_params.wgsl`.
@@ -616,8 +658,9 @@ impl PerturbPass {
     }
 }
 
-/// The glitched pixel nearest the centroid of all glitched pixels.
-fn glitch_pick(records: &[PixelRecord], width: u32) -> Option<(u32, u32)> {
+/// The glitched pixel nearest the centroid of all glitched pixels, where
+/// the next reference goes.
+pub fn glitch_pick(records: &[PixelRecord], width: u32) -> Option<(u32, u32)> {
     let glitched: Vec<(u32, u32)> = records
         .iter()
         .enumerate()
