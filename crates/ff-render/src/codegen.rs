@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 
 use ff_core::ir::{BailoutTest, BinOp, Block, Func, Op, Predef, Program, Stmt, Val, VarKind};
+use ff_core::{InsideTrack, OutsideTrack};
 
 /// The shared part of every formula shader.
 pub const PRELUDE: &str = include_str!("shaders/formula_prelude.wgsl");
@@ -27,6 +28,22 @@ pub struct ShaderOptions {
     pub bailout_test: BailoutTest,
     /// Run the extra iterations for smooth colouring after an escape.
     pub smooth: bool,
+    /// What to record about orbits that stay inside.
+    pub inside_track: InsideTrack,
+    /// What to record about orbits that escape.
+    pub outside_track: OutsideTrack,
+}
+
+impl ShaderOptions {
+    /// Plain options: final `z` recorded, no orbit tracking.
+    pub fn new(bailout_test: BailoutTest, smooth: bool) -> Self {
+        Self {
+            bailout_test,
+            smooth,
+            inside_track: InsideTrack::FinalZ,
+            outside_track: OutsideTrack::FinalZ,
+        }
+    }
 }
 
 /// Why a program could not be turned into WGSL.
@@ -208,6 +225,23 @@ impl Gen<'_> {
              }}\n\n",
             test.name()
         );
+        let measure = match test {
+            BailoutTest::Mod | BailoutTest::And => "x2 + y2",
+            BailoutTest::Real => "x2",
+            BailoutTest::Imag => "y2",
+            BailoutTest::Or => "select(y2, x2, x2 > y2)",
+            BailoutTest::Manh => "(abs(a.x) + abs(a.y)) * (abs(a.x) + abs(a.y))",
+            BailoutTest::Manr => "(a.x + a.y) * (a.x + a.y)",
+        };
+        let _ = write!(
+            self.out,
+            "// Fractint's fmodtest(): the bailout test's measure of `a`.\n\
+             fn fmod_measure(a: vec2<f32>) -> f32 {{\n    \
+                 let x2 = a.x * a.x;\n    \
+                 let y2 = a.y * a.y;\n    \
+                 return {measure};\n\
+             }}\n\n"
+        );
     }
 
     fn var_init(&self, kind: VarKind) -> String {
@@ -364,6 +398,10 @@ impl Gen<'_> {
 
     fn main(&mut self, options: ShaderOptions) {
         let p = self.program;
+        let inside = options.inside_track;
+        let outside = options.outside_track;
+        let star = inside == InsideTrack::StarTrail;
+        let fmod = inside == InsideTrack::Proximity || outside == OutsideTrack::Proximity;
         self.out.push_str("@compute @workgroup_size(8, 8, 1)\n");
         self.out
             .push_str("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n");
@@ -376,7 +414,7 @@ impl Gen<'_> {
             "if ((params.options & OPT_INTERIOR_SHORTCUT) != 0u && in_cardioid_or_bulb(pixel)) {",
         );
         self.line(
-            "    records[index] = Record(-1.0, 0u, 0u, FLAG_MAX_ITER | FLAG_INTERIOR_SHORTCUT | count_bits(params.max_iter));",
+            "    records[index] = Record(-1.0, 0.0, 0.0, FLAG_MAX_ITER | FLAG_INTERIOR_SHORTCUT | count_bits(params.max_iter));",
         );
         self.line("    return;");
         self.line("}");
@@ -395,6 +433,36 @@ impl Gen<'_> {
         self.line("var last = vec2<f32>(0.0, 0.0);");
         self.line("// initialization");
         self.block(&p.init);
+        let z_slot = self.slot(Predef::Z);
+        let z = z_slot.map_or("vec2<f32>(0.0, 0.0)".into(), |i| format!("v{i}"));
+
+        // Orbit state for the coloring modes (Fractint's StandardFractal).
+        if outside == OutsideTrack::Distance {
+            self.line(&format!("var last_z = {z};"));
+            self.line("var total_dist = 0.0;");
+        }
+        if fmod {
+            self.line("var mem_value = params.proximity;");
+        }
+        match inside {
+            InsideTrack::MinOrbit => {
+                self.line("var min_orbit = 100000.0;");
+                self.line("var min_index = 0u;");
+            }
+            InsideTrack::AxisCross => self.line("var hooper = 0u;"),
+            InsideTrack::StarTrail => self.line("var tan_table: array<f32, 16>;"),
+            InsideTrack::Period => {
+                self.line("let period_start = (params.max_iter / 5u) * 4u;");
+                self.line("var saved_and = 16u;");
+                self.line("var saved_incr = 1u;");
+                self.line("var saved_n = 0u;");
+                self.line("var saved = vec2<f32>(0.0, 0.0);");
+                self.line("var cycle_len = 0u;");
+                self.line("var period_found = false;");
+            }
+            InsideTrack::FinalZ | InsideTrack::Proximity => {}
+        }
+
         self.line("var n = 0u;");
         self.line("var escaped = false;");
         self.line("loop {");
@@ -406,26 +474,111 @@ impl Gen<'_> {
         self.renew_rand();
         self.line("last = vec2<f32>(0.0, 0.0);");
         self.block(&p.body);
-        self.line("if (last.x == 0.0) {");
-        self.line("    escaped = true;");
-        self.line("    break;");
-        self.line("}");
+        if !star {
+            self.line("if (last.x == 0.0) {");
+            self.line("    escaped = true;");
+            self.line("    break;");
+            self.line("}");
+        }
+        let tracking = inside != InsideTrack::FinalZ || outside != OutsideTrack::FinalZ;
+        if tracking {
+            self.line(&format!("var zt = {z};"));
+        }
+        match inside {
+            InsideTrack::StarTrail => {
+                self.line("if (n < 16u) {");
+                self.line("    zt = vec2<f32>(clamp_star(zt.x), clamp_star(zt.y));");
+                if let Some(i) = z_slot {
+                    self.line(&format!("    v{i} = zt;"));
+                }
+                self.line("    tan_table[n - 1u] = zt.y / (zt.x + 0.000001);");
+                self.line("}");
+            }
+            InsideTrack::AxisCross => {
+                self.line("if (abs(zt.x) < params.proximity) {");
+                self.line("    hooper = 1u;");
+                self.line("    break;");
+                self.line("} else if (abs(zt.y) < params.proximity) {");
+                self.line("    hooper = 2u;");
+                self.line("    break;");
+                self.line("}");
+            }
+            InsideTrack::MinOrbit => {
+                self.line("let mag = zt.x * zt.x + zt.y * zt.y;");
+                self.line("if (mag < min_orbit) {");
+                self.line("    min_orbit = mag;");
+                self.line("    min_index = n + 1u;");
+                self.line("}");
+            }
+            _ => {}
+        }
+        if fmod {
+            self.line("let fm = fmod_measure(zt);");
+            self.line("if (fm < params.proximity) {");
+            self.line("    mem_value = fm;");
+            self.line("}");
+        }
+        if outside == OutsideTrack::Distance {
+            self.line("let dd = last_z - zt;");
+            self.line("total_dist = total_dist + sqrt(dd.x * dd.x + dd.y * dd.y);");
+            self.line("last_z = zt;");
+        }
+        if inside == InsideTrack::Period {
+            self.line("if (n > period_start) {");
+            self.line("    if ((n & saved_and) == 0u) {");
+            self.line("        saved = zt;");
+            self.line("        saved_n = n;");
+            self.line("        saved_incr = saved_incr - 1u;");
+            self.line("        if (saved_incr == 0u) {");
+            self.line("            saved_and = (saved_and << 1u) + 1u;");
+            self.line("            saved_incr = params.period_incr;");
+            self.line("        }");
+            self.line("    } else if (abs(saved.x - zt.x) < params.closenuff && abs(saved.y - zt.y) < params.closenuff) {");
+            self.line("        cycle_len = n - saved_n;");
+            self.line("        period_found = true;");
+            self.line("        break;");
+            self.line("    }");
+            self.line("}");
+        }
         self.indent -= 1;
         self.line("}");
 
-        let z = self
-            .slot(Predef::Z)
-            .map_or("vec2<f32>(0.0, 0.0)".into(), |i| format!("v{i}"));
         let root = self
             .slot(Predef::Root)
             .map_or("0.0".into(), |i| format!("v{i}.x"));
         self.line(&format!("let z_end = {z};"));
         self.line(&format!("let root = {root};"));
         self.line("if (!escaped) {");
-        self.line("    records[index] = inside_record(z_end, root);");
-        self.line("    return;");
+        self.indent += 1;
+        let (inside_data, period) = match inside {
+            InsideTrack::FinalZ => ("z_end".to_string(), "false"),
+            InsideTrack::MinOrbit => ("vec2<f32>(min_orbit, f32(min_index))".into(), "false"),
+            InsideTrack::AxisCross => ("vec2<f32>(f32(hooper), 0.0)".into(), "false"),
+            InsideTrack::StarTrail => {
+                self.line("var hit = 0u;");
+                self.line("for (var i = 1u; i < 16u; i = i + 1u) {");
+                self.line("    if (abs(tan_table[0] - tan_table[i]) < 0.05) {");
+                self.line("        hit = i;");
+                self.line("        break;");
+                self.line("    }");
+                self.line("}");
+                ("vec2<f32>(f32(hit), 0.0)".into(), "false")
+            }
+            InsideTrack::Period => ("vec2<f32>(f32(cycle_len), 0.0)".into(), "period_found"),
+            InsideTrack::Proximity => ("vec2<f32>(mem_value, 0.0)".into(), "false"),
+        };
+        self.line(&format!(
+            "records[index] = inside_record({inside_data}, root, {period});"
+        ));
+        self.line("return;");
+        self.indent -= 1;
         self.line("}");
-        match self.slot(Predef::Z) {
+        let outside_data = match outside {
+            OutsideTrack::FinalZ => "z_end",
+            OutsideTrack::Distance => "vec2<f32>(total_dist, 0.0)",
+            OutsideTrack::Proximity => "vec2<f32>(mem_value, 0.0)",
+        };
+        match z_slot {
             Some(zi) if options.smooth => {
                 self.line("// a few more steps so smooth colouring sees a large |z|");
                 self.line("var extra = 0u;");
@@ -448,10 +601,12 @@ impl Gen<'_> {
                 self.indent -= 1;
                 self.line("}");
                 self.line(&format!(
-                    "records[index] = escaped_record(n, z_end, smooth_count(n + extra, v{zi}), root);"
+                    "records[index] = escaped_record(n, {outside_data}, smooth_count(n + extra, v{zi}), root);"
                 ));
             }
-            _ => self.line("records[index] = escaped_record(n, z_end, f32(n), root);"),
+            _ => self.line(&format!(
+                "records[index] = escaped_record(n, {outside_data}, f32(n), root);"
+            )),
         }
         self.out.push_str("}\n");
     }
@@ -474,12 +629,14 @@ mod tests {
     const MOD_SMOOTH: ShaderOptions = ShaderOptions {
         bailout_test: BailoutTest::Mod,
         smooth: true,
+        inside_track: InsideTrack::FinalZ,
+        outside_track: OutsideTrack::FinalZ,
     };
 
     #[test]
     fn prelude_validates_on_its_own() {
         let wgsl = format!(
-            "{PRELUDE}\n@compute @workgroup_size(1)\nfn main() {{\n    records[0] = inside_record(vec2<f32>(0.0, 0.0), 0.0);\n}}\n"
+            "{PRELUDE}\n@compute @workgroup_size(1)\nfn main() {{\n    records[0] = inside_record(vec2<f32>(0.0, 0.0), 0.0, false);\n}}\n"
         );
         validate(&wgsl).expect("prelude validates");
     }
@@ -500,13 +657,7 @@ mod tests {
                 }
                 let program = t.program(&fns).bind_fns(&fns);
                 for smooth in [false, true] {
-                    check(
-                        &program,
-                        ShaderOptions {
-                            bailout_test: BailoutTest::Mod,
-                            smooth,
-                        },
-                    );
+                    check(&program, ShaderOptions::new(BailoutTest::Mod, smooth));
                 }
             }
         }
@@ -525,13 +676,43 @@ mod tests {
             .bind_fns(&Func::DEFAULT_FNS);
         for test in BailoutTest::ALL {
             for smooth in [false, true] {
-                check(
-                    &program,
-                    ShaderOptions {
-                        bailout_test: test,
-                        smooth,
-                    },
-                );
+                check(&program, ShaderOptions::new(test, smooth));
+            }
+        }
+    }
+
+    #[test]
+    fn every_orbit_track_generates_valid_wgsl() {
+        let insides = [
+            InsideTrack::FinalZ,
+            InsideTrack::MinOrbit,
+            InsideTrack::AxisCross,
+            InsideTrack::StarTrail,
+            InsideTrack::Period,
+            InsideTrack::Proximity,
+        ];
+        let outsides = [
+            OutsideTrack::FinalZ,
+            OutsideTrack::Distance,
+            OutsideTrack::Proximity,
+        ];
+        for name in ["mandel", "newtbasin", "fn*fn"] {
+            let t = ff_formula::builtins::find(name).expect("type exists");
+            let program = t.program(&Func::DEFAULT_FNS).bind_fns(&Func::DEFAULT_FNS);
+            for inside_track in insides {
+                for outside_track in outsides {
+                    for bailout_test in [BailoutTest::Mod, BailoutTest::Or, BailoutTest::Manr] {
+                        check(
+                            &program,
+                            ShaderOptions {
+                                bailout_test,
+                                smooth: true,
+                                inside_track,
+                                outside_track,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -645,6 +826,9 @@ Everything(XAXIS) {
             ("FLAG_ESCAPED", RecordFlags::ESCAPED),
             ("FLAG_MAX_ITER", RecordFlags::MAX_ITER),
             ("FLAG_INTERIOR_SHORTCUT", RecordFlags::INTERIOR_SHORTCUT),
+            ("FLAG_PERIOD", RecordFlags::PERIOD),
+            ("ROOT_SHIFT", ff_core::ir::ROOT_SHIFT),
+            ("ROOT_MASK", ff_core::ir::ROOT_MASK),
             ("COUNT_SHIFT", ff_core::ir::COUNT_SHIFT),
             ("MAX_COUNT", ff_core::ir::MAX_COUNT),
             ("SMOOTH_EXTRA_STEPS", ff_formula::interp::SMOOTH_EXTRA_STEPS),

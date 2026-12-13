@@ -14,9 +14,9 @@
 
 use ff_core::ir::{
     BailoutTest, BinOp, Block, FrameConsts, Func, Op, Predef, Program, ProgramParams, Stmt,
-    VarKind, COUNT_SHIFT, MAX_COUNT,
+    VarKind, COUNT_SHIFT, MAX_COUNT, ROOT_MASK, ROOT_SHIFT,
 };
-use ff_core::{random, PixelRecord, RecordFlags};
+use ff_core::{random, InsideTrack, OutsideTrack, PixelRecord, RecordFlags};
 
 use crate::cmath::{self, Real, C};
 use crate::fmath;
@@ -50,7 +50,51 @@ pub struct PixelOutcome {
     pub smooth_z: [f64; 2],
     /// See [`PixelOutcome::smooth_z`].
     pub smooth_extra: u32,
+    /// The record's mode data: what the inside or outside track asked for
+    /// (see [`ff_core::PixelRecord::data`]).
+    pub data: [f64; 2],
+    /// `inside=period` found a cycle.
+    pub period_found: bool,
 }
+
+/// Fractint's `fmodtest()`: the bailout test's measure of `z`.
+pub fn fmod_measure<R: Real>(z: C<R>, test: BailoutTest) -> R {
+    let (x2, y2) = (z.re * z.re, z.im * z.im);
+    match test {
+        BailoutTest::Real => x2,
+        BailoutTest::Imag => y2,
+        BailoutTest::Or => {
+            if x2 > y2 {
+                x2
+            } else {
+                y2
+            }
+        }
+        BailoutTest::Manh => {
+            let s = z.re.abs() + z.im.abs();
+            s * s
+        }
+        BailoutTest::Manr => {
+            let s = z.re + z.im;
+            s * s
+        }
+        BailoutTest::Mod | BailoutTest::And => x2 + y2,
+    }
+}
+
+/// Star trails clamp `z` to the `f32` range, as Fractint does (NaN stays NaN).
+fn clamp_star<R: Real>(v: R) -> R {
+    let max = R::from_f64(f64::from(f32::MAX));
+    if v > max {
+        max
+    } else if v < R::ZERO - max {
+        R::ZERO - max
+    } else {
+        v
+    }
+}
+
+pub use ff_core::coloring::period_save_increment;
 
 /// After an orbit escapes, smooth colouring runs the iteration block up to this
 /// many more times, until `|z|²` passes [`SMOOTH_TARGET`], so the fractional
@@ -294,7 +338,7 @@ impl<R: Real> Interpreter<R> {
                 self.vars[slot] = r;
             }
         }
-        let max_iter = self.params.max_iter;
+        let max_iter = self.params.effective_max_iter();
         if self.params.interior_shortcut
             && in_cardioid_or_bulb(Self::c(input.pixel[0], input.pixel[1]))
         {
@@ -306,6 +350,8 @@ impl<R: Real> Interpreter<R> {
                 root: 0.0,
                 smooth_z: [0.0, 0.0],
                 smooth_extra: 0,
+                data: [0.0, 0.0],
+                period_found: false,
             };
         }
         let mut last = C::zero();
@@ -313,6 +359,29 @@ impl<R: Real> Interpreter<R> {
         self.exec(&init, &mut last);
         self.program.init = init;
         let body = std::mem::take(&mut self.program.body);
+
+        let inside_track = self.params.inside_track;
+        let outside_track = self.params.outside_track;
+        let star = inside_track == InsideTrack::StarTrail;
+        let prox = R::from_f64(self.params.proximity);
+        let uses_fmod =
+            inside_track == InsideTrack::Proximity || outside_track == OutsideTrack::Proximity;
+        let z_of = |vars: &[C<R>], slot: Option<usize>| slot.map_or(C::zero(), |s| vars[s]);
+        // Orbit state for the coloring modes (Fractint's StandardFractal).
+        let mut last_z = z_of(&self.vars, self.z_slot);
+        let mut total_dist = R::ZERO;
+        let mut mem_value = prox;
+        let mut min_orbit = R::from_f64(100_000.0);
+        let mut min_index = 0u32;
+        let mut hooper = 0u32;
+        let mut tan_table = [R::ZERO; 16];
+        let period_start = (max_iter / 5) * 4;
+        let period_incr = period_save_increment(max_iter);
+        let closenuff = R::from_f64(self.frame.period_tolerance());
+        let (mut saved_and, mut saved_incr, mut saved_n) = (16u32, 1u32, 0u32);
+        let mut saved = C::zero();
+        let (mut cycle_len, mut period_found) = (0u32, false);
+
         let mut n = 0u32;
         let mut escaped = false;
         while n + 1 < max_iter {
@@ -325,13 +394,91 @@ impl<R: Real> Interpreter<R> {
             }
             last = C::zero();
             self.exec(&body, &mut last);
-            if !last.truthy() {
+            if !star && !last.truthy() {
                 escaped = true;
                 break;
             }
+            let mut z = z_of(&self.vars, self.z_slot);
+            match inside_track {
+                InsideTrack::StarTrail => {
+                    if n < 16 {
+                        z = C::new(clamp_star(z.re), clamp_star(z.im));
+                        if let Some(s) = self.z_slot {
+                            self.vars[s] = z;
+                        }
+                        tan_table[(n - 1) as usize] = z.im / (z.re + R::from_f64(0.000001));
+                    }
+                }
+                InsideTrack::AxisCross => {
+                    if z.re.abs() < prox {
+                        hooper = 1;
+                        break;
+                    } else if z.im.abs() < prox {
+                        hooper = 2;
+                        break;
+                    }
+                }
+                InsideTrack::MinOrbit => {
+                    let mag = z.norm_sqr();
+                    if mag < min_orbit {
+                        min_orbit = mag;
+                        min_index = n + 1;
+                    }
+                }
+                _ => {}
+            }
+            if uses_fmod {
+                let mag = fmod_measure(z, self.params.bailout_test);
+                if mag < prox {
+                    mem_value = mag;
+                }
+            }
+            if outside_track == OutsideTrack::Distance {
+                let (dx, dy) = (last_z.re - z.re, last_z.im - z.im);
+                total_dist = total_dist + (dx * dx + dy * dy).sqrt();
+                last_z = z;
+            }
+            if inside_track == InsideTrack::Period && n > period_start {
+                if n & saved_and == 0 {
+                    saved = z;
+                    saved_n = n;
+                    saved_incr -= 1;
+                    if saved_incr == 0 {
+                        saved_and = (saved_and << 1) + 1;
+                        saved_incr = period_incr;
+                    }
+                } else if (saved.re - z.re).abs() < closenuff && (saved.im - z.im).abs() < closenuff
+                {
+                    cycle_len = n - saved_n;
+                    period_found = true;
+                    break;
+                }
+            }
         }
-        let z = self.z_slot.map_or(C::zero(), |s| self.vars[s]);
+        let z = z_of(&self.vars, self.z_slot);
         let root = self.root_slot.map_or(0.0, |s| self.vars[s].re.to_f64());
+        let pair = |a: R, b: R| [a.to_f64(), b.to_f64()];
+        let data = if escaped {
+            match outside_track {
+                OutsideTrack::FinalZ => pair(z.re, z.im),
+                OutsideTrack::Distance => pair(total_dist, R::ZERO),
+                OutsideTrack::Proximity => pair(mem_value, R::ZERO),
+            }
+        } else {
+            match inside_track {
+                InsideTrack::FinalZ => pair(z.re, z.im),
+                InsideTrack::MinOrbit => pair(min_orbit, R::from_f64(f64::from(min_index))),
+                InsideTrack::AxisCross => [f64::from(hooper), 0.0],
+                InsideTrack::StarTrail => {
+                    let hit = (1..16)
+                        .find(|&i| (tan_table[0] - tan_table[i]).abs() < R::from_f64(0.05))
+                        .unwrap_or(0);
+                    [hit as f64, 0.0]
+                }
+                InsideTrack::Period => [f64::from(cycle_len), 0.0],
+                InsideTrack::Proximity => pair(mem_value, R::ZERO),
+            }
+        };
         let (mut smooth_z, mut smooth_extra) = (z, 0);
         if escaped && self.params.smooth_degree.is_some() {
             if let Some(slot) = self.z_slot {
@@ -360,6 +507,8 @@ impl<R: Real> Interpreter<R> {
             root,
             smooth_z: [smooth_z.re.to_f64(), smooth_z.im.to_f64()],
             smooth_extra,
+            data,
+            period_found,
         }
     }
 }
@@ -384,8 +533,9 @@ pub fn smooth_count(count: u32, z: [f32; 2], params: &ProgramParams) -> f32 {
 impl PixelOutcome {
     /// The record the GPU writes for this outcome.
     pub fn record(&self, params: &ProgramParams) -> PixelRecord {
-        let z = [self.z[0] as f32, self.z[1] as f32];
         let count = self.count.min(MAX_COUNT) << COUNT_SHIFT;
+        let root = root_bits(self.root);
+        let data = [self.data[0] as f32, self.data[1] as f32];
         if self.escaped {
             PixelRecord::new(
                 smooth_count(
@@ -393,26 +543,32 @@ impl PixelOutcome {
                     [self.smooth_z[0] as f32, self.smooth_z[1] as f32],
                     params,
                 ),
-                fmath::atan2(z[1], z[0]),
-                0.0,
-                self.root as f32,
-                0.0,
-                RecordFlags::ESCAPED | count,
+                data,
+                RecordFlags::ESCAPED | root | count,
             )
         } else {
-            let mut flags = RecordFlags::MAX_ITER | count;
+            let mut flags = RecordFlags::MAX_ITER | root | count;
             if self.interior_shortcut {
                 flags |= RecordFlags::INTERIOR_SHORTCUT;
             }
-            let zmag = (z[0] * z[0] + z[1] * z[1]).min(65504.0);
-            let inside = if self.root != 0.0 {
-                self.root as f32
-            } else {
-                zmag
-            };
-            PixelRecord::new(-1.0, 0.0, 0.0, inside, 0.0, flags)
+            if self.period_found {
+                flags |= RecordFlags::PERIOD;
+            }
+            PixelRecord::new(-1.0, data, flags)
         }
     }
+}
+
+/// The record bits for a basin root index (the built-in `root` variable),
+/// computed as the WGSL `root_bits` does.
+pub fn root_bits(root: f64) -> u32 {
+    let r = root as f32;
+    let index = if r >= 1.0 {
+        (r as u32).min(ROOT_MASK)
+    } else {
+        0
+    };
+    index << ROOT_SHIFT
 }
 
 #[cfg(test)]

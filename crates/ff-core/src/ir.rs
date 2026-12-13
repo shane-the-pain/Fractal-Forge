@@ -871,6 +871,35 @@ pub struct ProgramParams {
     /// Mandelbrot only: pixels in the main cardioid or the period-2 bulb are
     /// inside without iterating.
     pub interior_shortcut: bool,
+    /// What to record about orbits that stay inside, for the inside coloring mode.
+    pub inside_track: crate::InsideTrack,
+    /// What to record about orbits that escape, for the outside coloring mode.
+    pub outside_track: crate::OutsideTrack,
+    /// Fractint's `proximity=` (`closeprox`), used by `epscross` and `fmod`.
+    pub proximity: f64,
+}
+
+impl ProgramParams {
+    /// Sets what the iterate pass records for these coloring modes. The
+    /// Mandelbrot interior shortcut is turned off when inside pixels need
+    /// their orbit.
+    pub fn track_for(&mut self, inside: crate::InsideMode, outside: crate::OutsideMode) {
+        self.inside_track = inside.track();
+        self.outside_track = outside.track();
+        if inside.needs_orbit() {
+            self.interior_shortcut = false;
+        }
+    }
+
+    /// The iteration limit actually used: star trails run 16 iterations, as in
+    /// Fractint.
+    pub fn effective_max_iter(&self) -> u32 {
+        if self.inside_track == crate::InsideTrack::StarTrail {
+            self.max_iter.min(16)
+        } else {
+            self.max_iter
+        }
+    }
 }
 
 impl Default for ProgramParams {
@@ -885,6 +914,9 @@ impl Default for ProgramParams {
             rand_seed: 0x2545_f491,
             smooth_degree: None,
             interior_shortcut: false,
+            inside_track: crate::InsideTrack::FinalZ,
+            outside_track: crate::OutsideTrack::FinalZ,
+            proximity: crate::coloring::DEFAULT_PROXIMITY,
         }
     }
 }
@@ -901,6 +933,16 @@ pub struct FrameConsts {
     pub magxmag: [f64; 2],
     /// Rotation and skew in degrees (`rotskew`).
     pub rotskew: [f64; 2],
+    /// The smaller pixel spacing, for the periodicity check's tolerance.
+    pub pixel_step: f64,
+}
+
+impl FrameConsts {
+    /// Fractint's periodicity tolerance (`closenuff` with `periodicity=1`):
+    /// half a pixel.
+    pub fn period_tolerance(&self) -> f64 {
+        self.pixel_step * 0.5
+    }
 }
 
 impl Default for FrameConsts {
@@ -910,13 +952,20 @@ impl Default for FrameConsts {
             center: Complex::ZERO,
             magxmag: [1.0, 1.0],
             rotskew: [0.0, 0.0],
+            pixel_step: 3.0 / 480.0,
         }
     }
 }
 
-/// The record flags' low 8 bits hold [`crate::RecordFlags`]; the iteration count
-/// is stored above them.
-pub const COUNT_SHIFT: u32 = 8;
+/// The record flags' low 5 bits hold [`crate::RecordFlags`], the next 5 a basin
+/// root index ([`ROOT_SHIFT`]), and the iteration count is stored above them.
+pub const COUNT_SHIFT: u32 = 10;
+
+/// Where the basin root index (1 to 31, 0 for none) sits in the record flags.
+pub const ROOT_SHIFT: u32 = 5;
+
+/// Mask for the root index after shifting by [`ROOT_SHIFT`].
+pub const ROOT_MASK: u32 = 31;
 
 /// Largest iteration count the record can hold.
 pub const MAX_COUNT: u32 = (1 << (32 - COUNT_SHIFT)) - 1;

@@ -34,6 +34,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "map"
+path = "fuzz_targets/map.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace, so it is not a member of the main one.
 [workspace]
 members = ["."]

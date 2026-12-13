@@ -16,7 +16,7 @@
 //! pixels disagree without that excuse, and reports the raw rate as well.
 
 use ff_core::ir::{FrameConsts, Func, Program, ProgramParams};
-use ff_core::{Complex, PixelMap, PixelRecord, RecordFlags};
+use ff_core::{Complex, InsideTrack, OutsideTrack, PixelMap, PixelRecord, RecordFlags};
 use ff_formula::builtins::{BuiltinType, BUILTIN_TYPES};
 use ff_formula::testgen::{random_formula, Rng};
 use ff_formula::{FrmFile, Interpreter, PixelInput, PixelOutcome};
@@ -169,7 +169,7 @@ fn compare(program: &Program, params: &FormulaParams, gpu: &[PixelRecord]) -> Ag
             && rec.flags().contains(RecordFlags::INTERIOR_SHORTCUT) == o.interior_shortcut;
         if ok && o.count == g.0 && o.escaped {
             // Same orbit length: the smooth value and the root must match too.
-            ok = (rec.iter - want.iter).abs() <= 1.0 && rec.inside_val() == want.inside_val();
+            ok = (rec.iter - want.iter).abs() <= 1.0 && rec.root() == want.root();
         }
         if ok {
             continue;
@@ -211,6 +211,7 @@ fn builtin_case(
     let frame = FrameConsts {
         size,
         center: map.center,
+        pixel_step: map.pixel_step(),
         ..FrameConsts::default()
     };
     let program = (*t.program(&fns)).clone();
@@ -300,6 +301,7 @@ fn random_formulas_match_the_cpu() {
         let frame = FrameConsts {
             size,
             center: map.center,
+            pixel_step: map.pixel_step(),
             ..FrameConsts::default()
         };
         let fp = FormulaParams {
@@ -384,4 +386,62 @@ fn shaders_are_cached() {
         .shader(&device, &program, &other)
         .expect("compiles");
     assert_eq!(gpu.pass.cached_shaders(), before + 2);
+}
+
+/// Every orbit track (the data behind Fractint's inside and outside modes)
+/// records the same values on the GPU as on the CPU, wherever the two agree on
+/// the orbit itself. Chaotic orbits can end at the same count with different
+/// values (as the smooth count can), so up to 2% may differ; a bug in a track
+/// shows up on most pixels.
+#[test]
+fn orbit_tracks_match_the_cpu() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let t = ff_formula::builtins::find("mandel").expect("mandel");
+    let tracks = [
+        (InsideTrack::FinalZ, OutsideTrack::FinalZ),
+        (InsideTrack::MinOrbit, OutsideTrack::Distance),
+        (InsideTrack::AxisCross, OutsideTrack::Proximity),
+        (InsideTrack::StarTrail, OutsideTrack::FinalZ),
+        (InsideTrack::Period, OutsideTrack::FinalZ),
+        (InsideTrack::Proximity, OutsideTrack::Proximity),
+    ];
+    let mut failures = Vec::new();
+    for (inside, outside) in tracks {
+        let (program, mut params) = builtin_case(t, "mandel", [96, 72], 400);
+        params.program.inside_track = inside;
+        params.program.outside_track = outside;
+        params.program.interior_shortcut = false;
+        let gpu_records = gpu.records(&program, &params);
+        let cpu = cpu_outcomes(&program, &params);
+        let (mut compared, mut differ) = (0usize, 0usize);
+        let mut first = None;
+        for (i, (o, rec)) in cpu.iter().zip(&gpu_records).enumerate() {
+            let want = o.record(&params.program);
+            // Only pixels whose orbits agree can be compared value by value.
+            if rec.flags != want.flags {
+                continue;
+            }
+            compared += 1;
+            let close = |a: f32, b: f32| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1e-2);
+            if !(close(rec.data[0], want.data[0]) && close(rec.data[1], want.data[1])) {
+                differ += 1;
+                first.get_or_insert(format!("pixel {i}: CPU {want:?}, GPU {rec:?}"));
+            }
+        }
+        eprintln!(
+            "{inside:?} / {outside:?}: {compared} pixels compared, {differ} differ ({:.3}%)",
+            100.0 * differ as f64 / compared.max(1) as f64
+        );
+        assert!(
+            compared * 10 >= cpu.len() * 9,
+            "{inside:?}: orbits disagree too often"
+        );
+        if differ * 50 > compared {
+            failures.push(format!(
+                "{inside:?} / {outside:?}: {differ} of {compared} differ; first: {}",
+                first.unwrap_or_default()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

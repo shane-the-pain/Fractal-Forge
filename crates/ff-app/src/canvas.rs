@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Vec2};
 use eframe::egui_wgpu::{self, wgpu};
-use ff_color::{ColorPass, ColorSettings, Gradient};
+use ff_color::{ColorFrame, ColorPass, ColorSettings, Palette};
 use ff_core::ir::ProgramParams;
 use ff_core::{Complex, Viewport};
 use ff_render::{FormulaPass, GpuTimer, RenderTarget};
@@ -35,7 +35,8 @@ pub struct CanvasRenderer {
     target: Option<RenderTarget>,
     texture: Option<egui::TextureId>,
     last_iterate: Option<IterateKey>,
-    last_colors: Option<ColorSettings>,
+    last_colors: Option<(ColorSettings, ColorFrame)>,
+    palette: Palette,
     max_pixels: u64,
     /// GPU time of the most recent timed frame, in milliseconds.
     pub last_gpu_ms: Option<f64>,
@@ -62,7 +63,8 @@ impl CanvasRenderer {
         let queue = &render_state.queue;
         Self {
             iterate: FormulaPass::new(device),
-            color: ColorPass::new(device, queue, &Gradient::forge()),
+            color: ColorPass::new(device, queue, &Palette::default()),
+            palette: Palette::default(),
             timer: GpuTimer::new(device, queue),
             target: None,
             texture: None,
@@ -150,7 +152,14 @@ impl CanvasRenderer {
             params: params.program.clone(),
         };
         let mut iterate = self.last_iterate.as_ref() != Some(&key);
-        let recolor = iterate || self.last_colors != Some(doc.colors);
+        let frame = ColorFrame::for_params(&params.program);
+        let mut recolor = iterate || self.last_colors != Some((doc.colors, frame));
+        if self.palette != doc.palette {
+            self.color
+                .set_palette(&self.render_state.queue, &doc.palette);
+            self.palette = doc.palette.clone();
+            recolor = true;
+        }
 
         let device = &self.render_state.device;
         let queue = &self.render_state.queue;
@@ -193,6 +202,7 @@ impl CanvasRenderer {
                 target.generation(),
                 render_size,
                 &doc.colors,
+                &frame,
                 if iterate { last } else { only },
             );
             if let Some(timer) = self.timer.as_mut() {
@@ -203,7 +213,7 @@ impl CanvasRenderer {
                 timer.after_submit();
             }
             self.last_iterate = Some(key);
-            self.last_colors = Some(doc.colors);
+            self.last_colors = Some((doc.colors, frame));
             self.rendered_size = render_size;
         }
 
@@ -226,6 +236,11 @@ impl CanvasRenderer {
             ),
         );
         Some((texture, uv))
+    }
+
+    /// How many iterate passes have run (color-only changes must not add any).
+    pub fn iterate_dispatches(&self) -> u64 {
+        self.iterate.dispatch_count()
     }
 
     /// Whether a timing readback is still outstanding.

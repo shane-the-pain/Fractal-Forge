@@ -12,7 +12,9 @@ pub mod compare;
 pub mod cpu;
 mod headless;
 
-pub use headless::{BenchResult, Fractal, HeadlessRenderer, RenderRequest, Stats};
+pub use headless::{
+    BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, RenderRequest, Stats,
+};
 
 /// Parses Fractint's `center-mag` value `x/y/mag[/xmag[/rotation[/skew]]]`.
 pub fn parse_center_mag(s: &str) -> Result<ff_core::Location, String> {

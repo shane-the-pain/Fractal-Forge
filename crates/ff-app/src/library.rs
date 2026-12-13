@@ -229,7 +229,16 @@ impl Library {
                     Ok(FrmFile::parse(file_name.as_deref(), &text))
                 };
                 match resolve(&view, &par.formulas, &mut open) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        if let Some(name) = r.coloring.map_name.clone() {
+                            match disk::load_map(&name, &dirs) {
+                                Ok((colors, warnings)) => {
+                                    r.coloring.palette = Some(colors);
+                                    notes.extend(warnings);
+                                }
+                                Err(e) => notes.push(e),
+                            }
+                        }
                         doc.apply_resolved(&r);
                         notes.extend(r.warnings);
                         if !r.location.is_plain() {

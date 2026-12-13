@@ -44,6 +44,8 @@ half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 pollster = "1"
+# Native file dialogs (MIT). Default features: XDG portal on Linux, no GTK.
+rfd = "0.18"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

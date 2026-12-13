@@ -100,6 +100,10 @@ jobs:
             ./target/release/ff-cli render crates/ff-cli/tests/fixtures/m1.par "$entry" \
               --backend ${{ matrix.backend }} --width 960 --height 720 -o "out/$entry-${{ matrix.backend }}.png"
           done
+          for entry in ClassicMandel Bof60Summ MappedJulia; do
+            ./target/release/ff-cli render crates/ff-cli/tests/fixtures/m2.par "$entry" \
+              --backend ${{ matrix.backend }} --width 960 --height 720 -o "out/$entry-${{ matrix.backend }}.png"
+          done
       - name: Benchmark 1920x1080 default view
         run: |
           {
@@ -109,6 +113,16 @@ jobs:
             echo
             ./target/release/ff-cli bench --backend ${{ matrix.backend }} --frames 30 --markdown \
               crates/ff-cli/tests/fixtures/m1.par LumpyJulia
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Benchmark color cycling at 4K (M2 target 60 fps, zero iterate dispatches)
+        run: |
+          # Only the macOS runner has a real GPU; elsewhere the limit is not enforced.
+          limit=""
+          if [ "${{ matrix.backend }}" = "metal" ]; then limit="--max-median-ms 16.6"; fi
+          {
+            echo
+            ./target/release/ff-cli bench-cycle --backend ${{ matrix.backend }} \
+              --width 3840 --height 2160 --frames 120 --markdown $limit
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
         with:
@@ -148,7 +162,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   fuzz:
-    name: Fuzz the file readers (2 x 60 s)
+    name: Fuzz the file readers (3 x 60 s)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -160,10 +174,13 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Seed the corpora with the repository's own files
         run: |
-          mkdir -p fuzz/corpus/frm fuzz/corpus/par
+          mkdir -p fuzz/corpus/frm fuzz/corpus/par fuzz/corpus/map
           cp crates/ff-formula/src/builtins.frm fuzz/corpus/frm/
           cp crates/ff-cli/tests/fixtures/*.par fuzz/corpus/par/
+          cp crates/ff-cli/tests/fixtures/*.map fuzz/corpus/map/
       - name: Fuzz the .frm reader, compiler and interpreter
         run: cargo fuzz run frm -- -max_total_time=60
       - name: Fuzz the .par reader
         run: cargo fuzz run par -- -max_total_time=60
+      - name: Fuzz the .map reader and inline colors
+        run: cargo fuzz run map -- -max_total_time=60

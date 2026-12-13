@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ff_color::{ColorPass, ColorSettings, Gradient};
+use ff_color::{ColorFrame, ColorPass, ColorSettings, Palette};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
 use ff_core::{Location, PixelRecord, View, DEFAULT_MAX_ITER};
 use ff_formula::builtins::{self, BuiltinType};
@@ -65,6 +65,8 @@ pub struct RenderRequest {
     pub max_iter: Option<u32>,
     /// Color pass settings.
     pub colors: ColorSettings,
+    /// The palette.
+    pub palette: Palette,
 }
 
 impl RenderRequest {
@@ -77,6 +79,36 @@ impl RenderRequest {
             location: Location::from_view(View::MANDELBROT_DEFAULT),
             max_iter: None,
             colors: ColorSettings::default(),
+            palette: Palette::default(),
+        }
+    }
+
+    /// A `.par` entry as Fractint shows it: classic coloring with the entry's
+    /// `inside=`, `outside=`, `proximity=` and `cyclerange=`, and its palette
+    /// (Fractint's VGA palette when it names none).
+    pub fn from_resolved(r: ff_formats::Resolved, width: u32, height: u32) -> Self {
+        let c = &r.coloring;
+        let mut colors =
+            ColorSettings::classic(c.inside.unwrap_or_default(), c.outside.unwrap_or_default());
+        if let Some(p) = c.proximity {
+            colors.proximity = p as f32;
+        }
+        if let Some(range) = c.cycle_range {
+            colors.cycle_range = range;
+        }
+        let palette = c.palette.clone().map_or_else(Palette::vga, Palette::new);
+        Self {
+            width,
+            height,
+            max_iter: Some(r.params.max_iter),
+            location: r.location,
+            fractal: Fractal {
+                title: r.title,
+                program: r.program,
+                params: r.params,
+            },
+            colors,
+            palette,
         }
     }
 
@@ -91,16 +123,19 @@ impl RenderRequest {
         let size = [self.width, self.height];
         let mut program = self.fractal.params.clone();
         program.max_iter = self.max_iter();
+        self.colors.apply_tracks(&mut program);
         let (magxmag, rotskew) = self.location.mag_terms();
+        let map = self.location.pixel_map(size);
         FormulaParams {
-            map: self.location.pixel_map(size),
             program,
             frame: FrameConsts {
                 size,
                 center: self.location.view().center,
                 magxmag,
                 rotskew,
+                pixel_step: map.pixel_step(),
             },
+            map,
         }
     }
 }
@@ -157,12 +192,30 @@ pub struct BenchResult {
     pub gpu_ms: Option<Stats>,
 }
 
+/// Color-cycling benchmark outcome: the color pass alone, re-run per frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CycleBenchResult {
+    /// "Adapter · Backend".
+    pub adapter: String,
+    /// Image size.
+    pub size: [u32; 2],
+    /// Timed frames.
+    pub frames: usize,
+    /// Iterate-pass dispatches while cycling (must be 0).
+    pub iterate_dispatches: u64,
+    /// Submit-to-completion wall time per cycled frame.
+    pub wall_ms: Stats,
+    /// GPU time of the color pass, when the adapter supports timestamps.
+    pub gpu_ms: Option<Stats>,
+}
+
 /// The iterate and color passes on a headless device.
 #[derive(Debug)]
 pub struct HeadlessRenderer {
     ctx: GpuContext,
     iterate: FormulaPass,
     color: ColorPass,
+    palette: Option<Palette>,
     timer: Option<GpuTimer>,
 }
 
@@ -171,14 +224,23 @@ impl HeadlessRenderer {
     pub fn new(backend: BackendChoice) -> Result<Self, GpuError> {
         let ctx = GpuContext::new_headless(backend)?;
         let iterate = FormulaPass::new(&ctx.device);
-        let color = ColorPass::new(&ctx.device, &ctx.queue, &Gradient::forge());
+        let palette = Palette::default();
+        let color = ColorPass::new(&ctx.device, &ctx.queue, &palette);
         let timer = GpuTimer::new(&ctx.device, &ctx.queue);
         Ok(Self {
             ctx,
             iterate,
             color,
+            palette: Some(palette),
             timer,
         })
+    }
+
+    fn use_palette(&mut self, palette: &Palette) {
+        if self.palette.as_ref() != Some(palette) {
+            self.color.set_palette(&self.ctx.queue, palette);
+            self.palette = Some(palette.clone());
+        }
     }
 
     /// The device context.
@@ -197,6 +259,7 @@ impl HeadlessRenderer {
         req: &RenderRequest,
         timed: bool,
     ) -> Result<(), CodegenError> {
+        self.use_palette(&req.palette);
         let device = &self.ctx.device;
         let queue = &self.ctx.queue;
         let params = req.formula_params();
@@ -224,6 +287,7 @@ impl HeadlessRenderer {
             target.generation(),
             params.map.size,
             &req.colors,
+            &ColorFrame::for_params(&params.program),
             last,
         );
         if let Some(timer) = self.timer.as_mut() {
@@ -296,6 +360,75 @@ impl HeadlessRenderer {
             size: [req.width, req.height],
             max_iter: req.max_iter(),
             frames,
+            wall_ms: Stats::of(&wall).expect("at least one frame"),
+            gpu_ms: Stats::of(&gpu),
+        })
+    }
+}
+
+impl HeadlessRenderer {
+    /// Iterates `req` once, then re-runs only the color pass `warmup +
+    /// frames` times while advancing the cycling position by `step` palette
+    /// entries per frame, timing the last `frames`. This is what color cycling
+    /// costs: the iterate pass must not run at all.
+    pub fn bench_cycle(
+        &mut self,
+        req: &RenderRequest,
+        warmup: usize,
+        frames: usize,
+        step: f32,
+    ) -> Result<CycleBenchResult, CodegenError> {
+        let target = RenderTarget::new(&self.ctx.device, req.width, req.height);
+        self.encode_and_submit(&target, req, false)?;
+        self.ctx.wait_idle();
+        let dispatches_before = self.iterate.dispatch_count();
+        let frame = ColorFrame::for_params(&req.formula_params().program);
+        let mut colors = req.colors;
+        let mut wall = Vec::with_capacity(frames);
+        let mut gpu = Vec::with_capacity(frames);
+        for i in 0..warmup + frames {
+            colors.cycle += step;
+            let start = Instant::now();
+            let device = &self.ctx.device;
+            let queue = &self.ctx.queue;
+            let mut encoder = device.create_command_encoder(&wgpu_encoder_desc());
+            let only = self
+                .timer
+                .as_mut()
+                .and_then(GpuTimer::frame_writes)
+                .map(|w| w.only);
+            self.color.encode(
+                device,
+                queue,
+                &mut encoder,
+                target.records(),
+                target.output_view(),
+                target.generation(),
+                [req.width, req.height],
+                &colors,
+                &frame,
+                only,
+            );
+            if let Some(timer) = self.timer.as_mut() {
+                timer.resolve(&mut encoder);
+            }
+            queue.submit([encoder.finish()]);
+            if let Some(timer) = self.timer.as_mut() {
+                timer.after_submit();
+            }
+            self.ctx.wait_idle();
+            let elapsed = start.elapsed().as_secs_f64() * 1e3;
+            let gpu_ms = self.timer.as_mut().and_then(GpuTimer::try_take_ms);
+            if i >= warmup {
+                wall.push(elapsed);
+                gpu.extend(gpu_ms);
+            }
+        }
+        Ok(CycleBenchResult {
+            adapter: self.adapter_summary(),
+            size: [req.width, req.height],
+            frames,
+            iterate_dispatches: self.iterate.dispatch_count() - dispatches_before,
             wall_ms: Stats::of(&wall).expect("at least one frame"),
             gpu_ms: Stats::of(&gpu),
         })

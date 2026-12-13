@@ -19,6 +19,7 @@
 //! reader. `frm:` entries hold formulas; `lsys:` and `ifs:` entries are kept for
 //! later milestones.
 
+use ff_core::coloring::{InsideMode, OutsideMode};
 use ff_core::ir::BailoutTest;
 use ff_core::{Complex, Location};
 use ff_formula::source::{self, Entry};
@@ -268,12 +269,16 @@ pub struct ParView {
     pub bailout: Option<f64>,
     /// `bailoutest=`.
     pub bailout_test: Option<BailoutTest>,
-    /// `inside=` as written (colour modes arrive in M2).
-    pub inside: Option<String>,
-    /// `outside=` as written.
-    pub outside: Option<String>,
-    /// `colors=` as written.
+    /// `inside=`.
+    pub inside: Option<InsideMode>,
+    /// `outside=`.
+    pub outside: Option<OutsideMode>,
+    /// `colors=` as written: `@file.map` or Fractint's inline encoding.
     pub colors: Option<String>,
+    /// `proximity=` (Fractint's `closeprox`).
+    pub proximity: Option<f64>,
+    /// `cyclerange=lo/hi`.
+    pub cycle_range: Option<[u32; 2]>,
     /// Values that could not be read.
     pub warnings: Vec<ParWarning>,
 }
@@ -350,9 +355,26 @@ impl ParView {
                 Some(t) => self.bailout_test = Some(t),
                 None => self.warn(arg, "use mod, real, imag, or, and, manh or manr"),
             },
-            "inside" => self.inside = Some(value.to_string()),
-            "outside" => self.outside = Some(value.to_string()),
+            "inside" => match InsideMode::from_par(value) {
+                Some(m) => self.inside = Some(m),
+                None => self.warn(arg, "unknown inside mode; using the default"),
+            },
+            "outside" => match OutsideMode::from_par(value) {
+                Some(m) => self.outside = Some(m),
+                None => self.warn(arg, "unknown outside mode; using the default"),
+            },
             "colors" => self.colors = Some(value.to_string()),
+            "proximity" => match numbers(value).ok().and_then(|n| n.first().copied()) {
+                Some(v) if v.is_finite() && v > 0.0 => self.proximity = Some(v),
+                _ => self.warn(arg, "needs a positive number"),
+            },
+            "cyclerange" => match numbers(value) {
+                Ok(n) if n.len() == 2 && n.iter().all(|v| (0.0..=255.0).contains(v)) => {
+                    let (lo, hi) = (n[0] as u32, n[1] as u32);
+                    self.cycle_range = Some([lo.min(hi), lo.max(hi)]);
+                }
+                _ => self.warn(arg, "needs lo/hi, each 0 to 255"),
+            },
             // Everything else stays in ParEntry::args for later milestones.
             _ => {}
         }

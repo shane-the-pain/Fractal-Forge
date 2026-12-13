@@ -10,7 +10,11 @@ use std::process::ExitCode;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ff_cli::cpu::{render_cpu, CpuPrecision};
-use ff_cli::{parse_center_mag, BenchResult, Fractal, HeadlessRenderer, RenderRequest};
+use ff_cli::{
+    parse_center_mag, BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, RenderRequest,
+};
+use ff_color::{ColorMode, Palette};
+use ff_core::coloring::{InsideMode, OutsideMode};
 use ff_core::ir::{BailoutTest, Func};
 use ff_core::{Complex, Location};
 use ff_formula::builtins::{self, BUILTIN_TYPES};
@@ -49,6 +53,27 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         warmup: usize,
         /// Exit with an error if the median wall time exceeds this many milliseconds.
+        #[arg(long)]
+        max_median_ms: Option<f64>,
+        /// Also print the result as Markdown (for CI job summaries).
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Time color cycling: iterate once, then re-run only the color pass per
+    /// frame (M2 target: 4K holds 60 fps with zero iterate dispatches).
+    BenchCycle {
+        #[command(flatten)]
+        image: ImageArgs,
+        /// Timed frames.
+        #[arg(long, default_value_t = 120)]
+        frames: usize,
+        /// Untimed warm-up frames.
+        #[arg(long, default_value_t = 5)]
+        warmup: usize,
+        /// Palette entries to advance per frame.
+        #[arg(long, default_value_t = 1.0)]
+        step: f32,
+        /// Exit with an error if the median frame time exceeds this many milliseconds.
         #[arg(long)]
         max_median_ms: Option<f64>,
         /// Also print the result as Markdown (for CI job summaries).
@@ -113,24 +138,26 @@ struct FractalArgs {
 }
 
 impl FractalArgs {
+    /// A `.par` entry, rendered as Fractint shows it, if one was named.
+    fn par_request(&self, width: u32, height: u32) -> Result<Option<RenderRequest>> {
+        let Some(par) = &self.par else {
+            return Ok(None);
+        };
+        let Some(entry) = self.entry.as_deref() else {
+            bail!("name the entry to render after the .par file");
+        };
+        let r = ff_formats::disk::load_par_entry(par, entry, &self.formula_dirs)
+            .map_err(anyhow::Error::msg)?;
+        for w in &r.warnings {
+            eprintln!("warning: {}: {w}", par.display());
+        }
+        Ok(Some(RenderRequest::from_resolved(r, width, height)))
+    }
+
     /// The fractal and its default location and iteration limit.
     fn fractal(&self) -> Result<Option<(Fractal, Location, Option<u32>)>> {
-        if let Some(par) = &self.par {
-            let Some(entry) = self.entry.as_deref() else {
-                bail!("name the entry to render after the .par file");
-            };
-            let r = ff_formats::disk::load_par_entry(par, entry, &self.formula_dirs)
-                .map_err(anyhow::Error::msg)?;
-            for w in &r.warnings {
-                eprintln!("warning: {}: {w}", par.display());
-            }
-            let max_iter = r.params.max_iter;
-            let fractal = Fractal {
-                title: r.title,
-                program: r.program,
-                params: r.params,
-            };
-            return Ok(Some((fractal, r.location, Some(max_iter))));
+        if let Some(req) = self.par_request(1, 1)? {
+            return Ok(Some((req.fractal, req.location, req.max_iter)));
         }
         let Some(name) = &self.type_name else {
             return Ok(None);
@@ -188,6 +215,82 @@ struct ImageArgs {
     /// GPU backend: auto, vulkan, metal, dx12 or gl.
     #[arg(long, default_value = "auto")]
     backend: BackendChoice,
+    #[command(flatten)]
+    colors: ColorArgs,
+}
+
+/// How to color the image. A .par entry starts from Fractint's look (classic
+/// mode, its inside=, outside= and colors=); anything else from the default
+/// smooth gradient.
+#[derive(Debug, Args)]
+struct ColorArgs {
+    /// Color mode: classic, smooth, log, distance or angle.
+    #[arg(long = "color-mode", value_parser = ["classic", "smooth", "log", "distance", "angle"])]
+    color_mode: Option<String>,
+    /// Fractint's inside=: a palette index, or maxiter, zmag, bof60, bof61,
+    /// epscross, startrail, period, fmod or atan.
+    #[arg(long)]
+    inside: Option<String>,
+    /// Fractint's outside=: iter, real, imag, mult, summ, atan, fmod, tdis or a palette index.
+    #[arg(long)]
+    outside: Option<String>,
+    /// A .map palette file.
+    #[arg(long)]
+    map: Option<PathBuf>,
+    /// Use Fractint's default VGA palette.
+    #[arg(long, conflicts_with = "map")]
+    vga: bool,
+    /// Palette cycles per unit of the mapped value (smooth modes).
+    #[arg(long)]
+    density: Option<f32>,
+    /// Palette offset in cycles (smooth modes).
+    #[arg(long, allow_hyphen_values = true)]
+    offset: Option<f32>,
+    /// Color cycling position, in palette entries.
+    #[arg(long, allow_hyphen_values = true)]
+    cycle: Option<f32>,
+    /// Darken pixels near the set using the distance estimate.
+    #[arg(long)]
+    edges: bool,
+}
+
+impl ColorArgs {
+    fn apply(&self, req: &mut RenderRequest) -> Result<()> {
+        let c = &mut req.colors;
+        if let Some(mode) = &self.color_mode {
+            c.mode = ColorMode::from_key(mode).expect("checked by clap");
+        }
+        if let Some(v) = &self.inside {
+            c.inside =
+                InsideMode::from_par(v).with_context(|| format!("unknown inside mode `{v}`"))?;
+        }
+        if let Some(v) = &self.outside {
+            c.outside =
+                OutsideMode::from_par(v).with_context(|| format!("unknown outside mode `{v}`"))?;
+        }
+        if let Some(d) = self.density {
+            c.density = d;
+        }
+        if let Some(o) = self.offset {
+            c.offset = o;
+        }
+        if let Some(cycle) = self.cycle {
+            c.cycle = cycle;
+        }
+        c.edge_shading |= self.edges;
+        if self.vga {
+            req.palette = Palette::vga();
+        }
+        if let Some(path) = &self.map {
+            let (colors, warnings) =
+                ff_formats::disk::read_map(path).map_err(anyhow::Error::msg)?;
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+            req.palette = Palette::new(colors);
+        }
+        Ok(())
+    }
 }
 
 impl ImageArgs {
@@ -196,11 +299,14 @@ impl ImageArgs {
             bail!("width and height must be at least 1");
         }
         let mut req = RenderRequest::default_view(self.width, self.height);
-        if let Some((fractal, location, max_iter)) = self.fractal.fractal()? {
+        if let Some(par) = self.fractal.par_request(self.width, self.height)? {
+            req = par;
+        } else if let Some((fractal, location, max_iter)) = self.fractal.fractal()? {
             req.fractal = fractal;
             req.location = location;
             req.max_iter = max_iter;
         }
+        self.colors.apply(&mut req)?;
         if let Some(location) = self.center_mag {
             req.location = location;
         }
@@ -283,6 +389,36 @@ fn run(cli: Cli) -> Result<()> {
                 if result.wall_ms.median > limit {
                     bail!(
                         "median frame time {:.2} ms exceeds the {limit} ms limit",
+                        result.wall_ms.median
+                    );
+                }
+            }
+        }
+        Command::BenchCycle {
+            image,
+            frames,
+            warmup,
+            step,
+            max_median_ms,
+            markdown,
+        } => {
+            if frames == 0 {
+                bail!("--frames must be at least 1");
+            }
+            let req = image.request()?;
+            let mut renderer = image.renderer()?;
+            let result = renderer.bench_cycle(&req, warmup, frames, step)?;
+            print_cycle_bench(&req, &result, markdown);
+            if result.iterate_dispatches != 0 {
+                bail!(
+                    "cycling ran the iterate pass {} times; it must not run at all",
+                    result.iterate_dispatches
+                );
+            }
+            if let Some(limit) = max_median_ms {
+                if result.wall_ms.median > limit {
+                    bail!(
+                        "median cycled frame time {:.2} ms exceeds the {limit} ms limit",
                         result.wall_ms.median
                     );
                 }
@@ -396,6 +532,47 @@ fn print_bench(req: &RenderRequest, r: &BenchResult, markdown: bool) {
             r.size[0],
             r.size[1],
             r.max_iter,
+            r.wall_ms.median,
+            r.wall_ms.p95,
+            gpu
+        );
+    }
+}
+
+fn print_cycle_bench(req: &RenderRequest, r: &CycleBenchResult, markdown: bool) {
+    let fmt = |s: &ff_cli::Stats| {
+        format!(
+            "min {:.2}  median {:.2}  p95 {:.2}  mean {:.2} ms",
+            s.min, s.median, s.p95, s.mean
+        )
+    };
+    println!(
+        "color cycling: {}×{} {}, {} frames on {}, iterate dispatches while cycling: {}",
+        r.size[0], r.size[1], req.fractal.title, r.frames, r.adapter, r.iterate_dispatches
+    );
+    println!("wall (submit to done): {}", fmt(&r.wall_ms));
+    match &r.gpu_ms {
+        Some(g) => println!("gpu (timestamps):      {}", fmt(g)),
+        None => println!("gpu (timestamps):      not supported by this adapter"),
+    }
+    let fps = 1000.0 / r.wall_ms.median.max(1e-9);
+    println!("frames per second at the median: {fps:.0}");
+    if markdown {
+        let gpu = r
+            .gpu_ms
+            .map_or("n/a".to_string(), |g| format!("{:.3}", g.median));
+        println!();
+        println!(
+            "| Adapter | Size | Cycled frames | Iterate dispatches | Wall median (ms) | Wall p95 (ms) | GPU median (ms) |"
+        );
+        println!("| --- | --- | --- | --- | --- | --- | --- |");
+        println!(
+            "| {} | {}×{} | {} | {} | {:.3} | {:.3} | {} |",
+            r.adapter,
+            r.size[0],
+            r.size[1],
+            r.frames,
+            r.iterate_dispatches,
             r.wall_ms.median,
             r.wall_ms.p95,
             gpu
