@@ -65,11 +65,18 @@ impl Cycling {
         }
         // At most a quarter second per frame, so a stall does not jump.
         colors.cycle += self.direction * self.speed * dt.min(0.25);
-        let [lo, hi] = colors.cycle_range;
-        let range = if hi > lo { (hi - lo + 1) as u64 } else { 1 };
-        let period = lcm(palette_len.max(1) as u64, range) as f32;
-        colors.cycle = colors.cycle.rem_euclid(period);
+        wrap_cycle(colors, palette_len);
     }
+}
+
+/// Wraps the cycling position after a whole number of turns of both the
+/// palette and the classic cycle range, so it stays small without a
+/// visible jump.
+pub fn wrap_cycle(colors: &mut ff_color::ColorSettings, palette_len: usize) {
+    let [lo, hi] = colors.cycle_range;
+    let range = if hi > lo { (hi - lo + 1) as u64 } else { 1 };
+    let period = lcm(palette_len.max(1) as u64, range) as f32;
+    colors.cycle = colors.cycle.rem_euclid(period);
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -219,15 +226,20 @@ impl ColorTools {
                     });
                     ui.end_row();
                 } else {
-                    crate::scrub::scrub_label(
+                    let label = crate::scrub::scrub_label(
                         ui,
                         "Density",
                         &mut doc.colors.density,
                         0.005,
                         0.01..=8.0,
                     );
-                    ui.add(
+                    let slider = ui.add(
                         egui::Slider::new(&mut doc.colors.density, 0.01..=8.0).logarithmic(true),
+                    );
+                    crate::demo::anchors::record(
+                        ui.ctx(),
+                        "field:density",
+                        label.rect.union(slider.rect),
                     );
                     ui.end_row();
                     crate::scrub::scrub_label(
@@ -285,10 +297,15 @@ impl ColorTools {
     /// The inspector's Palette tab: the palette, cycling and the editor.
     pub fn palette_ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         ui.horizontal(|ui| {
-            ui.label("Palette");
-            egui::ComboBox::from_id_salt("palette")
+            let label = ui.label("Palette");
+            let combo = egui::ComboBox::from_id_salt("palette")
                 .selected_text(doc.palette_name.clone())
                 .show_ui(ui, |ui| self.palette_menu(ui, doc));
+            crate::demo::anchors::record(
+                ui.ctx(),
+                "field:palette",
+                label.rect.union(combo.response.rect),
+            );
             if ui
                 .button("⧉")
                 .on_hover_text("Open the editor in its own window")
@@ -298,7 +315,7 @@ impl ColorTools {
             }
         });
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
+        let cycling = ui.horizontal_wrapped(|ui| {
             let c = &mut self.cycling;
             let label = if c.playing { "⏸ Pause" } else { "▶ Cycle" };
             if ui
@@ -320,6 +337,7 @@ impl ColorTools {
             )
             .on_hover_text("Speed in palette entries per second (↑ / ↓ while cycling)");
         });
+        crate::demo::anchors::record(ui.ctx(), "field:cycling", cycling.response.rect);
         if let Some(m) = &self.message {
             ui.label(RichText::new(m).small());
         }

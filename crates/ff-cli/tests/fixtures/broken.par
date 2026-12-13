@@ -1,0 +1,2 @@
+; Scene library for broken.ffdemo (a test fixture).
+Whole { type=mandel }

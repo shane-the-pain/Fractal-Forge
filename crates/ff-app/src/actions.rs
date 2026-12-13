@@ -79,6 +79,8 @@ pub enum Action {
     Settings,
     /// The keyboard sheet.
     Keyboard,
+    /// The Demo picker: the Tour, the Showcase and demo files.
+    Demos,
 }
 
 /// Where a command lives in the menu bar.
@@ -205,6 +207,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(TabPalette, "Palette", "Inspector: palette editor and cycling", Color, false, None, key(NONE, Key::E)),
     action!(CyclePlay, "Color cycling", "Start or stop cycling; while it runs: +/- direction, arrows speed, Enter random palette, Esc stop", Color, true, None, key(NONE, Key::C)),
     action!(Keyboard, "Keyboard", "This list of keys", Help, false, key(NONE, Key::F1), key(NONE, Key::Questionmark)),
+    action!(Demos, "Demos…", "The interactive Tour, the hands-free Showcase, and demo files", Help, false, key(CMD_SHIFT, Key::D), None),
 ];
 
 /// The entry for `action`.
@@ -213,6 +216,15 @@ pub fn info(action: Action) -> &'static ActionInfo {
         .iter()
         .find(|a| a.action == action)
         .expect("every action is listed in ACTIONS")
+}
+
+/// The command a demo file names (`ff_formats::demo::ACTION_NAMES`): the
+/// `Action` variant's name, such as `JuliaToggle`.
+pub fn by_name(name: &str) -> Option<Action> {
+    ACTIONS
+        .iter()
+        .map(|a| a.action)
+        .find(|a| format!("{a:?}") == name)
 }
 
 /// A shortcut as text, e.g. "⌘S" or "Ctrl+S".
@@ -328,6 +340,25 @@ mod tests {
         ] {
             assert!(info(action).toolbar, "{action:?} needs a toolbar button");
         }
+    }
+
+    /// Demo files name commands from one list in `ff-formats`, checked
+    /// without the app; it must be this table exactly.
+    #[test]
+    fn demo_files_name_exactly_these_commands() {
+        let names: Vec<String> = ACTIONS.iter().map(|a| format!("{:?}", a.action)).collect();
+        let mut ours = names.clone();
+        let mut theirs: Vec<String> = ff_formats::demo::ACTION_NAMES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        ours.sort();
+        theirs.sort();
+        assert_eq!(ours, theirs);
+        for n in &names {
+            assert_eq!(by_name(n).map(|a| format!("{a:?}")), Some(n.clone()));
+        }
+        assert_eq!(by_name("Fly"), None);
     }
 
     /// Fractint's own keys from SPEC.md's interaction rules are mapped.

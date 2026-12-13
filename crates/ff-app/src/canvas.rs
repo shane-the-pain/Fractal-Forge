@@ -1169,6 +1169,9 @@ pub struct CanvasState {
     pub zoom_box: Option<ZoomBox>,
     /// The canvas size in render pixels, as of the last frame.
     pub size: [u32; 2],
+    /// The canvas is a demo's stage: the mouse, trackpad and keys do not
+    /// move the view.
+    pub locked: bool,
     /// Where a zoom-box drag started.
     drag_start: Option<Pos2>,
 }
@@ -1253,15 +1256,17 @@ pub fn canvas_ui(
     let modifiers = ui.input(|i| i.modifiers);
 
     // Right and middle drags always pan; a left drag does what the tool says.
-    let pan_drag = response.dragged_by(PointerButton::Secondary)
-        || response.dragged_by(PointerButton::Middle)
-        || (state.tool == Tool::Pan && response.dragged_by(PointerButton::Primary));
+    let input = !state.locked;
+    let pan_drag = input
+        && (response.dragged_by(PointerButton::Secondary)
+            || response.dragged_by(PointerButton::Middle)
+            || (state.tool == Tool::Pan && response.dragged_by(PointerButton::Primary)));
     if pan_drag {
         let d = response.drag_delta() * ppp;
         frame.pan(f64::from(d.x), f64::from(d.y));
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
-    if state.tool == Tool::Box {
+    if input && state.tool == Tool::Box {
         if response.drag_started_by(PointerButton::Primary) {
             state.drag_start = ui.input(|i| i.pointer.press_origin());
         }
@@ -1281,7 +1286,7 @@ pub fn canvas_ui(
         }
     }
 
-    if let Some(pointer) = response.hover_pos() {
+    if let Some(pointer) = response.hover_pos().filter(|_| input) {
         let (px, py) = to_px(pointer);
         let (events, pinch) = ui.input(|i| (i.events.clone(), i.zoom_delta()));
         for event in events {
@@ -1329,7 +1334,7 @@ pub fn canvas_ui(
 
     // Keyboard, unless a text field has focus: the zoom box while it is up,
     // otherwise the arrows pan.
-    if !ui.ctx().egui_wants_keyboard_input() {
+    if input && !ui.ctx().egui_wants_keyboard_input() {
         let (w, h) = (f64::from(size_px[0]), f64::from(size_px[1]));
         ui.input_mut(|i| {
             use egui::{Key, Modifiers};
@@ -1478,9 +1483,10 @@ pub fn canvas_ui(
             egui::StrokeKind::Inside,
         );
     }
-    if let Some(pick) = response.dnd_release_payload::<Pick>() {
+    if let Some(pick) = response.dnd_release_payload::<Pick>().filter(|_| input) {
         dropped = Some((*pick).clone());
     }
+    crate::demo::anchors::record(ui.ctx(), "canvas", rect);
 
     CanvasInfo {
         cursor,

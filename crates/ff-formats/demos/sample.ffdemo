@@ -1,0 +1,46 @@
+# A sample demo in three steps: what a demo file looks like, and the
+# player's pieces at work (captions, a camera move, a readout, a coach mark).
+# Written for Fractal Forge; free to copy and change. The format is
+# described in docs/specs/demos.md.
+
+[demo]
+id = "sample"
+title = "A first look"
+kind = "showcase"
+summary = "Twenty-three seconds: the whole set, a glide into a valley, and where the Julia toggle lives."
+seed = 7
+par = "sample.par"
+format = 1
+
+[[step]]
+name = "The whole set"
+load = "WholeSet"
+look = { mode = "log", palette = "Forge", density = 1.25, offset = 0.15 }
+duration = 6.0
+transition = { kind = "fade-from-black", seconds = 1.5 }
+caption = { text = "The Mandelbrot set", sub = "Drawn live on your GPU", at = 1.0 }
+notes = """
+This is the **Mandelbrot set**: the points `c` for which `z = z*z + c`, \
+started at zero, never runs off to infinity.
+
+The colors outside it count how quickly each point escapes.
+"""
+
+[[step]]
+name = "Into a valley"
+duration = 9.0
+camera = { to = "Seahorse", ease = 0.25 }
+readout = ["magnification"]
+caption = { text = "Every frame is computed as it happens", at = 2.0, hold = 5.5 }
+notes = "Now at {mag}. Each frame of this glide is a new image of the set."
+
+[[step]]
+name = "Your turn"
+duration = 8.0
+ui = { panels = "shown", status_bar = true }
+title = "Every point has a Julia set"
+text = """
+This button, or {key:JuliaToggle} over any point, opens that point's Julia set.
+
+Choose **Explore from here** at the end to try it on this very view."""
+anchor = "action:JuliaToggle"

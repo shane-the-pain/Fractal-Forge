@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Demo text on screen: the light markdown of coach marks, captions and
+//! notes, with key chips and live values.
+//!
+//! A key chip (`{key:Undo}`) shows the command's key from [`ACTIONS`] as
+//! this platform writes it ("⌘Z", "Ctrl+Z", "Space"), so demo text cannot
+//! drift from the keymap. Live values (`{mag}`, `{precision}`, ...) show
+//! what the app is doing right now.
+//!
+//! [`ACTIONS`]: crate::actions::ACTIONS
+
+use eframe::egui::{self, text::LayoutJob, Align, Color32, FontId, TextFormat};
+use ff_core::Complex;
+use ff_formats::demo::{parse_text, Live, Piece};
+
+use crate::actions;
+use crate::document::Document;
+
+/// Values a demo's text can show as they change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveValues {
+    /// Magnification.
+    pub mag: f64,
+    /// The arithmetic of the image on screen: f32, perturbation or floatexp.
+    pub precision: String,
+    /// Max iterations in use.
+    pub iterations: u32,
+    /// Milliseconds the last frame took.
+    pub frame_ms: f64,
+    /// Iterate passes so far (the app's counter).
+    pub dispatches: u64,
+    /// Iterate passes since the step began.
+    pub rerenders: u64,
+    /// The fractal type's name.
+    pub type_name: String,
+    /// The parameters p1 to p5.
+    pub params: [Complex; 5],
+    /// The Julia constant, for a Julia-form type.
+    pub julia_c: Option<Complex>,
+}
+
+impl LiveValues {
+    /// The values `doc` gives (the app adds the renderer's).
+    pub fn of(doc: &Document) -> Self {
+        let julia_c = doc
+            .builtin()
+            .filter(|t| !t.mandel_form && t.mandel.is_some())
+            .map(|_| doc.params.p[0]);
+        Self {
+            mag: doc.view.mag,
+            precision: "f32".into(),
+            iterations: doc.max_iter(),
+            type_name: doc.title(),
+            params: doc.params.p,
+            julia_c,
+            ..Self::default()
+        }
+    }
+}
+
+/// The key a chip shows for command `name`: its modern shortcut, or
+/// Fractint's key when it has only that.
+pub fn chip_text(ctx: &egui::Context, name: &str) -> String {
+    let Some(action) = actions::by_name(name) else {
+        return name.to_string();
+    };
+    let info = actions::info(action);
+    info.shortcut
+        .or(info.classic)
+        .map(|s| actions::shortcut_text(ctx, &s))
+        .unwrap_or_default()
+}
+
+/// A magnification below 10 as shown: plainly, to two figures ("0.67").
+pub fn small_mag(mag: f64) -> Option<String> {
+    (mag.is_finite() && mag > 0.0 && mag < 10.0).then(|| {
+        if mag < 1.0 {
+            format!("{mag:.2}")
+        } else {
+            format!("{mag:.1}")
+        }
+    })
+}
+
+/// The exponent of a magnification as shown: one decimal up to 10^10,
+/// whole numbers deeper.
+pub fn mag_exponent(mag: f64) -> String {
+    let e = if mag > 0.0 && mag.is_finite() {
+        mag.log10()
+    } else {
+        0.0
+    };
+    if e.abs() < 10.0 {
+        format!("{e:.1}")
+    } else {
+        format!("{e:.0}")
+    }
+}
+
+fn complex(c: Complex) -> String {
+    let sign = if c.im < 0.0 { '-' } else { '+' };
+    format!("{:.4} {sign} {:.4}i", c.re, c.im.abs())
+}
+
+/// A live value as plain text (magnification as `10^2.2`).
+pub fn live_text(live: Live, v: &LiveValues) -> String {
+    match live {
+        Live::Mag => small_mag(v.mag).unwrap_or_else(|| format!("10^{}", mag_exponent(v.mag))),
+        Live::Precision => v.precision.clone(),
+        Live::Iterations => v.iterations.to_string(),
+        Live::FrameMs => format!("{:.1} ms", v.frame_ms),
+        Live::Rerenders => v.rerenders.to_string(),
+        Live::Type => v.type_name.clone(),
+        Live::Param(k) => complex(v.params[usize::from(k).min(4)]),
+        Live::JuliaC => complex(v.julia_c.unwrap_or(v.params[0])),
+    }
+}
+
+/// How demo text looks.
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+    /// Body size in points.
+    pub size: f32,
+    /// Body color.
+    pub color: Color32,
+    /// Bold text and live values.
+    pub strong: Color32,
+    /// Behind key chips.
+    pub chip_fill: Color32,
+    /// Key chip text.
+    pub chip_color: Color32,
+    /// Behind code.
+    pub code_fill: Color32,
+}
+
+impl Style {
+    /// Text in a card or panel, in the current theme.
+    pub fn panel(ui: &egui::Ui, size: f32) -> Self {
+        let v = ui.visuals();
+        Self {
+            size,
+            color: v.text_color(),
+            strong: v.strong_text_color(),
+            chip_fill: v.widgets.inactive.bg_fill,
+            chip_color: v.strong_text_color(),
+            code_fill: v.code.bg_color,
+        }
+    }
+
+    /// Caption text: light on the image, `alpha` (0 to 1) visible.
+    pub fn caption(size: f32, alpha: f32) -> Self {
+        let a = |c: Color32| c.gamma_multiply(alpha.clamp(0.0, 1.0));
+        Self {
+            size,
+            color: a(Color32::from_gray(235)),
+            strong: a(Color32::WHITE),
+            chip_fill: a(Color32::from_white_alpha(46)),
+            chip_color: a(Color32::WHITE),
+            code_fill: a(Color32::from_white_alpha(30)),
+        }
+    }
+}
+
+/// A paragraph or bullet item, laid out as one job.
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// A bullet item.
+    pub bullet: bool,
+    /// Its text.
+    pub job: LayoutJob,
+}
+
+/// Width of a bullet and its gap.
+const BULLET_INDENT: f32 = 16.0;
+
+/// Lays out demo text, `wrap` points wide.
+pub fn blocks(
+    ctx: &egui::Context,
+    pieces: &[Piece],
+    values: &LiveValues,
+    style: &Style,
+    wrap: f32,
+) -> Vec<Block> {
+    let new_job = |bullet: bool| {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = if bullet { wrap - BULLET_INDENT } else { wrap };
+        job
+    };
+    let body = TextFormat {
+        font_id: FontId::proportional(style.size),
+        color: style.color,
+        ..TextFormat::default()
+    };
+    let mut out = Vec::new();
+    let mut current = Block {
+        bullet: false,
+        job: new_job(false),
+    };
+    let flush = |current: &mut Block, bullet: bool, out: &mut Vec<Block>| {
+        let done = std::mem::replace(
+            current,
+            Block {
+                bullet,
+                job: new_job(bullet),
+            },
+        );
+        if !done.job.text.trim().is_empty() {
+            out.push(done);
+        }
+    };
+    for piece in pieces {
+        let job = &mut current.job;
+        match piece {
+            Piece::Text {
+                text,
+                bold,
+                italic,
+                code,
+            } => {
+                let mut f = body.clone();
+                if *bold {
+                    f.color = style.strong;
+                }
+                f.italics = *italic;
+                if *code {
+                    f.font_id = FontId::monospace(style.size * 0.92);
+                    f.background = style.code_fill;
+                }
+                job.append(text, 0.0, f);
+            }
+            Piece::Key(name) => {
+                let f = TextFormat {
+                    font_id: FontId::monospace(style.size * 0.9),
+                    color: style.chip_color,
+                    background: style.chip_fill,
+                    ..TextFormat::default()
+                };
+                job.append(&format!("\u{2009}{}\u{2009}", chip_text(ctx, name)), 0.0, f);
+            }
+            Piece::Live(Live::Mag) => {
+                // 10 with the exponent raised.
+                let f = TextFormat {
+                    color: style.strong,
+                    ..body.clone()
+                };
+                if let Some(small) = small_mag(values.mag) {
+                    job.append(&small, 0.0, f);
+                    continue;
+                }
+                job.append("10", 0.0, f.clone());
+                let raised = TextFormat {
+                    font_id: FontId::proportional(style.size * 0.66),
+                    valign: Align::TOP,
+                    ..f
+                };
+                job.append(&mag_exponent(values.mag), 0.0, raised);
+            }
+            Piece::Live(live) => {
+                let f = TextFormat {
+                    color: style.strong,
+                    ..body.clone()
+                };
+                job.append(&live_text(*live, values), 0.0, f);
+            }
+            Piece::Paragraph => flush(&mut current, false, &mut out),
+            Piece::Bullet => flush(&mut current, true, &mut out),
+        }
+    }
+    flush(&mut current, false, &mut out);
+    out
+}
+
+/// Shows demo text in `ui`; text that does not parse shows as written.
+pub fn show(ui: &mut egui::Ui, text: &str, values: &LiveValues, style: &Style) {
+    let Ok(pieces) = parse_text(text) else {
+        ui.label(text);
+        return;
+    };
+    let wrap = ui.available_width();
+    let all = blocks(ui.ctx(), &pieces, values, style, wrap);
+    let n = all.len();
+    for (i, block) in all.into_iter().enumerate() {
+        if block.bullet {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_sized(
+                    [BULLET_INDENT, style.size],
+                    egui::Label::new(egui::RichText::new("•").color(style.color)),
+                );
+                ui.add(egui::Label::new(block.job).wrap());
+            });
+        } else {
+            ui.add(egui::Label::new(block.job).wrap());
+        }
+        if i + 1 < n {
+            ui.add_space(style.size * 0.35);
+        }
+    }
+}
+
+/// Demo text as plain text, for tests.
+#[cfg(test)]
+pub fn plain(ctx: &egui::Context, text: &str, values: &LiveValues) -> String {
+    match parse_text(text) {
+        Ok(pieces) => pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Text { text, .. } => text.clone(),
+                Piece::Key(name) => chip_text(ctx, name),
+                Piece::Live(live) => live_text(*live, values),
+                Piece::Paragraph => "\n\n".into(),
+                Piece::Bullet => "\n• ".into(),
+            })
+            .collect::<String>()
+            .trim()
+            .to_string(),
+        Err(_) => text.to_string(),
+    }
+}

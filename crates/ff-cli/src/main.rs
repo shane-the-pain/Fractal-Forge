@@ -106,6 +106,17 @@ enum Command {
         #[arg(long)]
         markdown: bool,
     },
+    /// Check a demo: a bundled one by id (`sample`, `tour`, `showcase`) or a
+    /// .ffdemo file, whose scene library is read from beside it. Errors are
+    /// printed with file, line and column, and the command fails.
+    /// Example: `ff-cli demo my.ffdemo --check`
+    Demo {
+        /// A bundled demo's id, or a .ffdemo file.
+        demo: String,
+        /// Only check the demo and its scenes.
+        #[arg(long)]
+        check: bool,
+    },
     /// Print the .par text stored in a PNG saved by Fractal Forge.
     ParFromPng {
         /// The PNG file.
@@ -706,6 +717,37 @@ fn movie(image: &ImageArgs, output: &std::path::Path, args: MovieArgs) -> Result
     Ok(())
 }
 
+/// `ff-cli demo`: checks a demo and its scenes.
+fn check_demo(demo: &str, check: bool) -> Result<()> {
+    if !check {
+        bail!("nothing to do: pass --check");
+    }
+    match ff_formats::demo::open(demo) {
+        Ok((d, library, warnings)) => {
+            for w in &warnings {
+                eprintln!("warning: {w}");
+            }
+            let scenes = library.par.entries.len();
+            println!(
+                "{}: \"{}\", {} ({}), {} steps, {} scenes: ok",
+                demo,
+                d.title,
+                d.kind.key(),
+                d.length_label(),
+                d.steps.len(),
+                scenes
+            );
+            Ok(())
+        }
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("{e}");
+            }
+            bail!("{demo}: {} error(s)", errors.len())
+        }
+    }
+}
+
 /// Whether `path` names a `.l` or `.ifs` file.
 fn is_drawn_file(path: &std::path::Path) -> bool {
     matches!(
@@ -901,6 +943,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::CheckFrm { files, verbose } => check_frm(&files, verbose)?,
+        Command::Demo { demo, check } => check_demo(&demo, check)?,
         Command::ParFromPng { png } => {
             let bytes =
                 std::fs::read(&png).with_context(|| format!("reading {}", png.display()))?;

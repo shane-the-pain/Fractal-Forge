@@ -65,3 +65,10 @@ bench = false
 # Its own workspace, so it is not a member of the main one.
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "demo"
+path = "fuzz_targets/demo.rs"
+test = false
+doc = false
+bench = false

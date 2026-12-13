@@ -17,6 +17,8 @@ use crate::actions::{self, Action, Menu, ACTIONS};
 use crate::bookmarks::{BookmarkAction, Bookmarks, BOOKMARK_SIZE};
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer, CanvasState};
 use crate::colors::ColorTools;
+use crate::demo::picker::{DemoPicker, PickerAction};
+use crate::demo::{self, anchors, Command, Exit, Player, Stage, Then};
 use crate::document::Document;
 use crate::evolve::Evolver;
 use crate::export::ExportDialog;
@@ -29,6 +31,23 @@ use crate::saving::{encode_image, save_image_dialog, SaveDialog};
 use crate::scrub::scrub_label;
 use crate::settings::Settings;
 use crate::theme;
+
+/// The demo player's view of the app (see [`demo::Host`]): the fields a
+/// demo may change, borrowed one by one so the player can be borrowed too.
+macro_rules! host {
+    ($app:expr) => {
+        demo::Host {
+            doc: &mut $app.doc,
+            history: &mut $app.history,
+            dock: &mut $app.dock,
+            inspector_tab: &mut $app.inspector_tab,
+            settings: &mut $app.settings,
+            view: &mut $app.view,
+            cycling: &mut $app.colors.cycling,
+            julia_preview: &mut $app.julia_preview,
+        }
+    };
+}
 
 /// The dockable panels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -165,6 +184,9 @@ pub struct ForgeApp {
     julia_preview: bool,
     focus_search: bool,
     stats: FrameStats,
+    /// The demo playing, if any.
+    player: Option<Player>,
+    demo_picker: DemoPicker,
 }
 
 impl std::fmt::Debug for ForgeApp {
@@ -178,11 +200,13 @@ impl std::fmt::Debug for ForgeApp {
 
 impl ForgeApp {
     /// Builds the app on eframe's wgpu device, opening `file` (and its entry
-    /// `entry`) if given.
+    /// `entry`) if given, and playing `demo` (a bundled demo's id or a
+    /// `.ffdemo` file) if given.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         file: Option<PathBuf>,
         entry: Option<String>,
+        demo: Option<String>,
     ) -> Self {
         theme::install(&cc.egui_ctx);
         // Cmd/Ctrl +/- zoom the fractal, not the interface.
@@ -252,6 +276,8 @@ impl ForgeApp {
             inspector_tab: InspectorTab::default(),
             focus_search: false,
             stats: FrameStats::default(),
+            player: None,
+            demo_picker: DemoPicker::default(),
         };
         if let Some(file) = file {
             match entry {
@@ -261,7 +287,92 @@ impl ForgeApp {
                 None => app.library.open_file(&file, &mut app.doc),
             }
         }
+        if let Some(arg) = demo {
+            app.start_demo(demo::Source::from_arg(&arg));
+        }
         app
+    }
+
+    /// Plays a demo (ending any demo playing first). A demo that does not
+    /// load opens the picker on its errors instead.
+    fn start_demo(&mut self, source: demo::Source) {
+        if self.player.is_some() {
+            self.end_demo(Exit::Restore, Then::Nothing);
+        }
+        let started = source.load().and_then(|loaded| {
+            Player::start(loaded, &mut host!(self)).map_err(|message| {
+                vec![ff_formats::demo::DemoError {
+                    file: None,
+                    line: 0,
+                    column: 0,
+                    message,
+                }]
+            })
+        });
+        match started {
+            Ok(player) => {
+                self.demo_picker.open = false;
+                self.show_keyboard = false;
+                self.show_settings = false;
+                self.type_picker = None;
+                self.player = Some(player);
+            }
+            Err(errors) => self.demo_picker.show_errors(&source, errors),
+        }
+    }
+
+    /// Ends the demo playing: everything as it was, or with the view kept.
+    fn end_demo(&mut self, exit: Exit, then: Then) {
+        let Some(player) = self.player.take() else {
+            return;
+        };
+        player.finish(&mut host!(self), exit);
+        // The demo's own changes may have reached the settings file.
+        self.save_settings();
+        match then {
+            Then::Nothing => {}
+            Then::Run(action) => {
+                if self.enabled(action) {
+                    self.run(action);
+                }
+            }
+            Then::Start(source) => self.start_demo(source),
+        }
+    }
+
+    /// Does what the user asked the demo player.
+    fn demo_commands(&mut self, commands: Vec<Command>) {
+        for command in commands {
+            let Some(player) = self.player.as_mut() else {
+                return;
+            };
+            if let Some((exit, then)) = player.command(command, &mut host!(self)) {
+                self.end_demo(exit, then);
+            }
+        }
+    }
+
+    /// The values demo text can show, as they are now.
+    fn live_values(&self) -> demo::LiveValues {
+        let mut v = demo::LiveValues::of(&self.doc);
+        if let Some(r) = &self.renderer {
+            v.precision = precision_name(r);
+            v.dispatches = r.iterate_dispatches();
+        }
+        v.frame_ms = self.stats.ui_ms;
+        v
+    }
+
+    /// Opens `path` in the Library, or in the Demo picker for a demo file.
+    fn open_path(&mut self, path: &std::path::Path) {
+        let is_demo = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ff_formats::demo::EXTENSION));
+        if is_demo {
+            self.demo_picker.add_file(path);
+        } else {
+            self.library.open_file(path, &mut self.doc);
+        }
     }
 
     /// Asks for a folder and adds it to the Library and the settings.
@@ -386,7 +497,7 @@ impl ForgeApp {
             if path.is_dir() {
                 self.add_folder(path);
             } else {
-                self.library.open_file(&path, &mut self.doc);
+                self.open_path(&path);
             }
         }
     }
@@ -400,15 +511,16 @@ impl ForgeApp {
         let picked = rfd::FileDialog::new()
             .set_title("Open a Fractint file or a saved image")
             .add_filter(
-                "Fractint files and images",
+                "Fractint files, images and demos",
                 &[
-                    "par", "frm", "map", "png", "l", "ifs", "PAR", "FRM", "MAP", "PNG", "L", "IFS",
+                    "par", "frm", "map", "png", "l", "ifs", "ffdemo", "PAR", "FRM", "MAP", "PNG",
+                    "L", "IFS", "FFDEMO",
                 ],
             )
             .add_filter("All files", &["*"])
             .pick_file();
         if let Some(path) = picked {
-            self.library.open_file(&path, &mut self.doc);
+            self.open_path(&path);
         }
     }
 
@@ -489,6 +601,18 @@ impl ForgeApp {
                 self.save_settings();
             }
             Action::Keyboard => self.show_keyboard = !self.show_keyboard,
+            Action::Demos => self.demo_picker.toggle(),
+        }
+    }
+
+    /// Asks for a demo file and opens it in the picker.
+    fn open_demo_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Open a demo")
+            .add_filter("Fractal Forge demos", &["ffdemo", "FFDEMO"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.demo_picker.add_file(&path);
         }
     }
 
@@ -533,7 +657,7 @@ impl ForgeApp {
         let mut chosen = None;
         egui::MenuBar::new().ui(ui, |ui| {
             for menu in Menu::ALL {
-                ui.menu_button(menu.title(), |ui| {
+                let shown = ui.menu_button(menu.title(), |ui| {
                     for a in ACTIONS.iter().filter(|a| a.menu == menu) {
                         let keys = actions::keys_text(ui.ctx(), a);
                         let label = match self.is_on(a.action) {
@@ -559,6 +683,11 @@ impl ForgeApp {
                         }
                     }
                 });
+                anchors::record(
+                    ui.ctx(),
+                    format!("menu:{}", menu.title()),
+                    shown.response.rect,
+                );
             }
         });
         chosen
@@ -576,9 +705,11 @@ impl ForgeApp {
         };
         let selected = self.is_on(action).unwrap_or(false);
         let button = egui::Button::new(icon).selected(selected);
-        ui.add_enabled(self.enabled(action), button)
-            .on_hover_text(tip)
-            .clicked()
+        let r = ui
+            .add_enabled(self.enabled(action), button)
+            .on_hover_text(tip);
+        anchors::record_action(ui.ctx(), action, r.rect);
+        r.clicked()
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -589,7 +720,7 @@ impl ForgeApp {
             if self.tool_button(ui, Action::Open, "📂 Open") {
                 chosen = Some(Action::Open);
             }
-            ui.menu_button("💾 Save", |ui| {
+            let save = ui.menu_button("💾 Save", |ui| {
                 for a in [Action::SavePar, Action::SaveImage] {
                     let info = actions::info(a);
                     let keys = actions::keys_text(ui.ctx(), info);
@@ -603,6 +734,8 @@ impl ForgeApp {
                     }
                 }
             });
+            anchors::record_action(ui.ctx(), Action::SavePar, save.response.rect);
+            anchors::record_action(ui.ctx(), Action::SaveImage, save.response.rect);
             let groups: [&[(Action, &str)]; 5] = [
                 &[(Action::Export, "📤"), (Action::Bookmark, "⭐")],
                 &[(Action::Undo, "⟲"), (Action::Redo, "⟳")],
@@ -630,16 +763,16 @@ impl ForgeApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("⌨").on_hover_text("Keyboard (F1 or ?)").clicked() {
+                let keys = ui.button("⌨").on_hover_text("Keyboard (F1 or ?)");
+                anchors::record_action(ui.ctx(), Action::Keyboard, keys.rect);
+                if keys.clicked() {
                     chosen = Some(Action::Keyboard);
                 }
                 let dark = ui.ctx().theme() == Theme::Dark;
                 let label = if dark { "☀" } else { "☾" };
-                if ui
-                    .button(label)
-                    .on_hover_text("Light or dark theme")
-                    .clicked()
-                {
+                let theme = ui.button(label).on_hover_text("Light or dark theme");
+                anchors::record_action(ui.ctx(), Action::Theme, theme.rect);
+                if theme.clicked() {
                     chosen = Some(Action::Theme);
                 }
             });
@@ -649,31 +782,37 @@ impl ForgeApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mono = |s: String| RichText::new(s).monospace();
+        let ctx = ui.ctx().clone();
         ui.horizontal_centered(|ui| {
-            match self.canvas.cursor {
+            let r = match self.canvas.cursor {
                 Some(c) => ui.label(mono(format!("x {:+.10}  y {:+.10}", c.re, c.im))),
                 None => ui.label(mono("x —  y —".to_owned())),
             };
+            anchors::record(&ctx, "status:position", r.rect);
             ui.separator();
-            ui.label(mono(format!("mag 10^{:.2}", self.doc.view.mag_exponent())));
+            let r = ui.label(mono(format!("mag 10^{:.2}", self.doc.view.mag_exponent())));
+            anchors::record(&ctx, "status:mag", r.rect);
             ui.separator();
-            ui.label(mono(format!("iter {}", self.doc.max_iter())));
+            let r = ui.label(mono(format!("iter {}", self.doc.max_iter())));
+            anchors::record(&ctx, "status:iterations", r.rect);
             ui.separator();
             if let Some(r) = &self.renderer {
-                precision_menu(ui, r, &mut self.doc);
+                let p = precision_menu(ui, r, &mut self.doc);
+                anchors::record(&ctx, "status:precision", p.rect);
                 ui.separator();
                 let progress = match (&r.deep_status, r.progress) {
                     (Some(d), _) if !d.finished => Some(d.progress),
                     (_, Some(p)) => Some(p),
                     _ => None,
                 };
-                match progress {
+                let shown = match progress {
                     Some(p) => ui.label(mono(format!("rendering {:>3.0}%", p * 100.0))),
                     None => match r.last_render_s {
                         Some(s) if s >= 0.1 => ui.label(mono(format!("done in {s:.2} s"))),
                         _ => ui.label(mono("done".to_owned())),
                     },
                 };
+                anchors::record(&ctx, "status:render", shown.rect);
                 ui.separator();
                 let gpu = r
                     .last_gpu_ms
@@ -963,7 +1102,7 @@ impl ForgeApp {
                     );
                 });
             });
-        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if let Some(t) = chosen {
             self.doc.set_builtin(t);
         } else if let Some(t) = chosen_attractor {
@@ -1015,10 +1154,13 @@ impl ForgeApp {
 
     /// History entries, thumbnails and bookmarks waiting for their images.
     fn housekeeping(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        self.history.observe(&self.doc, now);
-        if self.history.unsettled() {
-            ctx.request_repaint_after(crate::history::SETTLE);
+        // A Showcase's views are not the user's: History skips them.
+        let records = self.player.as_ref().is_none_or(Player::records_history);
+        if records {
+            self.history.observe(&self.doc, Instant::now());
+            if self.history.unsettled() {
+                ctx.request_repaint_after(crate::history::SETTLE);
+            }
         }
         let Some(renderer) = self.renderer.as_mut() else {
             return;
@@ -1055,7 +1197,7 @@ impl ForgeApp {
             }
             return;
         }
-        if let Some(id) = self.history.wants_thumbnail(&self.doc) {
+        if let Some(id) = self.history.wants_thumbnail(&self.doc).filter(|_| records) {
             if !self.history.unsettled() && renderer.request_thumbnail(id, THUMB_SIZE) {
                 ctx.request_repaint();
             }
@@ -1067,7 +1209,12 @@ impl eframe::App for ForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
-        let want_light = self.settings.light_theme;
+        anchors::begin_frame(&ctx);
+        let want_light = self
+            .player
+            .as_ref()
+            .and_then(Player::light_theme)
+            .unwrap_or(self.settings.light_theme);
         if (ctx.theme() == Theme::Light) != want_light {
             ctx.set_theme(if want_light {
                 Theme::Light
@@ -1075,133 +1222,189 @@ impl eframe::App for ForgeApp {
                 Theme::Dark
             });
         }
-        // Esc closes the keyboard sheet or the settings window before it
-        // does anything else.
-        if (self.show_keyboard || self.show_settings)
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.show_keyboard = false;
-            self.show_settings = false;
-        }
         let dt = ui.input(|i| i.stable_dt);
-        self.colors.frame(&ctx, &mut self.doc, dt);
-        let skip: Vec<Action> = if self.type_picker.is_some() {
-            ACTIONS.iter().map(|a| a.action).collect()
+        if let Some(player) = self.player.as_mut().filter(|p| p.is_showcase()) {
+            // A Showcase owns the keys: nothing reaches the app underneath.
+            let commands = player.showcase_keys(&ctx);
+            self.demo_commands(commands);
         } else {
-            Vec::new()
-        };
-        for action in actions::pressed(&ctx, &skip) {
-            if self.enabled(action) {
-                self.run(action);
+            // Esc closes the keyboard sheet or the settings window before
+            // it does anything else.
+            if (self.show_keyboard || self.show_settings)
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.show_keyboard = false;
+                self.show_settings = false;
+            }
+            self.colors.frame(&ctx, &mut self.doc, dt);
+            let skip: Vec<Action> = if self.type_picker.is_some() {
+                ACTIONS.iter().map(|a| a.action).collect()
+            } else {
+                Vec::new()
+            };
+            for action in actions::pressed(&ctx, &skip) {
+                if self.enabled(action) {
+                    self.run(action);
+                }
             }
         }
+        if let Some(player) = self.player.as_mut() {
+            player.tick(&mut host!(self), f64::from(dt));
+        }
+        let showcase = self.player.as_ref().is_some_and(Player::is_showcase);
+        let stage = self.player.as_ref().is_some_and(Player::stage);
+        let status_bar = self.player.as_ref().is_none_or(|p| p.ui_state().status_bar);
+        self.view.locked = showcase;
         if self.library.poll() {
             // Indexing runs in the background: look again soon.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        self.open_dropped_files(&ctx);
+        if !showcase {
+            self.open_dropped_files(&ctx);
+        }
 
         let bar = egui::Frame::new()
             .fill(theme::bar_fill(&ctx))
             .inner_margin(egui::Margin::symmetric(10, 4));
         let mut chosen = None;
-        egui::Panel::top("menubar")
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::bar_fill(&ctx))
-                    .inner_margin(egui::Margin::symmetric(6, 2)),
-            )
-            .show(ui, |ui| chosen = self.menu_bar(ui));
-        egui::Panel::top("toolbar")
-            .frame(bar)
-            .exact_size(36.0)
-            .show(ui, |ui| {
-                if let Some(a) = self.toolbar(ui) {
-                    chosen = Some(a);
-                }
-            });
-        egui::Panel::bottom("status")
-            .frame(bar)
-            .exact_size(26.0)
-            .show(ui, |ui| self.status_bar(ui));
-        if let Some(a) = chosen {
+        if !stage {
+            egui::Panel::top("menubar")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::bar_fill(&ctx))
+                        .inner_margin(egui::Margin::symmetric(6, 2)),
+                )
+                .show(ui, |ui| chosen = self.menu_bar(ui));
+            egui::Panel::top("toolbar")
+                .frame(bar)
+                .exact_size(36.0)
+                .show(ui, |ui| {
+                    if let Some(a) = self.toolbar(ui) {
+                        chosen = Some(a);
+                    }
+                });
+        }
+        if status_bar {
+            egui::Panel::bottom("status")
+                .frame(bar)
+                .exact_size(26.0)
+                .show(ui, |ui| self.status_bar(ui));
+        }
+        // While a Showcase plays, the menus and toolbar are only a picture.
+        if let Some(a) = chosen.filter(|_| !showcase) {
             self.run(a);
         }
-
-        self.colors.editor_window(&ctx, &mut self.doc);
-        if let Some(m) = self.save.ui(&ctx, &mut self.doc, &mut self.settings) {
-            self.info(m);
+        if !showcase {
+            self.colors.editor_window(&ctx, &mut self.doc);
+            if let Some(m) = self.save.ui(&ctx, &mut self.doc, &mut self.settings) {
+                self.info(m);
+            }
+            let canvas_size = self.view.size;
+            self.export.ui(
+                &ctx,
+                &self.doc,
+                self.renderer.as_ref().map(CanvasRenderer::render_state),
+                &mut self.settings,
+                canvas_size,
+            );
+            self.movie.ui(
+                &ctx,
+                &self.doc,
+                self.renderer.as_ref().map(CanvasRenderer::render_state),
+                &mut self.settings,
+            );
+            if let Some(picked) = self.evolver.ui(
+                &ctx,
+                &self.doc,
+                self.renderer.as_ref().map(CanvasRenderer::render_state),
+            ) {
+                self.doc = picked;
+            }
+            self.welcome_window(&ctx);
+            self.keyboard_window(&ctx);
+            self.settings_window(&ctx);
+            self.type_window(&ctx);
+            match self.demo_picker.ui(&ctx) {
+                PickerAction::None => {}
+                PickerAction::Start(source) => self.start_demo(source),
+                PickerAction::OpenFile => self.open_demo_dialog(),
+            }
         }
-        let canvas_size = self.view.size;
-        self.export.ui(
-            &ctx,
-            &self.doc,
-            self.renderer.as_ref().map(CanvasRenderer::render_state),
-            &mut self.settings,
-            canvas_size,
-        );
-        self.movie.ui(
-            &ctx,
-            &self.doc,
-            self.renderer.as_ref().map(CanvasRenderer::render_state),
-            &mut self.settings,
-        );
-        if let Some(picked) = self.evolver.ui(
-            &ctx,
-            &self.doc,
-            self.renderer.as_ref().map(CanvasRenderer::render_state),
-        ) {
-            self.doc = picked;
-        }
-        self.welcome_window(&ctx);
-        self.keyboard_window(&ctx);
-        self.settings_window(&ctx);
-        self.type_window(&ctx);
 
         let mut library_action = LibraryAction::None;
         let mut bookmark_action = BookmarkAction::None;
         let mut history_pick = None;
-        let bookmark_hits: Vec<(String, PathBuf)> = if self.library.search.trim().is_empty() {
-            Vec::new()
+        if stage {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                self.canvas = canvas_ui(
+                    ui,
+                    &mut self.doc,
+                    self.renderer.as_mut(),
+                    self.gpu_error.as_deref(),
+                    &mut self.view,
+                );
+            });
         } else {
-            self.bookmarks
-                .matching(&self.library.search.trim().to_lowercase())
-        };
-        let mut viewer = Viewer {
-            doc: &mut self.doc,
-            library: &mut self.library,
-            library_action: &mut library_action,
-            bookmarks: &mut self.bookmarks,
-            bookmark_action: &mut bookmark_action,
-            bookmark_hits: &bookmark_hits,
-            history: &self.history,
-            history_pick: &mut history_pick,
-            renderer: self.renderer.as_mut(),
-            gpu_error: self.gpu_error.as_deref(),
-            canvas: &mut self.canvas,
-            view: &mut self.view,
-            colors: &mut self.colors,
-            tab: &mut self.inspector_tab,
-            focus_search: std::mem::take(&mut self.focus_search),
-        };
-        let style = DockStyle::from_egui(ui.style().as_ref());
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            DockArea::new(&mut self.dock)
-                .style(style)
-                .show_close_buttons(false)
-                .show_leaf_close_all_buttons(false)
-                .show_leaf_collapse_buttons(false)
-                .show_inside(ui, &mut viewer);
-        });
-        if let Some(pick) = self.canvas.dropped.take() {
-            self.library.apply(pick, &mut self.doc);
+            let bookmark_hits: Vec<(String, PathBuf)> = if self.library.search.trim().is_empty() {
+                Vec::new()
+            } else {
+                self.bookmarks
+                    .matching(&self.library.search.trim().to_lowercase())
+            };
+            let mut viewer = Viewer {
+                doc: &mut self.doc,
+                library: &mut self.library,
+                library_action: &mut library_action,
+                bookmarks: &mut self.bookmarks,
+                bookmark_action: &mut bookmark_action,
+                bookmark_hits: &bookmark_hits,
+                history: &self.history,
+                history_pick: &mut history_pick,
+                renderer: self.renderer.as_mut(),
+                gpu_error: self.gpu_error.as_deref(),
+                canvas: &mut self.canvas,
+                view: &mut self.view,
+                colors: &mut self.colors,
+                tab: &mut self.inspector_tab,
+                focus_search: std::mem::take(&mut self.focus_search),
+            };
+            let style = DockStyle::from_egui(ui.style().as_ref());
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                DockArea::new(&mut self.dock)
+                    .style(style)
+                    .show_close_buttons(false)
+                    .show_leaf_close_all_buttons(false)
+                    .show_leaf_collapse_buttons(false)
+                    .show_inside(ui, &mut viewer);
+            });
         }
-        self.library_action(library_action);
-        self.bookmark_action(bookmark_action);
-        if let Some(i) = history_pick {
-            self.history.go_to(i, &mut self.doc);
+        if !showcase {
+            if let Some(pick) = self.canvas.dropped.take() {
+                self.library.apply(pick, &mut self.doc);
+            }
+            self.library_action(library_action);
+            self.bookmark_action(bookmark_action);
+            if let Some(i) = history_pick {
+                self.history.go_to(i, &mut self.doc);
+            }
+            self.julia_preview_ui(&ctx);
         }
-        self.julia_preview_ui(&ctx);
+        if self.player.is_some() {
+            let stage = Stage {
+                canvas: self.canvas.rect,
+                canvas_px: self.view.size,
+                doc: &self.doc,
+                values: self.live_values(),
+            };
+            let mut commands = Vec::new();
+            if let Some(player) = self.player.as_mut() {
+                commands = player.ui(&ctx, &stage);
+                if !player.is_showcase() {
+                    commands.extend(player.tour_keys(&ctx));
+                }
+            }
+            self.demo_commands(commands);
+        }
         self.housekeeping(&ctx);
         self.stats.record(frame_start.elapsed().as_secs_f64() * 1e3);
     }
@@ -1237,6 +1440,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        anchors::record(ui.ctx(), format!("panel:{}", tab.title()), ui.max_rect());
         match tab {
             Tab::Canvas => {
                 *self.canvas = canvas_ui(
@@ -1262,7 +1466,7 @@ impl TabViewer for Viewer<'_> {
                                 .id_salt("library-saved-scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    egui::CollapsingHeader::new("Bookmarks")
+                                    let b = egui::CollapsingHeader::new("Bookmarks")
                                         .default_open(true)
                                         .show(ui, |ui| {
                                             let a = self.bookmarks.ui(ui);
@@ -1270,13 +1474,23 @@ impl TabViewer for Viewer<'_> {
                                                 *self.bookmark_action = a;
                                             }
                                         });
-                                    egui::CollapsingHeader::new("History")
+                                    anchors::record(
+                                        ui.ctx(),
+                                        "panel:Bookmarks",
+                                        b.header_response.rect,
+                                    );
+                                    let h = egui::CollapsingHeader::new("History")
                                         .default_open(true)
                                         .show(ui, |ui| {
                                             if let Some(i) = self.history.ui(ui) {
                                                 *self.history_pick = Some(i);
                                             }
                                         });
+                                    let rect =
+                                        h.body_response.map_or(h.header_response.rect, |b| {
+                                            h.header_response.rect.union(b.rect)
+                                        });
+                                    anchors::record(ui.ctx(), "panel:History", rect);
                                 });
                         });
                 }
@@ -1299,11 +1513,12 @@ impl TabViewer for Viewer<'_> {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for t in InspectorTab::ALL {
                         let keys = actions::keys_text(ui.ctx(), actions::info(t.action()));
-                        if ui
+                        let r = ui
                             .selectable_label(*self.tab == t, t.title())
-                            .on_hover_text(format!("{} ({keys})", t.title()))
-                            .clicked()
-                        {
+                            .on_hover_text(format!("{} ({keys})", t.title()));
+                        anchors::record(ui.ctx(), format!("tab:{}", t.title()), r.rect);
+                        anchors::record_action(ui.ctx(), t.action(), r.rect);
+                        if r.clicked() {
                             *self.tab = t;
                         }
                     }
@@ -1615,18 +1830,19 @@ fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
                 ui.end_row();
             }
 
-            scrub_label(
+            let label = scrub_label(
                 ui,
                 "Max iterations",
                 &mut doc.base_max_iter,
                 5.0,
                 2..=10_000_000,
             );
-            ui.add(
+            let field = ui.add(
                 egui::DragValue::new(&mut doc.base_max_iter)
                     .speed(5.0)
                     .range(2..=10_000_000),
             );
+            anchors::record(ui.ctx(), "field:max_iter", label.rect.union(field.rect));
             ui.end_row();
             ui.label("");
             ui.checkbox(&mut doc.auto_max_iter, "Scale with depth")
@@ -1651,16 +1867,22 @@ fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
     }
 }
 
-/// The status-bar precision mode: shows what the image on screen uses, and
-/// a click picks a mode (auto by depth, or forced).
-fn precision_menu(ui: &mut egui::Ui, r: &CanvasRenderer, doc: &mut Document) {
-    let mono = |s: String| RichText::new(s).monospace();
-    let name = match (&r.notice, r.precision) {
+/// The arithmetic of the image on screen, as the status bar and demos
+/// name it.
+fn precision_name(r: &CanvasRenderer) -> String {
+    match (&r.notice, r.precision) {
         (Some(_), _) => "f32 · precision limit".to_owned(),
         (None, PrecisionMode::F32 | PrecisionMode::CpuBignum) => "f32".to_owned(),
         (None, PrecisionMode::PerturbationF32) => "perturbation".to_owned(),
         (None, PrecisionMode::PerturbationFloatExp) => "floatexp".to_owned(),
-    };
+    }
+}
+
+/// The status-bar precision mode: shows what the image on screen uses, and
+/// a click picks a mode (auto by depth, or forced).
+fn precision_menu(ui: &mut egui::Ui, r: &CanvasRenderer, doc: &mut Document) -> egui::Response {
+    let mono = |s: String| RichText::new(s).monospace();
+    let name = precision_name(r);
     let detail = match &r.deep_status {
         Some(d) if d.finished && d.references > 1 => format!(" · {} refs", d.references),
         _ => String::new(),
@@ -1707,7 +1929,7 @@ fn precision_menu(ui: &mut egui::Ui, r: &CanvasRenderer, doc: &mut Document) {
         }
     })
     .response
-    .on_hover_text(tip);
+    .on_hover_text(tip)
 }
 
 #[cfg(test)]

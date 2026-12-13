@@ -325,7 +325,7 @@ jobs:
           if-no-files-found: error
 
   fuzz:
-    name: Fuzz the file readers (6 x 60 s)
+    name: Fuzz the file readers (7 x 60 s)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -346,6 +346,8 @@ jobs:
           mkdir -p fuzz/corpus/lsys fuzz/corpus/ifs
           cp crates/ff-cli/tests/fixtures/*.l fuzz/corpus/lsys/
           cp crates/ff-cli/tests/fixtures/*.ifs fuzz/corpus/ifs/
+          mkdir -p fuzz/corpus/demo
+          cp crates/ff-formats/demos/*.ffdemo crates/ff-cli/tests/fixtures/*.ffdemo fuzz/corpus/demo/
       - name: Fuzz the .frm reader, compiler and interpreter
         run: cargo fuzz run frm -- -max_total_time=60
       - name: Fuzz the .par reader
@@ -358,3 +360,5 @@ jobs:
         run: cargo fuzz run lsys -- -max_total_time=60
       - name: Fuzz the .ifs reader and chaos game
         run: cargo fuzz run ifs -- -max_total_time=60
+      - name: Fuzz the .ffdemo reader and writer
+        run: cargo fuzz run demo -- -max_total_time=60

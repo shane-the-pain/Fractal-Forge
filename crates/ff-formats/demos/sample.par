@@ -1,0 +1,12 @@
+; Scenes for the sample demo (sample.ffdemo). Written for Fractal Forge;
+; free to copy and change.
+
+WholeSet {
+  ; The whole Mandelbrot set at Fractint's default view.
+  reset type=mandel center-mag=-0.5/0/0.6666667 maxiter=500
+}
+
+Seahorse {
+  ; A seahorse in the valley between the main cardioid and the period-2 bulb.
+  reset type=mandel center-mag=-0.7453/0.1127/160 maxiter=1200
+}

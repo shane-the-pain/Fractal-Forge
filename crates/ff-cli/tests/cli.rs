@@ -147,3 +147,26 @@ fn lists_types_and_prints_shaders() {
     assert!(run.status.success(), "{}", text(&run));
     assert!(String::from_utf8_lossy(&run.stdout).contains("@compute"));
 }
+
+/// M7a: "`ff-cli demo <file> --check` passes for bundled demos and fails
+/// with a located message for a broken fixture".
+#[test]
+fn demo_check_passes_bundled_demos_and_locates_mistakes() {
+    for b in ff_formats::demo::BUNDLED {
+        let out = ff_cli(&["demo", b.id, "--check"]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(": ok"));
+    }
+    let out = ff_cli(&["demo", &fixture("broken.ffdemo"), "--check"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("broken.ffdemo:10:"), "{}", text(&out));
+    assert!(err.contains("no command `Fly`"), "{}", text(&out));
+    assert!(
+        err.contains("broken.ffdemo:11:10: unknown anchor `tab:Colours`"),
+        "{}",
+        text(&out)
+    );
+    let out = ff_cli(&["demo", &fixture("no-such.ffdemo"), "--check"]);
+    assert!(!out.status.success());
+}

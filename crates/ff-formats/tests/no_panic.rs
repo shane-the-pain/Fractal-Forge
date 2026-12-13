@@ -61,3 +61,28 @@ fn mutated_par_files_never_panic() {
         }
     }
 }
+
+/// Mutated demo files: reading never panics, and what reads writes back
+/// the same (the stable companion of `fuzz/fuzz_targets/demo.rs`).
+#[test]
+fn mutated_demo_files_never_panic() {
+    use ff_formats::demo::{parse, parse_text, BUNDLED};
+    let mut rng = Rng::new(0xdead);
+    let samples: Vec<&str> = BUNDLED.iter().map(|b| b.text).collect();
+    for i in 0..4000 {
+        let text = mutate(samples[i % samples.len()], &mut rng);
+        let run = || {
+            let parsed = parse(Some("m.ffdemo"), &text);
+            let Ok(demo) = parsed.ok() else { return };
+            for (_, t) in demo.texts() {
+                parse_text(t).unwrap();
+            }
+            let written = demo.to_toml();
+            let again = parse(None, &written).ok().unwrap();
+            assert_eq!(again.to_toml(), written);
+        };
+        if catch_unwind(AssertUnwindSafe(run)).is_err() {
+            panic!("panicked on this input:\n{text:?}");
+        }
+    }
+}
