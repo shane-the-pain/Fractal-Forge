@@ -27,3 +27,4 @@ pub mod system;
 #[cfg(test)]
 mod test_gpu;
 pub mod theme;
+pub mod worker_gpu;

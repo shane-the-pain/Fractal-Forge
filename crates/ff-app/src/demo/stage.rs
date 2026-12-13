@@ -126,7 +126,7 @@ impl Blit {
     }
 
     /// A blit drawing into images of `format`.
-    pub(super) fn with_format(
+    fn with_format(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
@@ -579,39 +579,36 @@ impl StageRenderer {
     }
 }
 
-/// Copies the `uv` part of `image` into a new 8-bit texture of `size`
-/// pixels (the zoom ladder keeps its rungs this way, at half the memory).
-pub(super) fn to_rgba8(
+/// An 8-bit RGBA texture of `size` holding `rgba` (rows top to bottom, as
+/// [`read_rgba8`] gives them): how the zoom ladder keeps its rungs, at half
+/// the memory of the stage's format.
+pub(super) fn upload_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    blit: &Blit,
-    image: &wgpu::TextureView,
-    uv: [f32; 4],
     size: [u32; 2],
+    rgba: &[u8],
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ladder rung"),
-        size: wgpu::Extent3d {
-            width: size[0].max(1),
-            height: size[1].max(1),
-            depth_or_array_layers: 1,
+    use wgpu::util::DeviceExt;
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("ladder rung"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
+        wgpu::util::TextureDataOrder::LayerMajor,
+        rgba,
+    );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let quad = Quad {
-        image,
-        rect: [0.0, 0.0, 1.0, 1.0],
-        uv,
-        tint: [1.0; 4],
-        nearest: true,
-    };
-    draw_quads(device, queue, blit, &view, &[quad]);
     (texture, view)
 }
 

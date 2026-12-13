@@ -294,6 +294,47 @@ impl ImageState {
     pub fn whole(&self) -> Option<[u32; 2]> {
         self.whole
     }
+
+    /// Copies a whole image's records to the CPU (blocking), to move the
+    /// image to another device. `None` for a drawing (it keeps its points
+    /// on the GPU) or an image that is not whole.
+    pub fn to_records(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<ImageRecords> {
+        let size = self.whole?;
+        let (s, target) = self.target.as_ref()?;
+        if *s != size || self.drawing.is_some() {
+            return None;
+        }
+        let records = ff_render::read_records(device, queue, target, size[0], size[1]);
+        Some(ImageRecords { size, records })
+    }
+
+    /// The image `records` holds, on `device`, ready to recolor (its colors
+    /// are not drawn until then).
+    pub fn from_records(device: &wgpu::Device, queue: &wgpu::Queue, image: &ImageRecords) -> Self {
+        let [w, h] = image.size;
+        let target = RenderTarget::new(device, w, h);
+        ff_render::write_records(queue, &target, &image.records);
+        Self {
+            target: Some((image.size, target)),
+            whole: Some(image.size),
+            drawing: None,
+        }
+    }
+}
+
+/// A whole image's records on the CPU, on the way from one device to
+/// another (see [`ImageState::to_records`]).
+pub struct ImageRecords {
+    size: [u32; 2],
+    records: Vec<ff_core::PixelRecord>,
+}
+
+impl std::fmt::Debug for ImageRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageRecords")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An L-system, IFS or attractor being drawn on a fixed schedule.
@@ -960,7 +1001,7 @@ impl ExportDialog {
         let rows_done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        let (device, queue) = crate::worker_gpu::of(rs);
         let doc = doc.clone();
         let (size, format) = (self.size, self.format);
         let (rd, c, p) = (Arc::clone(&rows_done), Arc::clone(&cancel), path.clone());
@@ -1080,6 +1121,53 @@ mod tests {
             drawn_to(&[1.0]) != at_once,
             "half the points is not all of them"
         );
+    }
+
+    #[test]
+    fn a_whole_image_moved_to_another_device_recolors_the_same() {
+        let Some(ctx) = gpu() else { return };
+        // Background renders use a device of their own (`worker_gpu`).
+        let (device, queue) =
+            ff_render::request_worker_device(&ctx.adapter, &ctx.device).expect("a second device");
+        let mut doc = Document::default();
+        doc.view.mag = 3.0;
+        let size = [96, 72];
+        let mut worker = Renderer::new(&device, &queue, &doc.palette);
+        worker
+            .render_stage(&device, &queue, &doc, size, 1.0)
+            .unwrap();
+        let mut image = ImageState::default();
+        worker.swap_image(&mut image);
+        let records = image.to_records(&device, &queue).expect("a whole image");
+        let mut moved = ImageState::from_records(&ctx.device, &ctx.queue, &records);
+
+        let mut window = Renderer::new(&ctx.device, &ctx.queue, &doc.palette);
+        window
+            .render_stage(&ctx.device, &ctx.queue, &doc, size, 1.0)
+            .unwrap();
+        let read = |r: &Renderer| {
+            let target = r.output().expect("an image");
+            read_output_rgba(&ctx.device, &ctx.queue, target, size[0], size[1])
+        };
+        let direct = read(&window);
+        // In another palette, so the colors are really drawn again.
+        doc.palette = ff_color::Palette::vga();
+        window.swap_image(&mut moved);
+        assert!(window.recolor_stage(&ctx.device, &ctx.queue, &doc, size));
+        let other = read(&window);
+        assert!(other != direct, "the palette changed");
+        doc.palette = Document::default().palette;
+        assert!(window.recolor_stage(&ctx.device, &ctx.queue, &doc, size));
+        assert!(read(&window) == direct);
+        // Drawings keep their points on the GPU: they do not move.
+        let lorenz = ff_core::attractor::find("lorenz").unwrap();
+        doc.set_drawn(ff_core::drawn::Drawn::Attractor(lorenz));
+        worker
+            .render_stage(&device, &queue, &doc, size, 1.0)
+            .unwrap();
+        let mut drawing = ImageState::default();
+        worker.swap_image(&mut drawing);
+        assert!(drawing.to_records(&device, &queue).is_none());
     }
 
     #[test]

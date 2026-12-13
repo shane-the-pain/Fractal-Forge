@@ -127,7 +127,13 @@ impl LiveStage {
             self.ladder_started = true;
             // The deep layer fills the stage at its quality.
             let ladder_px = size.map(|v| ((v as f32 * quality).round() as u32).max(1));
-            self.ladder = Ladder::start(device, queue, &player.demo, player.timeline(), ladder_px);
+            self.ladder = Ladder::start(
+                (device, queue),
+                crate::worker_gpu::of(render_state),
+                &player.demo,
+                player.timeline(),
+                ladder_px,
+            );
         }
         let mut held = false;
         if let Some(ladder) = self.ladder.as_mut() {

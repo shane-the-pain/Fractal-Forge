@@ -136,6 +136,27 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
 }
 
+/// A second device on `adapter` with the features and limits of `like`, for
+/// threads that render in the background.
+///
+/// wgpu 30 cannot reconfigure a window's surface while another thread submits
+/// work to the device that presents it: `Surface::configure`, which runs on
+/// every resize of the window, fails with "Failed to wait for GPU to come
+/// idle", and an uncaught wgpu error is fatal. Work on a device of its own
+/// never holds the window's up. (wgpu 31 no longer fails there.)
+pub fn request_worker_device(
+    adapter: &wgpu::Adapter,
+    like: &wgpu::Device,
+) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
+    let desc = wgpu::DeviceDescriptor {
+        label: Some("fractal-forge background device"),
+        required_features: like.features(),
+        required_limits: like.limits(),
+        ..Default::default()
+    };
+    pollster::block_on(adapter.request_device(&desc)).map_err(GpuError::RequestDevice)
+}
+
 impl GpuContext {
     /// Creates a headless context on the best adapter for `choice`.
     pub fn new_headless(choice: BackendChoice) -> Result<Self, GpuError> {

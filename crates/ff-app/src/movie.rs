@@ -553,7 +553,7 @@ impl MovieDialog {
         let frames_done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        let (device, queue) = crate::worker_gpu::of(rs);
         let (fd, c) = (Arc::clone(&frames_done), Arc::clone(&cancel));
         let (frames, seconds) = (job.frames, job.seconds());
         let spawned = std::thread::Builder::new()

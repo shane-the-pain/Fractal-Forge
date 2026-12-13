@@ -19,16 +19,20 @@
 //!
 //! Only the live app uses a ladder: a saved movie renders every frame
 //! whole, since it has all the time it needs.
+//!
+//! The worker renders on a device of its own (see [`crate::worker_gpu`]), so
+//! rungs come back as 8-bit pixels and whole views as their records, and
+//! [`Ladder::pump`] puts them on the window's device.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use eframe::egui_wgpu::wgpu;
 use ff_core::{BigComplex, Complex, PixelMap, PrecisionMode};
 
-use super::stage::{to_rgba8, Blit, Provider, StandIn};
+use super::stage::{read_rgba8, upload_rgba8, Provider, StandIn};
 use super::timeline::Timeline;
 use crate::document::Document;
-use crate::export::{image_key, ImageState, Renderer};
+use crate::export::{image_key, ImageRecords, ImageState, Renderer};
 use ff_formats::demo::{smoothstep, Demo};
 
 /// A rung frames this many times the view it is first shown for.
@@ -131,22 +135,26 @@ enum Job {
     },
 }
 
-/// Work done.
+/// Work done, on the CPU (the worker's device is not the window's).
 enum Done {
     Rung {
         dive: usize,
         index: usize,
-        image: Result<(wgpu::Texture, wgpu::TextureView), String>,
+        /// 8-bit RGBA, rows top to bottom.
+        image: Result<Vec<u8>, String>,
     },
     Hold {
         index: usize,
-        image: Result<Box<ImageState>, String>,
+        image: Result<ImageRecords, String>,
     },
 }
 
 /// The zoom ladders of a Showcase and the worker rendering them (see the
 /// module notes).
 pub struct Ladder {
+    /// The window's device and queue, which the finished images go to.
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     dives: Vec<Dive>,
     holds: Vec<Hold>,
     jobs: Sender<Job>,
@@ -174,11 +182,11 @@ impl std::fmt::Debug for Ladder {
 
 impl Ladder {
     /// Plans the ladder of every `ladder = true` camera move in `demo` for
-    /// a stage of `stage` pixels and starts the worker. `None` when the
-    /// demo has no such move.
+    /// a stage of `stage` pixels and starts the worker on `worker`'s device
+    /// (images go to `window`'s). `None` when the demo has no such move.
     pub fn start(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        window: (&wgpu::Device, &wgpu::Queue),
+        worker: (wgpu::Device, wgpu::Queue),
         demo: &Demo,
         timeline: &Timeline,
         stage: [u32; 2],
@@ -244,7 +252,7 @@ impl Ladder {
         let ahead = (RUNG_BUDGET_BYTES / rung_bytes.max(1)).clamp(4, 512) as usize;
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (done_tx, done) = mpsc::channel::<Done>();
-        let (device, queue) = (device.clone(), queue.clone());
+        let (device, queue) = worker;
         let spawned = std::thread::Builder::new()
             .name("zoom ladder".into())
             .spawn(move || work(&device, &queue, &job_rx, &done_tx));
@@ -253,6 +261,8 @@ impl Ladder {
             return None;
         }
         let mut ladder = Self {
+            device: window.0.clone(),
+            queue: window.1.clone(),
             dives,
             holds,
             jobs,
@@ -278,10 +288,14 @@ impl Ladder {
                 Done::Rung { dive, index, image } => {
                     let rung = &mut self.dives[dive].rungs[index];
                     rung.state = match image {
-                        Ok((texture, view)) => RungState::Ready {
-                            _texture: texture,
-                            view,
-                        },
+                        Ok(rgba) => {
+                            let (texture, view) =
+                                upload_rgba8(&self.device, &self.queue, rung.px, &rgba);
+                            RungState::Ready {
+                                _texture: texture,
+                                view,
+                            }
+                        }
                         Err(e) => {
                             self.error.get_or_insert(e);
                             RungState::Failed
@@ -290,7 +304,11 @@ impl Ladder {
                 }
                 Done::Hold { index, image } => {
                     self.holds[index].state = match image {
-                        Ok(image) => HoldState::Ready(image),
+                        Ok(records) => HoldState::Ready(Box::new(ImageState::from_records(
+                            &self.device,
+                            &self.queue,
+                            &records,
+                        ))),
                         Err(e) => {
                             self.error.get_or_insert(e);
                             HoldState::Failed
@@ -542,7 +560,6 @@ pub fn rung_uv(
 /// is dropped.
 fn work(device: &wgpu::Device, queue: &wgpu::Queue, jobs: &Receiver<Job>, done: &Sender<Done>) {
     let mut renderer = Renderer::new(device, queue, &ff_color::Palette::default());
-    let blit = Blit::with_format(device, queue, wgpu::TextureFormat::Rgba8Unorm);
     while let Ok(job) = jobs.recv() {
         let result = match job {
             Job::Rung {
@@ -555,20 +572,22 @@ fn work(device: &wgpu::Device, queue: &wgpu::Queue, jobs: &Receiver<Job>, done: 
                     .render_stage(device, queue, &doc, px, 1.0)
                     .and_then(|()| {
                         let target = renderer.output().ok_or("nothing rendered")?;
-                        let (cw, ch) = target.capacity();
-                        let uv = [0.0, 0.0, px[0] as f32 / cw as f32, px[1] as f32 / ch as f32];
-                        Ok(to_rgba8(device, queue, &blit, target.output_view(), uv, px))
+                        Ok(read_rgba8(device, queue, target.output_texture(), px))
                     });
                 Done::Rung { dive, index, image }
             }
             Job::Hold { index, doc, px } => {
-                let mut image = Box::<ImageState>::default();
+                let mut image = ImageState::default();
                 renderer.swap_image(&mut image);
                 let result = renderer.render_stage(device, queue, &doc, px, 1.0);
                 renderer.swap_image(&mut image);
                 Done::Hold {
                     index,
-                    image: result.map(|()| image),
+                    image: result.and_then(|()| {
+                        image
+                            .to_records(device, queue)
+                            .ok_or_else(|| "the whole view was not whole".to_string())
+                    }),
                 }
             }
         };
@@ -669,9 +688,12 @@ Bottom {
                 .expect("the dive demo");
         let player = super::super::Player::offline(loaded).unwrap();
         let stage = [96, 54];
+        // The worker on a device of its own, as in the app.
+        let worker =
+            ff_render::request_worker_device(&gpu.adapter, &gpu.device).expect("a second device");
         let mut ladder = Ladder::start(
-            &gpu.device,
-            &gpu.queue,
+            (&gpu.device, &gpu.queue),
+            worker,
             &player.demo,
             player.timeline(),
             stage,

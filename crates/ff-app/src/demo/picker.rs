@@ -204,7 +204,7 @@ impl DemoPicker {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
+        let (device, queue) = crate::worker_gpu::of(gpu);
         let cache = crate::settings::config_dir().map(|d| d.join("thumbnails"));
         let sources = wanted.clone();
         let spawned = std::thread::Builder::new()

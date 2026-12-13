@@ -30,14 +30,16 @@ mod thumb;
 mod timer;
 
 pub use codegen::{f32_literal, generate, validate, CodegenError, ShaderOptions, PRELUDE};
-pub use context::{adapter_summary, device_descriptor, BackendChoice, GpuContext, GpuError};
+pub use context::{
+    adapter_summary, device_descriptor, request_worker_device, BackendChoice, GpuContext, GpuError,
+};
 pub use formula::{shader_options, Band, FormulaParams, FormulaPass, FormulaShader};
 pub use geometry::{GeometryJob, GeometryPass, Scene, ORBIT_THREADS, POINTS_PER_PIXEL};
 pub use perturb::{
     glitch_pick, perturb_source, DeepOutcome, PerturbParams, PerturbPass, BAND_ROWS,
 };
 pub use progressive::{preview_size, BatchSizer, FRAME_BUDGET_MS};
-pub use readback::{read_output_rgba, read_records};
+pub use readback::{read_output_rgba, read_records, write_records};
 pub use target::{RenderTarget, OUTPUT_FORMAT};
 pub use thumb::{thumbnail_size, Thumbnail, ThumbnailJob, Thumbnailer};
 pub use timer::{GpuTimer, TimerWrites};
