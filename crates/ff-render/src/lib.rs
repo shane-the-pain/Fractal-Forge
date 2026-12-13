@@ -21,6 +21,7 @@
 mod codegen;
 mod context;
 mod formula;
+mod geometry;
 mod perturb;
 mod progressive;
 mod readback;
@@ -31,6 +32,7 @@ mod timer;
 pub use codegen::{f32_literal, generate, validate, CodegenError, ShaderOptions, PRELUDE};
 pub use context::{adapter_summary, device_descriptor, BackendChoice, GpuContext, GpuError};
 pub use formula::{shader_options, Band, FormulaParams, FormulaPass, FormulaShader};
+pub use geometry::{GeometryJob, GeometryPass, Scene, ORBIT_THREADS, POINTS_PER_PIXEL};
 pub use perturb::{
     glitch_pick, perturb_source, DeepOutcome, PerturbParams, PerturbPass, BAND_ROWS,
 };

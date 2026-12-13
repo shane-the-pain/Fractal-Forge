@@ -16,8 +16,8 @@ use ff_color::{ColorFrame, ColorPass};
 use ff_core::{FeComplex, PrecisionMode};
 use ff_formats::{image_out, png_meta};
 use ff_render::{
-    read_output_rgba, Band, BatchSizer, FormulaParams, FormulaPass, PerturbParams, PerturbPass,
-    RenderTarget,
+    read_output_rgba, Band, BatchSizer, FormulaParams, FormulaPass, GeometryPass, PerturbParams,
+    PerturbPass, RenderTarget, Scene,
 };
 
 use crate::document::Document;
@@ -153,8 +153,17 @@ fn render_export(
     let tmp = path.with_extension(format!("{}.part", format.extension()));
     let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let out = std::io::BufWriter::new(file);
-    let strips =
-        |emit: StripSink| render_strips(device, queue, doc, size, progress, strip_pixels, emit);
+    let strips = |emit: StripSink| {
+        Renderer::new(device, queue, &doc.palette).render(
+            device,
+            queue,
+            doc,
+            size,
+            progress,
+            strip_pixels,
+            emit,
+        )
+    };
     let result = match format {
         ExportFormat::Png => (|| {
             let mut chunks = png_meta::par_chunks(&par, doc.palette.resized(256).colors());
@@ -207,49 +216,147 @@ fn to_u16(v: f32) -> u16 {
     (v.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
-/// Renders `doc` at `size` strip by strip and hands each strip's pixels
-/// (sRGB-encoded RGBA, rows top to bottom) to `emit`.
-fn render_strips(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    doc: &Document,
-    size: [u32; 2],
-    (rows_done, cancel): (&AtomicU32, &AtomicBool),
-    strip_pixels: u64,
-    emit: StripSink,
-) -> Result<(), String> {
-    let [w, h] = size;
-    let full = doc.formula_params(size);
-    let max_pixels = RenderTarget::max_pixels(&device.limits()).min(strip_pixels);
-    let rows_per_strip = strip_rows(w, h, max_pixels);
-    let target = RenderTarget::new(device, w, rows_per_strip);
-    let mut iterate = FormulaPass::new(device);
-    let mut perturb = PerturbPass::new(device);
-    let mut color = ColorPass::new(device, queue, &doc.palette);
-    let frame = ColorFrame::for_params(&full.program);
+/// The passes exports render with, kept from image to image so a movie
+/// compiles its shader once, and can recolor its last frame without
+/// iterating again.
+pub struct Renderer {
+    iterate: FormulaPass,
+    perturb: PerturbPass,
+    color: ColorPass,
+    palette: ff_color::Palette,
+    geometry: Option<GeometryPass>,
+    sizer: BatchSizer,
+    /// The render target and its size in pixels.
+    target: Option<([u32; 2], RenderTarget)>,
+    /// The image size whose records the target holds whole, after an image
+    /// rendered in one piece.
+    whole: Option<[u32; 2]>,
+}
 
-    let mode = doc
-        .precision
-        .filter(|m| *m != PrecisionMode::CpuBignum)
-        .unwrap_or_else(|| PrecisionMode::for_map(&full.map));
-    let deep = matches!(
-        mode,
-        PrecisionMode::PerturbationF32 | PrecisionMode::PerturbationFloatExp
-    );
-    let type_name = doc.builtin().map_or("formula", |t| t.name);
-    let shader = if deep {
-        None
-    } else {
-        Some(
-            iterate
-                .shader(device, &doc.program(), &full.program)
-                .map_err(|e| e.to_string())?,
-        )
-    };
+impl std::fmt::Debug for Renderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renderer")
+            .field("whole", &self.whole)
+            .finish_non_exhaustive()
+    }
+}
 
-    let mut sizer = BatchSizer::default();
-    let mut y0 = 0;
-    {
+impl Renderer {
+    /// Creates the passes.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, palette: &ff_color::Palette) -> Self {
+        Self {
+            iterate: FormulaPass::new(device),
+            perturb: PerturbPass::new(device),
+            color: ColorPass::new(device, queue, palette),
+            palette: palette.clone(),
+            geometry: None,
+            sizer: BatchSizer::default(),
+            target: None,
+            whole: None,
+        }
+    }
+
+    fn use_palette(&mut self, queue: &wgpu::Queue, palette: &ff_color::Palette) {
+        if &self.palette != palette {
+            self.color.set_palette(queue, palette);
+            self.palette = palette.clone();
+        }
+    }
+
+    /// A target of `size`, reusing the last one when it fits exactly.
+    fn take_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> RenderTarget {
+        match self.target.take() {
+            Some((s, t)) if s == size => t,
+            _ => RenderTarget::new(device, size[0], size[1]),
+        }
+    }
+
+    /// Renders `doc` at `size` strip by strip and hands each strip's pixels
+    /// (sRGB-encoded RGBA, rows top to bottom) to `emit` as it is finished.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        size: [u32; 2],
+        progress: (&AtomicU32, &AtomicBool),
+        strip_pixels: u64,
+        emit: StripSink,
+    ) -> Result<(), String> {
+        self.whole = None;
+        self.use_palette(queue, &doc.palette);
+        let full = doc.formula_params(size);
+        let [w, h] = size;
+        let max_pixels = RenderTarget::max_pixels(&device.limits());
+        let rows_per_strip = if doc.drawn().is_some() {
+            // Densities are scaled to the densest pixel of the whole image,
+            // so drawn types cannot come in strips.
+            if u64::from(w) * u64::from(h) > max_pixels {
+                return Err(format!(
+                    "L-systems, IFS and attractors export in one piece, up to {} megapixels on this GPU; choose a smaller size",
+                    max_pixels / 1_000_000
+                ));
+            }
+            h
+        } else {
+            strip_rows(w, h, max_pixels.min(strip_pixels))
+        };
+        let target = self.take_target(device, [w, rows_per_strip]);
+        let result = match doc.drawn() {
+            Some(drawn) => self
+                .draw(device, queue, doc, drawn, &full.map, &target, progress)
+                .and_then(|()| emit(&read_output_rgba(device, queue, &target, w, h))),
+            None => self.iterate_strips(
+                device,
+                queue,
+                doc,
+                &full,
+                (&target, rows_per_strip),
+                progress,
+                emit,
+            ),
+        };
+        if result.is_ok() && rows_per_strip == h {
+            self.whole = Some(size);
+        }
+        self.target = Some(([w, rows_per_strip], target));
+        result
+    }
+
+    /// The iterate and color passes, strip by strip down `full`'s image.
+    #[allow(clippy::too_many_arguments)]
+    fn iterate_strips(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        full: &FormulaParams,
+        (target, rows_per_strip): (&RenderTarget, u32),
+        (rows_done, cancel): (&AtomicU32, &AtomicBool),
+        emit: StripSink,
+    ) -> Result<(), String> {
+        let [w, h] = full.map.size;
+        let frame = ColorFrame::for_params(&full.program);
+        let mode = doc
+            .precision
+            .filter(|m| *m != PrecisionMode::CpuBignum)
+            .unwrap_or_else(|| PrecisionMode::for_map(&full.map));
+        let deep = matches!(
+            mode,
+            PrecisionMode::PerturbationF32 | PrecisionMode::PerturbationFloatExp
+        );
+        let type_name = doc.builtin().map_or("formula", |t| t.name);
+        let shader = if deep {
+            None
+        } else {
+            Some(
+                self.iterate
+                    .shader(device, &doc.program(), &full.program)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        let mut y0 = 0;
         while y0 < h {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".to_string());
@@ -267,8 +374,8 @@ fn render_strips(
                     map,
                     mode == PrecisionMode::PerturbationFloatExp,
                 )?;
-                perturb
-                    .render(device, queue, &target, &center, &pp, MAX_CORRECTIONS)
+                self.perturb
+                    .render(device, queue, target, &center, &pp, MAX_CORRECTIONS)
                     .map_err(|e| e.to_string())?;
             } else if let Some(shader) = &shader {
                 let params = FormulaParams {
@@ -280,7 +387,7 @@ fn render_strips(
                     if cancel.load(Ordering::Relaxed) {
                         return Err("cancelled".to_string());
                     }
-                    let end = (row + sizer.rows(w)).min(sh);
+                    let end = (row + self.sizer.rows(w)).min(sh);
                     let band = Band {
                         rows: row..end,
                         origin: [0, y0],
@@ -290,11 +397,11 @@ fn render_strips(
                         device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("export band"),
                         });
-                    iterate.encode_band(
+                    self.iterate.encode_band(
                         device,
                         queue,
                         &mut encoder,
-                        &target,
+                        target,
                         shader,
                         &params,
                         &band,
@@ -302,7 +409,7 @@ fn render_strips(
                     );
                     queue.submit([encoder.finish()]);
                     let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                    sizer.record(
+                    self.sizer.record(
                         u64::from(w) * u64::from(end - row),
                         start.elapsed().as_secs_f64() * 1e3,
                     );
@@ -310,29 +417,109 @@ fn render_strips(
                     row = end;
                 }
             }
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("export color"),
-            });
-            color.encode(
-                device,
-                queue,
-                &mut encoder,
-                target.records(),
-                target.output_view(),
-                target.generation(),
-                [w, sh],
-                &doc.colors,
-                &frame,
-                None,
-            );
-            queue.submit([encoder.finish()]);
-            let pixels = read_output_rgba(device, queue, &target, w, sh);
+            self.color_pass(device, queue, doc, target, [w, sh], &frame);
+            let pixels = read_output_rgba(device, queue, target, w, sh);
             emit(&pixels)?;
             y0 += sh;
             rows_done.store(y0, Ordering::Relaxed);
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Colors the last image again with `doc`'s colors, without iterating,
+    /// when it was `size` and rendered in one piece. Returns false (doing
+    /// nothing) otherwise.
+    pub fn recolor(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        size: [u32; 2],
+        emit: StripSink,
+    ) -> Result<bool, String> {
+        if self.whole != Some(size) {
+            return Ok(false);
+        }
+        let Some((_, target)) = self.target.take() else {
+            return Ok(false);
+        };
+        self.use_palette(queue, &doc.palette);
+        let frame = if doc.drawn().is_some() {
+            ColorFrame::DRAWN
+        } else {
+            ColorFrame::for_params(&doc.formula_params(size).program)
+        };
+        self.color_pass(device, queue, doc, &target, size, &frame);
+        let pixels = read_output_rgba(device, queue, &target, size[0], size[1]);
+        self.target = Some((size, target));
+        emit(&pixels)?;
+        Ok(true)
+    }
+
+    fn color_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        target: &RenderTarget,
+        size: [u32; 2],
+        frame: &ColorFrame,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("export color"),
+        });
+        self.color.encode(
+            device,
+            queue,
+            &mut encoder,
+            target.records(),
+            target.output_view(),
+            target.generation(),
+            size,
+            &doc.colors,
+            frame,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+    }
+
+    /// Draws an L-system, IFS or attractor into `target` (the whole image)
+    /// and colors it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        drawn: &ff_core::drawn::Drawn,
+        map: &ff_core::PixelMap,
+        target: &RenderTarget,
+        (rows_done, cancel): (&AtomicU32, &AtomicBool),
+    ) -> Result<(), String> {
+        let h = map.size[1];
+        let geometry = self
+            .geometry
+            .get_or_insert_with(|| GeometryPass::new(device));
+        let (scene, _) = Scene::for_drawn(drawn, doc.drawn_params(), doc.max_iter());
+        let mut job = geometry.start(device, queue, target, map, &scene);
+        while !job.is_done() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            let start = Instant::now();
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("export drawn batch"),
+            });
+            let units = job.encode_batch(geometry, queue, &mut encoder, None);
+            queue.submit([encoder.finish()]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            job.record(units, start.elapsed().as_secs_f64() * 1e3);
+            rows_done.store((job.progress() * h as f32) as u32, Ordering::Relaxed);
+        }
+        self.color_pass(device, queue, doc, target, map.size, &ColorFrame::DRAWN);
+        rows_done.store(h, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 struct Job {
@@ -603,6 +790,19 @@ mod tests {
             .filter(|(p, q)| p.0.iter().zip(q.0).any(|(x, y)| x.abs_diff(y) > 2))
             .count();
         n as f64 / f64::from(a.width() * a.height())
+    }
+
+    #[test]
+    fn drawn_types_export_in_one_piece() {
+        let Some(ctx) = gpu() else { return };
+        let mut doc = Document::default();
+        let lorenz = ff_core::attractor::find("lorenz").unwrap();
+        doc.set_drawn(ff_core::drawn::Drawn::Attractor(lorenz));
+        // Strip budgets do not apply: the image is drawn whole.
+        let img = export(&ctx, &doc, [120, 90], 120 * 10, "lorenz");
+        let first = img.get_pixel(0, 0);
+        let lit = img.pixels().filter(|p| *p != first).count();
+        assert!(lit > 500, "only {lit} pixels drawn");
     }
 
     #[test]

@@ -14,8 +14,8 @@ use ff_core::ir::ProgramParams;
 use ff_core::{BigComplex, Complex, FeComplex, PixelMap, PrecisionMode};
 use ff_render::{
     glitch_pick, preview_size, read_records, Band, BatchSizer, FormulaParams, FormulaPass,
-    FormulaShader, GpuTimer, PerturbParams, PerturbPass, RenderTarget, ThumbnailJob, Thumbnailer,
-    BAND_ROWS,
+    FormulaShader, GeometryJob, GeometryPass, GpuTimer, PerturbParams, PerturbPass, RenderTarget,
+    Scene, ThumbnailJob, Thumbnailer, BAND_ROWS,
 };
 
 use crate::document::{scroll_action, Document, ScrollAction, ScrollSource, ScrollUnit, Source};
@@ -347,6 +347,19 @@ enum F32Stage {
     Full(u32),
 }
 
+/// A drawn image (L-system, IFS or attractor) in the making: one batch of
+/// points, orbits, rows or lines per frame, the whole image recolored after
+/// each (densities are scaled to the densest pixel so far).
+struct DrawnJob {
+    key: IterateKey,
+    job: GeometryJob,
+    /// Set once the GPU has finished the last batch.
+    idle: Arc<AtomicBool>,
+    /// When the batch in flight was submitted, and its size in units.
+    batch: Option<(Instant, u64)>,
+    started: Instant,
+}
+
 /// A render target with its egui texture.
 #[derive(Default)]
 struct Layer {
@@ -425,6 +438,8 @@ pub struct CanvasRenderer {
     perturb: PerturbPass,
     deep: Option<DeepJob>,
     f32_job: Option<F32Job>,
+    geometry: Option<GeometryPass>,
+    drawn_job: Option<DrawnJob>,
     sizer: BatchSizer,
     color: ColorPass,
     preview_color: ColorPass,
@@ -483,6 +498,8 @@ impl CanvasRenderer {
             perturb: PerturbPass::new(device),
             deep: None,
             f32_job: None,
+            geometry: None,
+            drawn_job: None,
             sizer: BatchSizer::default(),
             color: ColorPass::new(device, queue, &Palette::default()),
             preview_color: ColorPass::new(device, queue, &Palette::default()),
@@ -533,7 +550,7 @@ impl CanvasRenderer {
 
     /// Whether an image is still coming in.
     pub fn busy(&self) -> bool {
-        self.deep.is_some() || self.f32_job.is_some()
+        self.deep.is_some() || self.f32_job.is_some() || self.drawn_job.is_some()
     }
 
     /// Renders `doc` for a canvas of `size` pixels if anything changed, a
@@ -552,6 +569,7 @@ impl CanvasRenderer {
             // Batches already submitted wrote to the old records.
             self.deep = None;
             self.f32_job = None;
+            self.drawn_job = None;
             self.thumbnail = None;
         }
         let small_size = preview_size(render_size);
@@ -577,7 +595,11 @@ impl CanvasRenderer {
             params: params.program.clone(),
             precision: doc.precision,
         };
-        let frame = ColorFrame::for_params(&params.program);
+        let frame = if doc.drawn().is_some() {
+            ColorFrame::DRAWN
+        } else {
+            ColorFrame::for_params(&params.program)
+        };
         let mut recolor = self.last_colors != Some((doc.colors, frame));
         if self.palette != doc.palette {
             let queue = &self.render_state.queue;
@@ -589,7 +611,8 @@ impl CanvasRenderer {
 
         let shown = self.last_iterate.as_ref() == Some(&key);
         let in_progress = self.deep.as_ref().is_some_and(|j| j.key == key)
-            || self.f32_job.as_ref().is_some_and(|j| j.key == key);
+            || self.f32_job.as_ref().is_some_and(|j| j.key == key)
+            || self.drawn_job.as_ref().is_some_and(|j| j.key == key);
         if !shown && !in_progress {
             self.start(doc, &key, &params);
         }
@@ -624,6 +647,23 @@ impl CanvasRenderer {
             }
         }
 
+        // Drawn work for this frame: each batch recolors the whole image.
+        let mut drawn_drew = false;
+        if self.drawn_job.is_some() {
+            match self.advance_drawn(&device, &queue, doc, &frame, render_size) {
+                F32Step::Waiting => {}
+                F32Step::Drew(_) => drawn_drew = true,
+                F32Step::Finished => {
+                    if let Some(job) = self.drawn_job.take() {
+                        self.last_render_s = Some(job.started.elapsed().as_secs_f64());
+                        self.last_iterate = Some(job.key);
+                    }
+                    self.rendered_size = render_size;
+                    self.progress = None;
+                }
+            }
+        }
+
         // f32 work for this frame.
         let mut f32_drew = None;
         if self.f32_job.is_some() {
@@ -650,14 +690,14 @@ impl CanvasRenderer {
         // color only the rows they wrote, so a color change recolors the
         // whole image and its preview; deep bands are colored here.
         let have_image = self.last_iterate.is_some() || self.busy();
-        if (recolor && have_image) || deep_drew {
+        if (recolor && have_image && !drawn_drew) || deep_drew {
             let timed = recolor && !deep_drew;
             self.color_full(&device, &queue, doc, &frame, render_size, timed);
         }
         if recolor && self.f32_job.is_some() {
             self.color_preview(&device, &queue, doc, &frame);
         }
-        if recolor || deep_drew || f32_drew.is_some() {
+        if recolor || deep_drew || drawn_drew || f32_drew.is_some() {
             self.last_colors = Some((doc.colors, frame));
         }
 
@@ -689,6 +729,11 @@ impl CanvasRenderer {
     /// Starts rendering `key`: perturbation when the view is too deep for
     /// `f32` (or the user forced it), plain `f32` otherwise.
     fn start(&mut self, doc: &Document, key: &IterateKey, params: &FormulaParams) {
+        self.drawn_job = None;
+        if let Some(drawn) = doc.drawn() {
+            self.start_drawn(doc, drawn, key, params);
+            return;
+        }
         let auto = PrecisionMode::for_map(&params.map);
         let mode = match doc.precision {
             Some(PrecisionMode::CpuBignum) | None => auto,
@@ -761,6 +806,96 @@ impl CanvasRenderer {
                 }
             }
         }
+    }
+
+    /// Starts drawing an L-system, IFS or attractor into the full layer.
+    fn start_drawn(
+        &mut self,
+        doc: &Document,
+        drawn: &ff_core::drawn::Drawn,
+        key: &IterateKey,
+        params: &FormulaParams,
+    ) {
+        self.thumbnail = None;
+        self.deep = None;
+        self.deep_status = None;
+        self.f32_job = None;
+        self.precision = PrecisionMode::F32;
+        self.error = None;
+        let Some(target) = self.full.target.as_ref() else {
+            return;
+        };
+        let device = &self.render_state.device;
+        let queue = &self.render_state.queue;
+        let geometry = self
+            .geometry
+            .get_or_insert_with(|| GeometryPass::new(device));
+        let (scene, truncated) = Scene::for_drawn(drawn, doc.drawn_params(), doc.max_iter());
+        self.notice = truncated.then(|| {
+            format!(
+                "The drawing stops at {} lines; lower the order to see all of it",
+                ff_core::drawn::MAX_SEGMENTS
+            )
+        });
+        let job = geometry.start(device, queue, target, &params.map, &scene);
+        self.drawn_job = Some(DrawnJob {
+            key: key.clone(),
+            job,
+            idle: Arc::new(AtomicBool::new(true)),
+            batch: None,
+            started: Instant::now(),
+        });
+        self.progress = Some(0.0);
+    }
+
+    /// Does this frame's share of a drawn image: one batch, then colors.
+    fn advance_drawn(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        frame: &ColorFrame,
+        size: [u32; 2],
+    ) -> F32Step {
+        let (Some(dj), Some(target), Some(geometry)) = (
+            self.drawn_job.as_mut(),
+            self.full.target.as_ref(),
+            self.geometry.as_ref(),
+        ) else {
+            return F32Step::Waiting;
+        };
+        if !dj.idle.load(Ordering::Acquire) {
+            return F32Step::Waiting;
+        }
+        if let Some((t, units)) = dj.batch.take() {
+            dj.job.record(units, t.elapsed().as_secs_f64() * 1e3);
+        }
+        if dj.job.is_done() {
+            return F32Step::Finished;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("canvas drawn batch"),
+        });
+        let units = dj.job.encode_batch(geometry, queue, &mut encoder, None);
+        self.color.encode(
+            device,
+            queue,
+            &mut encoder,
+            target.records(),
+            target.output_view(),
+            target.generation(),
+            size,
+            &doc.colors,
+            frame,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        dj.idle.store(false, Ordering::Release);
+        let flag = Arc::clone(&dj.idle);
+        queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+        dj.batch = Some((Instant::now(), units));
+        self.progress = Some(dj.job.progress());
+        F32Step::Drew(false)
     }
 
     /// Does this frame's share of an f32 image.
@@ -1326,7 +1461,7 @@ pub fn canvas_ui(
         let (x, y) = to_px(p);
         doc.view.center + frame.point(x, y)
     });
-    if state.orbits {
+    if state.orbits && doc.drawn().is_none() {
         if let (Some(c), Some(p)) = (cursor, response.hover_pos()) {
             let (x, y) = to_px(p);
             draw_orbit(&painter, doc, &frame, c, [x as u32, y as u32], from_px);

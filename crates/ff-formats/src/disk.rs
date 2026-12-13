@@ -137,7 +137,21 @@ pub fn load_entry(
         let file_name = found.file_name().map(|n| n.to_string_lossy().into_owned());
         Ok(FrmFile::parse(file_name.as_deref(), &text))
     };
-    let mut resolved = resolve(&view, &par.formulas, &mut open).map_err(|e| e.to_string())?;
+    let mut open_text = |name: &str| -> Result<(String, String), String> {
+        let found = find_file(name, &dirs).ok_or_else(|| {
+            format!("`{name}` not found (looked next to the .par file and in the formula folders)")
+        })?;
+        let text = read_text(&found).map_err(|e| format!("reading {}: {e}", found.display()))?;
+        let file_name = found
+            .file_name()
+            .map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
+        Ok((file_name, text))
+    };
+    let resolved = match crate::resolve_drawn(&view, &par.embedded, &mut open_text) {
+        Some(r) => r,
+        None => resolve(&view, &par.formulas, &mut open),
+    };
+    let mut resolved = resolved.map_err(|e| e.to_string())?;
     warnings.append(&mut resolved.warnings);
     if let Some(name) = resolved.coloring.map_name.clone() {
         match stored_map {
@@ -183,6 +197,78 @@ pub fn read_map(path: &Path) -> Result<(Vec<[u8; 3]>, Vec<String>), String> {
         .map(|w| format!("{file}: {w}"))
         .collect();
     Ok((map.to_256(crate::MapFill::Stretch), warnings))
+}
+
+/// Reads entry `entry` (or the first one) of the `.l` or `.ifs` file at
+/// `path`: the fractal with its default parameters, and the file's warnings
+/// about that entry.
+pub fn load_drawn(
+    path: &Path,
+    entry: Option<&str>,
+) -> Result<(crate::DrawnFractal, Vec<String>), String> {
+    use std::sync::Arc;
+
+    use ff_core::drawn::Drawn;
+
+    let kind = FileKind::of(path);
+    let text = read_text(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let file = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let pick = |names: Vec<String>| -> Result<String, String> {
+        match entry {
+            Some(want) => names
+                .iter()
+                .find(|n| n.eq_ignore_ascii_case(want))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "{} has no entry `{want}`; it has: {}",
+                        path.display(),
+                        if names.is_empty() {
+                            "none".to_string()
+                        } else {
+                            names.join(", ")
+                        }
+                    )
+                }),
+            None => names
+                .first()
+                .cloned()
+                .ok_or_else(|| format!("{} has no entries", path.display())),
+        }
+    };
+    let (drawn, warnings) = match kind {
+        Some(FileKind::LSystem) => {
+            let name = pick(entry_names(FileKind::LSystem, &text))?;
+            let e = crate::lsys::find(&text, &name)
+                .ok_or_else(|| format!("{}: no entry `{name}`", path.display()))?;
+            let system = e.system.map_err(|err| format!("{name}: {err}"))?;
+            (
+                Drawn::LSystem {
+                    system: Arc::new(system),
+                    file,
+                },
+                e.warnings,
+            )
+        }
+        Some(FileKind::Ifs) => {
+            let name = pick(entry_names(FileKind::Ifs, &text))?;
+            let e = crate::ifs::find(&text, &name)
+                .ok_or_else(|| format!("{}: no entry `{name}`", path.display()))?;
+            let system = e.system.map_err(|err| format!("{name}: {err}"))?;
+            (
+                Drawn::Ifs {
+                    system: Arc::new(system),
+                    file,
+                },
+                e.warnings,
+            )
+        }
+        _ => return Err(format!("{} is not a .l or .ifs file", path.display())),
+    };
+    let params = drawn.default_params();
+    Ok((crate::DrawnFractal { drawn, params }, warnings))
 }
 
 /// The kinds of file the library lists.

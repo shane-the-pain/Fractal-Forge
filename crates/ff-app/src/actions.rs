@@ -21,6 +21,8 @@ pub enum Action {
     SaveImage,
     /// Export a large image.
     Export,
+    /// Export a zoom or color cycling movie.
+    ExportMovie,
     /// Back to the previous view.
     Undo,
     /// Forward again.
@@ -61,6 +63,8 @@ pub enum Action {
     Search,
     /// Choose a fractal type.
     ChooseType,
+    /// The evolver: a grid of variations.
+    Evolver,
     /// Inspector: Parameters.
     TabParameters,
     /// Inspector: Location.
@@ -143,6 +147,7 @@ const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> {
 
 const NONE: Modifiers = Modifiers::NONE;
 const CMD: Modifiers = Modifiers::COMMAND;
+const CTRL: Modifiers = Modifiers::CTRL;
 const CMD_SHIFT: Modifiers = Modifiers {
     alt: false,
     ctrl: false,
@@ -171,6 +176,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(SavePar, "Save parameters…", "Save this image as a .par entry", File, true, key(CMD, Key::S), key(NONE, Key::B)),
     action!(SaveImage, "Save image…", "Save the canvas as a PNG with its parameters inside", File, true, key(CMD_SHIFT, Key::S), key(NONE, Key::S)),
     action!(Export, "Export…", "Render a large image (up to 16K) to a PNG file", File, true, key(CMD_SHIFT, Key::E), None),
+    action!(ExportMovie, "Export movie…", "A zoom through views you pick, or a looping color cycle, as MP4 or GIF (with ffmpeg) or PNG frames", File, false, key(CMD_SHIFT, Key::M), None),
     action!(Bookmark, "Bookmark this view", "Keep this image in the Library's Bookmarks", File, true, key(CMD, Key::D), None),
     action!(Settings, "Settings…", "Theme, render quality, mouse tool and library folders", File, false, key(CMD, Key::Comma), None),
     action!(Undo, "Undo", "Back to the previous view", Edit, true, key(CMD, Key::Z), key(NONE, Key::Backslash)),
@@ -190,6 +196,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(RenderQuality, "Render quality", "Full resolution, or half for speed", View, true, None, key(NONE, Key::V)),
     action!(Theme, "Light or dark theme", "Switch between the dark and light themes", View, false, key(CMD_SHIFT, Key::T), None),
     action!(ChooseType, "Choose type…", "Pick a fractal type", Fractal, false, None, key(NONE, Key::T)),
+    action!(Evolver, "Evolver…", "A grid of variations on the image; click one to take it and evolve from there", Fractal, false, key(CMD, Key::E), key(CTRL, Key::E)),
     action!(JuliaToggle, "Mandelbrot/Julia toggle", "The Julia set for the point under the cursor, or back to the Mandelbrot form", Fractal, true, None, key(NONE, Key::Space)),
     action!(Precision, "Precision mode", "Auto, f32, perturbation or floatexp", Fractal, false, None, key(NONE, Key::F)),
     action!(TabParameters, "Parameters", "Inspector: type, p1..p5, functions, bailout, iterations", Fractal, false, None, key(NONE, Key::Z)),

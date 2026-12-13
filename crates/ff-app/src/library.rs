@@ -9,7 +9,10 @@ use std::sync::{mpsc, Arc};
 
 use eframe::egui::{self, RichText};
 use ff_color::Palette;
+use ff_core::attractor::{AttractorType, ATTRACTOR_TYPES};
+use ff_core::drawn::Drawn;
 use ff_formats::disk::{FileKind, IndexedFile};
+use ff_formats::par::EmbeddedKind;
 use ff_formats::{disk, png_meta, resolve, ParFile};
 use ff_formula::builtins::{BuiltinType, Group, BUILTIN_TYPES};
 use ff_formula::{FormulaError, FrmFile};
@@ -23,6 +26,8 @@ pub enum FileContent {
     Frm(FrmFile),
     /// Saved images, with any embedded formulas.
     Par(ParFile),
+    /// L-systems (`.l`) or iterated function systems (`.ifs`): their names.
+    Drawn(Vec<String>),
 }
 
 /// An opened file.
@@ -70,6 +75,8 @@ pub fn load(path: &Path) -> Result<LoadedFile, String> {
     let content = match ext.as_str() {
         "frm" => FileContent::Frm(FrmFile::parse(Some(&name), &text)),
         "par" => FileContent::Par(ParFile::parse(Some(&name), &text)),
+        "l" => FileContent::Drawn(disk::entry_names(FileKind::LSystem, &text)),
+        "ifs" => FileContent::Drawn(disk::entry_names(FileKind::Ifs, &text)),
         _ => {
             let par = ParFile::parse(Some(&name), &text);
             if par.entries.iter().any(|e| e.get("type").is_some()) {
@@ -81,7 +88,8 @@ pub fn load(path: &Path) -> Result<LoadedFile, String> {
     };
     let count = match &content {
         FileContent::Frm(f) => f.entries.len(),
-        FileContent::Par(p) => p.entries.len() + p.formulas.entries.len(),
+        FileContent::Par(p) => p.entries.len() + p.embedded.len(),
+        FileContent::Drawn(names) => names.len(),
     };
     if count == 0 {
         return Err(format!("{name}: no entries found"));
@@ -141,6 +149,10 @@ pub enum Pick {
     ParEntry(usize, usize),
     /// A file in an indexed folder, and the entry name (none for a `.map`).
     Indexed(PathBuf, FileKind, Option<String>),
+    /// Entry `j` of opened `.l` or `.ifs` file `i`.
+    Drawn(usize, usize),
+    /// An attractor.
+    Attractor(&'static AttractorType),
 }
 
 /// A folder the Library indexes, with what was found in it.
@@ -241,11 +253,6 @@ impl Library {
     pub fn open_file(&mut self, path: &Path, doc: &mut Document) {
         match FileKind::of(path) {
             Some(FileKind::Map) => self.apply_map(path, doc),
-            Some(FileKind::LSystem | FileKind::Ifs) => {
-                self.message = Some(Message::Info(
-                    "L-system and IFS files render from milestone M6".into(),
-                ))
-            }
             _ => {
                 let png = path
                     .extension()
@@ -332,6 +339,10 @@ impl Library {
                         .position(|e| e.name.eq_ignore_ascii_case(entry))
                         .map(|j| Pick::Embedded(i, j))
                 }),
+            FileContent::Drawn(names) => names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(entry))
+                .map(|j| Pick::Drawn(i, j)),
         };
         match pick {
             Some(pick) => self.apply(pick, doc),
@@ -344,17 +355,100 @@ impl Library {
         }
     }
 
+    /// Shows entry `name` of the `.l` or `.ifs` file at `path`.
+    fn apply_drawn_file(&mut self, path: &Path, name: &str, doc: &mut Document) {
+        match disk::load_drawn(path, Some(name)) {
+            Ok((d, warnings)) => {
+                doc.set_drawn(d.drawn);
+                if !warnings.is_empty() {
+                    self.message = Some(Message::Info(format!("{name}: {}", warnings.join("\n"))));
+                }
+            }
+            Err(e) => self.message = Some(Message::Error(e)),
+        }
+    }
+
+    /// Shows an L-system or IFS defined inside the `.par` file at `path`
+    /// (`lsys:name` or `ifs:name`).
+    fn apply_embedded_drawn(
+        &mut self,
+        path: &Path,
+        kind: EmbeddedKind,
+        name: &str,
+        doc: &mut Document,
+    ) {
+        let text = match disk::read_text(path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.message = Some(Message::Error(format!("{}: {e}", path.display())));
+                return;
+            }
+        };
+        let par = ParFile::parse(None, &text);
+        let Some(e) = par
+            .embedded
+            .iter()
+            .find(|e| e.kind == kind && e.name.eq_ignore_ascii_case(name))
+        else {
+            self.message = Some(Message::Error(format!("no `{name}` in {}", path.display())));
+            return;
+        };
+        let file = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let parsed = match kind {
+            EmbeddedKind::LSystem => ff_formats::lsys::find(&e.text, name).map(|l| {
+                (
+                    l.system.map(|s| Drawn::LSystem {
+                        system: Arc::new(s),
+                        file: file.clone(),
+                    }),
+                    l.warnings,
+                )
+            }),
+            EmbeddedKind::Ifs => ff_formats::ifs::find(&e.text, name).map(|f| {
+                (
+                    f.system.map(|s| Drawn::Ifs {
+                        system: Arc::new(s),
+                        file: file.clone(),
+                    }),
+                    f.warnings,
+                )
+            }),
+            EmbeddedKind::Formula => None,
+        };
+        match parsed {
+            Some((Ok(d), warnings)) => {
+                doc.set_drawn(d);
+                if !warnings.is_empty() {
+                    self.message = Some(Message::Info(warnings.join("\n")));
+                }
+            }
+            Some((Err(err), _)) => self.message = Some(Message::Error(err)),
+            None => self.message = Some(Message::Error(format!("no `{name}` in {file}"))),
+        }
+    }
+
     /// Shows what was picked.
     pub fn apply(&mut self, pick: Pick, doc: &mut Document) {
         self.message = None;
         match pick {
             Pick::Builtin(t) => doc.set_builtin(t),
+            Pick::Attractor(t) => doc.set_drawn(Drawn::Attractor(t)),
+            Pick::Drawn(i, j) => {
+                let file = &self.files[i];
+                let FileContent::Drawn(names) = &file.content else {
+                    return;
+                };
+                let path = file.path.clone();
+                let name = names[j].clone();
+                self.apply_drawn_file(&path, &name, doc);
+            }
             Pick::Indexed(path, kind, entry) => match kind {
                 FileKind::Map => self.apply_map(&path, doc),
                 FileKind::LSystem | FileKind::Ifs => {
-                    self.message = Some(Message::Info(
-                        "L-systems and IFS render from milestone M6".into(),
-                    ))
+                    let Some(name) = entry else { return };
+                    self.apply_drawn_file(&path, &name, doc);
                 }
                 FileKind::Par | FileKind::Frm => {
                     let entry = entry.map(|e| match e.split_once(':') {
@@ -363,12 +457,14 @@ impl Library {
                         }
                         _ => e,
                     });
-                    if let Some(e) = &entry {
-                        let lower = e.to_ascii_lowercase();
-                        if lower.starts_with("lsys:") || lower.starts_with("ifs:") {
-                            self.message = Some(Message::Info(
-                                "L-systems and IFS render from milestone M6".into(),
-                            ));
+                    if let Some((prefix, name)) = entry.as_deref().and_then(|e| e.split_once(':')) {
+                        let kind = match prefix.to_ascii_lowercase().as_str() {
+                            "lsys" => Some(EmbeddedKind::LSystem),
+                            "ifs" => Some(EmbeddedKind::Ifs),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            self.apply_embedded_drawn(&path, kind, name, doc);
                             return;
                         }
                     }
@@ -380,6 +476,7 @@ impl Library {
                 let (frm, text) = match &file.content {
                     FileContent::Frm(f) => (f, f.text.as_str()),
                     FileContent::Par(p) => (&p.formulas, p.formulas.text.as_str()),
+                    FileContent::Drawn(_) => return,
                 };
                 let entry = &frm.entries[j];
                 match frm.compile(entry) {
@@ -428,7 +525,22 @@ impl Library {
                     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                     Ok(FrmFile::parse(file_name.as_deref(), &text))
                 };
-                match resolve(&view, &par.formulas, &mut open) {
+                let mut open_text = |name: &str| -> Result<(String, String), String> {
+                    let path = disk::find_file(name, &dirs)
+                        .ok_or_else(|| format!("`{name}` not found; drop it on the window too"))?;
+                    let text =
+                        disk::read_text(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let file_name = path
+                        .file_name()
+                        .map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
+                    Ok((file_name, text))
+                };
+                let resolved = match ff_formats::resolve_drawn(&view, &par.embedded, &mut open_text)
+                {
+                    Some(r) => r,
+                    None => resolve(&view, &par.formulas, &mut open),
+                };
+                match resolved {
                     Ok(mut r) => {
                         if let Some(stored) = &file.stored_map {
                             if r.coloring.map_name.is_some() {
@@ -546,7 +658,8 @@ impl Library {
         }
         let current = match &doc.source {
             Source::Builtin(t) => Some(t.name),
-            Source::Formula { .. } => None,
+            Source::Drawn(ff_core::drawn::Drawn::Attractor(t)) => Some(t.name),
+            Source::Formula { .. } | Source::Drawn(_) => None,
         };
         // Opened files and library folders come first once there are any:
         // they are what the user came for.
@@ -582,10 +695,26 @@ impl Library {
         if self.folders.is_empty() {
             self.folders_ui(ui, &mut pick, &mut action);
         }
-        egui::CollapsingHeader::new("L-systems, IFS, attractors")
+        egui::CollapsingHeader::new("Attractors")
             .default_open(false)
             .show(ui, |ui| {
-                ui.label(RichText::new("Arrive in M6").weak().italics());
+                for t in ATTRACTOR_TYPES {
+                    let r = ui
+                        .selectable_label(current == Some(t.name), t.title)
+                        .interact(egui::Sense::drag());
+                    r.dnd_set_drag_payload(Pick::Attractor(t));
+                    if r.on_hover_text(t.name).clicked() {
+                        pick = Some(Pick::Attractor(t));
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "L-systems and IFS come from .l and .ifs files: drop them on the \
+                         window or add your Fractint folder.",
+                    )
+                    .weak()
+                    .small(),
+                );
             });
         if let Some(pick) = pick {
             self.apply(pick, doc);
@@ -670,6 +799,14 @@ impl Library {
                 ));
             }
         }
+        for t in ATTRACTOR_TYPES {
+            if hit(t.name) || hit(t.title) {
+                hits.push((
+                    format!("{}  ·  attractor", t.title),
+                    Hit::Pick(Pick::Attractor(t)),
+                ));
+            }
+        }
         for (i, file) in self.files.iter().enumerate() {
             let names: Vec<(String, Pick)> = match &file.content {
                 FileContent::Frm(f) => f
@@ -690,6 +827,11 @@ impl Library {
                             .enumerate()
                             .map(|(j, e)| (format!("frm:{}", e.name), Pick::Embedded(i, j))),
                     )
+                    .collect(),
+                FileContent::Drawn(names) => names
+                    .iter()
+                    .enumerate()
+                    .map(|(j, n)| (n.clone(), Pick::Drawn(i, j)))
                     .collect(),
             };
             for (name, p) in names {
@@ -772,9 +914,11 @@ impl Library {
             .show(ui, |ui| {
                 if self.files.is_empty() {
                     ui.label(
-                        RichText::new("Drop .frm or .par files on the window to open them.")
-                            .weak()
-                            .italics(),
+                        RichText::new(
+                            "Drop .par, .frm, .l or .ifs files on the window to open them.",
+                        )
+                        .weak()
+                        .italics(),
                     );
                 }
                 for (i, file) in self.files.iter().enumerate() {
@@ -815,6 +959,31 @@ impl Library {
                                         .clicked()
                                     {
                                         *pick = Some(Pick::Embedded(i, j));
+                                    }
+                                }
+                                for e in p
+                                    .embedded
+                                    .iter()
+                                    .filter(|e| e.kind != EmbeddedKind::Formula)
+                                {
+                                    let label = e.to_text_name();
+                                    if ui.selectable_label(false, &label).clicked() {
+                                        *pick = Some(Pick::Indexed(
+                                            file.path.clone(),
+                                            FileKind::Par,
+                                            Some(label),
+                                        ));
+                                    }
+                                }
+                            }
+                            FileContent::Drawn(names) => {
+                                for (j, name) in names.iter().enumerate() {
+                                    let r = ui
+                                        .selectable_label(false, name)
+                                        .interact(egui::Sense::drag());
+                                    r.dnd_set_drag_payload(Pick::Drawn(i, j));
+                                    if r.clicked() {
+                                        *pick = Some(Pick::Drawn(i, j));
                                     }
                                 }
                             }
@@ -922,24 +1091,11 @@ fn file_ui(ui: &mut egui::Ui, file: &IndexedFile, id: (usize, usize), pick: &mut
         .default_open(false)
         .show(ui, |ui| {
             for name in &file.entries {
-                let later = matches!(file.kind, FileKind::LSystem | FileKind::Ifs)
-                    || name.to_ascii_lowercase().starts_with("lsys:")
-                    || name.to_ascii_lowercase().starts_with("ifs:");
-                let label = if later {
-                    RichText::new(name).weak()
-                } else {
-                    RichText::new(name)
-                };
                 let r = ui
-                    .selectable_label(false, label)
+                    .selectable_label(false, name)
                     .interact(egui::Sense::drag());
                 let entry = Pick::Indexed(file.path.clone(), file.kind, Some(name.clone()));
                 r.dnd_set_drag_payload(entry.clone());
-                let r = if later {
-                    r.on_hover_text("Renders from milestone M6")
-                } else {
-                    r
-                };
                 if r.clicked() {
                     *pick = Some(entry);
                 }
@@ -957,6 +1113,55 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn l_and_ifs_files_open_and_their_entries_draw() {
+        let l = temp(
+            "plants.l",
+            "Stick {\n Angle 4\n Axiom F\n F=F+F-F\n}\nBroken {\n Angle 4\n}\n",
+        );
+        let ifs = temp(
+            "shapes.ifs",
+            "half {\n .5 0 0 .5 0 0 .5\n .5 0 0 .5 .5 .5 .5\n}\n",
+        );
+        let par = temp(
+            "drawn.par",
+            "Plant { type=lsystem lfile=plants.l lname=stick params=3 }\n\
+             Own { type=lsystem lname=Mine }\n\
+             lsys:Mine {\n Angle 6\n Axiom F++F\n}\n",
+        );
+        let mut lib = Library::default();
+        let mut doc = Document::default();
+        let i = lib.open(&l).unwrap();
+        assert!(matches!(&lib.files[i].content, FileContent::Drawn(n) if n.len() == 2));
+        lib.apply(Pick::Drawn(i, 0), &mut doc);
+        assert_eq!(lib.message, None);
+        assert_eq!(doc.drawn().map(Drawn::type_name), Some("lsystem"));
+        lib.apply(Pick::Drawn(i, 1), &mut doc);
+        assert!(matches!(lib.message, Some(Message::Error(_))), "no axiom");
+
+        lib.apply(
+            Pick::Indexed(ifs, FileKind::Ifs, Some("half".into())),
+            &mut doc,
+        );
+        assert_eq!(doc.drawn().map(Drawn::type_name), Some("ifs"));
+
+        lib.open_and_apply(&par, Some("plant"), &mut doc);
+        assert_eq!(lib.message, None);
+        assert_eq!(doc.drawn_params()[0], 3.0);
+        assert_eq!(doc.origin.as_ref().map(|o| o.name.as_str()), Some("Plant"));
+        lib.open_and_apply(&par, Some("own"), &mut doc);
+        assert!(doc.title().starts_with("Mine"), "{}", doc.title());
+        lib.apply(
+            Pick::Indexed(par, FileKind::Par, Some("lsys:Mine".into())),
+            &mut doc,
+        );
+        assert!(doc.title().starts_with("Mine"));
+
+        let t = ff_core::attractor::find("henon").unwrap();
+        lib.apply(Pick::Attractor(t), &mut doc);
+        assert_eq!(doc.drawn().map(Drawn::type_name), Some("henon"));
     }
 
     #[test]

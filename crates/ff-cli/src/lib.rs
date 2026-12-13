@@ -6,15 +6,18 @@
 //!
 //! [`HeadlessRenderer`] drives the same iterate and color passes as the GUI on a
 //! device without a window. [`compare`] scores two images for golden-image tests,
-//! and [`cpu`] renders the same images on the CPU as an oracle.
+//! [`cpu`] renders the same images on the CPU as an oracle, and [`movie`]
+//! renders zoom and color cycling movies.
 
 pub mod compare;
 pub mod cpu;
 mod headless;
+pub mod movie;
 
 pub use headless::{
     BenchResult, CycleBenchResult, DeepBenchResult, DeepPlan, Fractal, HeadlessRenderer, ParOrigin,
-    ProgressiveBenchResult, RenderRequest, Stats, FRAME_BUDGET_MS, MAX_CORRECTIONS,
+    ProgressiveBenchResult, RenderRequest, Stats, DRAWN_BATCH_UNITS, FRAME_BUDGET_MS,
+    MAX_CORRECTIONS,
 };
 
 /// Writes `img` as a PNG at `path`. With `par` (the `.par` text and the

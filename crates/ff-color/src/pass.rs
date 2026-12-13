@@ -141,6 +141,13 @@ impl Default for ColorFrame {
 }
 
 impl ColorFrame {
+    /// The frame facts for drawn fractals, whose records hold palette
+    /// indices up to 255 (see `ff_render::GeometryPass`).
+    pub const DRAWN: ColorFrame = ColorFrame {
+        max_iter: 256,
+        degree: 2.0,
+    };
+
     /// The frame facts for records iterated with `params`.
     pub fn for_params(params: &ProgramParams) -> Self {
         Self {
@@ -156,6 +163,24 @@ impl ColorFrame {
 }
 
 impl ColorSettings {
+    /// The look drawn fractals open with. `indexed`: lines and per-map
+    /// colors in Fractint's palette indices on color 0. Otherwise point
+    /// densities run along the first half of the gradient, from faint (dark
+    /// blue in "Forge") to dense (white-hot), on the dark inside color.
+    pub fn drawn(indexed: bool) -> Self {
+        if indexed {
+            Self::classic(InsideMode::Color(0), OutsideMode::Iter)
+        } else {
+            Self {
+                mode: ColorMode::Smooth,
+                density: 0.47,
+                offset: 0.05,
+                inside: InsideMode::Color(0),
+                ..Self::default()
+            }
+        }
+    }
+
     /// Fractint's classic look: classic mode with these `inside=` and
     /// `outside=` settings and everything else at the defaults.
     pub fn classic(inside: InsideMode, outside: OutsideMode) -> Self {
@@ -178,6 +203,23 @@ impl ColorSettings {
         };
         params.track_for(self.inside, outside);
         params.proximity = f64::from(self.proximity);
+    }
+
+    /// How far [`Self::cycle`] moves before the image looks the same again,
+    /// in palette entries: the cycle range in classic mode, the whole
+    /// palette (`palette_len` entries) in the smooth modes. Color cycling
+    /// movies loop seamlessly over whole turns of it.
+    pub fn cycle_period(&self, palette_len: usize) -> f32 {
+        if self.mode == ColorMode::Classic {
+            let [lo, hi] = self.cycle_range;
+            if hi > lo {
+                (hi - lo + 1) as f32
+            } else {
+                1.0
+            }
+        } else {
+            palette_len.max(1) as f32
+        }
     }
 
     /// The classic cycling shift, in entries, within the cycle range.
@@ -661,6 +703,43 @@ mod tests {
         assert_eq!(shade(&s, 1), rgb(37));
         s.inside = InsideMode::Color(0);
         assert_eq!(shade(&s, 0), rgb(0));
+    }
+
+    #[test]
+    fn a_cycle_period_brings_the_image_back() {
+        let vga = Palette::vga();
+        let palette = vga.to_gpu();
+        let frame = ColorFrame::default();
+        let recs = [escaped(37, 37.4, [3.0, 0.0]), escaped(9, 9.7, [2.5, 0.5])];
+        for mode in ColorMode::ALL {
+            let mut s = ColorSettings {
+                mode,
+                ..ColorSettings::default()
+            };
+            s.cycle_range = [10, 99];
+            let period = s.cycle_period(vga.len());
+            let expect = if mode == ColorMode::Classic {
+                90.0
+            } else {
+                256.0
+            };
+            assert_eq!(period, expect, "{mode:?}");
+            for x in 0..2 {
+                s.cycle = 5.0;
+                let before = s.shade_pixel(&palette, &frame, &recs, [2, 1], x, 0);
+                s.cycle = 5.0 + 3.0 * period;
+                let after = s.shade_pixel(&palette, &frame, &recs, [2, 1], x, 0);
+                for k in 0..3 {
+                    assert!((before[k] - after[k]).abs() < 1e-4, "{mode:?}");
+                }
+            }
+        }
+        let s = ColorSettings {
+            mode: ColorMode::Classic,
+            cycle_range: [5, 5],
+            ..ColorSettings::default()
+        };
+        assert_eq!(s.cycle_period(256), 1.0);
     }
 
     #[test]

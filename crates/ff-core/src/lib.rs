@@ -15,15 +15,21 @@
 //!   "Formula compilation"), run by the GPU code generator and the CPU interpreter.
 //! * [`random`]: the per-pixel random numbers behind the formula variable `rand`.
 //! * [`coloring`]: Fractint's inside and outside coloring modes.
+//! * [`movie`]: keyframed zoom paths for movie export.
 //! * [`bigfix`], [`floatexp`] and [`deep`]: arbitrary precision, extended
 //!   range numbers and the perturbation algorithm behind deep zoom.
 
+pub mod attractor;
 pub mod bigfix;
 pub mod coloring;
 pub mod complex;
 pub mod deep;
+pub mod drawn;
 pub mod floatexp;
+pub mod ifs;
 pub mod ir;
+pub mod lsystem;
+pub mod movie;
 pub mod precision;
 pub mod random;
 pub mod record;

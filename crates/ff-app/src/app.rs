@@ -8,18 +8,21 @@ use std::time::Instant;
 
 use eframe::egui::{self, RichText, Theme};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
+use ff_core::drawn::Drawn;
 use ff_core::ir::{BailoutTest, Func};
-use ff_core::{Location, PrecisionMode};
+use ff_core::PrecisionMode;
 use ff_formula::builtins::{Group, BUILTIN_TYPES};
 
 use crate::actions::{self, Action, Menu, ACTIONS};
 use crate::bookmarks::{BookmarkAction, Bookmarks, BOOKMARK_SIZE};
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer, CanvasState};
 use crate::colors::ColorTools;
-use crate::document::{Document, Source};
+use crate::document::Document;
+use crate::evolve::Evolver;
 use crate::export::ExportDialog;
 use crate::history::{History, THUMB_SIZE};
 use crate::library::{Library, LibraryAction, Message};
+use crate::movie::MovieDialog;
 use crate::navigate::Tool;
 use crate::preview::{julia_doc, JuliaPreview};
 use crate::saving::{encode_image, save_image_dialog, SaveDialog};
@@ -146,6 +149,8 @@ pub struct ForgeApp {
     settings: Settings,
     save: SaveDialog,
     export: ExportDialog,
+    movie: MovieDialog,
+    evolver: Evolver,
     history: History,
     bookmarks: Bookmarks,
     /// A bookmark waiting for its image: name and the document then.
@@ -236,6 +241,8 @@ impl ForgeApp {
             settings,
             save: SaveDialog::default(),
             export: ExportDialog::default(),
+            movie: MovieDialog::default(),
+            evolver: Evolver::default(),
             history,
             bookmarks: Bookmarks::load(),
             pending_bookmark: None,
@@ -361,16 +368,12 @@ impl ForgeApp {
     }
 
     fn reset_view(&mut self) {
-        let corners = match &self.doc.source {
-            Source::Builtin(t) => t.corners,
-            Source::Formula { .. } => ff_formats::resolve::FORMULA_CORNERS,
-        };
-        self.doc.frame_terms = crate::document::PLAIN_TERMS;
-        self.doc.view = Location::Corners {
-            corners,
-            third: None,
+        if self.doc.drawn().is_some() {
+            self.doc.refit_drawn();
+            return;
         }
-        .view();
+        self.doc.frame_terms = crate::document::PLAIN_TERMS;
+        self.doc.view = self.doc.home_view();
     }
 
     fn open_dropped_files(&mut self, ctx: &egui::Context) {
@@ -422,6 +425,11 @@ impl ForgeApp {
                 }
             }
             Action::Export => self.export.show(),
+            Action::ExportMovie => self.movie.show(&self.doc),
+            Action::Evolver => self.evolver.toggle(
+                &self.doc,
+                self.renderer.as_ref().map(CanvasRenderer::render_state),
+            ),
             Action::Bookmark => {
                 let name = self.bookmarks.unique_name(&self.doc.suggested_name());
                 self.pending_bookmark = Some((name, self.doc.clone()));
@@ -880,6 +888,7 @@ impl ForgeApp {
         };
         let mut open = true;
         let mut chosen = None;
+        let mut chosen_attractor = None;
         egui::Window::new("Choose a fractal type")
             .open(&mut open)
             .collapsible(false)
@@ -900,8 +909,18 @@ impl ForgeApp {
                             || t.title.to_lowercase().contains(&needle)
                     })
                     .collect();
+                let attractors: Vec<_> = ff_core::attractor::ATTRACTOR_TYPES
+                    .iter()
+                    .filter(|t| {
+                        t.name.to_lowercase().contains(&needle)
+                            || t.title.to_lowercase().contains(&needle)
+                    })
+                    .collect();
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     chosen = matches.first().copied();
+                    if chosen.is_none() {
+                        chosen_attractor = attractors.first().copied();
+                    }
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (group, title) in [
@@ -924,16 +943,31 @@ impl ForgeApp {
                             }
                         }
                     }
+                    if !attractors.is_empty() {
+                        ui.label(RichText::new("Attractors").strong());
+                        for t in attractors {
+                            if ui
+                                .selectable_label(false, format!("{}  ·  {}", t.name, t.title))
+                                .clicked()
+                            {
+                                chosen_attractor = Some(t);
+                            }
+                        }
+                    }
                     ui.label(
-                        RichText::new("Formulas from .frm files are in the Library.")
-                            .weak()
-                            .small(),
+                        RichText::new(
+                            "Formulas, L-systems and IFS from your files are in the Library.",
+                        )
+                        .weak()
+                        .small(),
                     );
                 });
             });
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if let Some(t) = chosen {
             self.doc.set_builtin(t);
+        } else if let Some(t) = chosen_attractor {
+            self.doc.set_drawn(Drawn::Attractor(t));
         } else if open && !escape {
             self.type_picker = Some(filter);
         }
@@ -1106,6 +1140,19 @@ impl eframe::App for ForgeApp {
             &mut self.settings,
             canvas_size,
         );
+        self.movie.ui(
+            &ctx,
+            &self.doc,
+            self.renderer.as_ref().map(CanvasRenderer::render_state),
+            &mut self.settings,
+        );
+        if let Some(picked) = self.evolver.ui(
+            &ctx,
+            &self.doc,
+            self.renderer.as_ref().map(CanvasRenderer::render_state),
+        ) {
+            self.doc = picked;
+        }
         self.welcome_window(&ctx);
         self.keyboard_window(&ctx);
         self.settings_window(&ctx);
@@ -1399,8 +1446,106 @@ fn location_ui(ui: &mut egui::Ui, doc: &mut Document) {
     });
 }
 
+/// The Parameters tab for an L-system, IFS or attractor.
+fn drawn_parameters_ui(ui: &mut egui::Ui, doc: &mut Document, drawn: &Drawn) {
+    let mut p = doc.drawn_params();
+    let before = p;
+    egui::Grid::new("drawn-params")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Type");
+            ui.label(RichText::new(doc.title()).strong());
+            ui.end_row();
+            match drawn {
+                Drawn::LSystem { system, .. } => {
+                    let mut order = Drawn::order(p);
+                    scrub_label(ui, "Order", &mut order, 0.05, 0..=30);
+                    ui.add(egui::DragValue::new(&mut order).speed(0.05).range(0..=30))
+                        .on_hover_text("Times the rules are applied; each adds detail");
+                    p[0] = f64::from(order);
+                    ui.end_row();
+                    ui.label("Angle");
+                    ui.label(format!("360° / {}", system.angle));
+                    ui.end_row();
+                }
+                Drawn::Ifs { system, .. } => {
+                    ui.label("Maps");
+                    ui.label(format!(
+                        "{}{}",
+                        system.maps.len(),
+                        if system.three_d { " (3D)" } else { "" }
+                    ));
+                    ui.end_row();
+                    ui.label("Color");
+                    let mut by_map = p[0] == 1.0;
+                    ui.checkbox(&mut by_map, "By map")
+                        .on_hover_text("Each map's points in its own color, as Fractint's color method 1; otherwise by density");
+                    p[0] = if by_map { 1.0 } else { 0.0 };
+                    ui.end_row();
+                }
+                Drawn::Attractor(t) => {
+                    for (i, label) in t.params.iter().enumerate() {
+                        if label.is_empty() {
+                            continue;
+                        }
+                        scrub_label(ui, label, &mut p[i], 0.001, -1e6..=1e6);
+                        ui.add(egui::DragValue::new(&mut p[i]).speed(0.001).max_decimals(12));
+                        ui.end_row();
+                    }
+                    if t.kind == ff_core::attractor::AttractorKind::Popcorn {
+                        scrub_label(
+                            ui,
+                            "Max iterations",
+                            &mut doc.base_max_iter,
+                            5.0,
+                            2..=100_000,
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut doc.base_max_iter)
+                                .speed(5.0)
+                                .range(2..=100_000),
+                        );
+                        ui.end_row();
+                    }
+                }
+            }
+        });
+    if p != before {
+        doc.set_drawn_params(p);
+        // An L-system's size changes with its order: keep it in view, as
+        // Fractint does.
+        if matches!(drawn, Drawn::LSystem { .. }) {
+            doc.refit_drawn();
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .button("Reset parameters")
+            .on_hover_text("Back to the defaults")
+            .clicked()
+        {
+            doc.set_drawn_params(drawn.default_params());
+            if matches!(drawn, Drawn::LSystem { .. }) {
+                doc.refit_drawn();
+            }
+        }
+        if ui
+            .button("Fit to window")
+            .on_hover_text("Frame the whole drawing (Home)")
+            .clicked()
+        {
+            doc.refit_drawn();
+        }
+    });
+}
+
 /// The inspector's Parameters tab.
 fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
+    if let Some(drawn) = doc.drawn().cloned() {
+        drawn_parameters_ui(ui, doc, &drawn);
+        return;
+    }
     let builtin = doc.builtin();
     egui::Grid::new("params")
         .num_columns(2)

@@ -1,0 +1,17 @@
+; Drawn types in .par entries, written for Fractal Forge's tests
+; (GPL-3.0-or-later).
+
+From_file { reset=2004 type=lsystem lfile=m6.l lname=Snowflake params=3 }
+
+Embedded { reset=2004 type=lsystem lname=Cross params=2 }
+
+Spiral { reset=2004 type=ifs ifsfile=m6.ifs ifs=spiral params=1
+         corners=-1/1.5/-1/1 }
+
+Lorenz { reset=2004 type=lorenz params=0.02/5/15/1 }
+
+lsys:Cross {
+  Angle 4
+  Axiom F+F+F+F
+  F=F+F-F-FF+F+F-F
+}

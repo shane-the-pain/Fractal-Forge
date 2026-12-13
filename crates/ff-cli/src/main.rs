@@ -15,10 +15,13 @@ use ff_cli::{
     HeadlessRenderer, ParOrigin, ProgressiveBenchResult, RenderRequest, FRAME_BUDGET_MS,
 };
 use ff_color::{ColorMode, Palette};
+use ff_core::attractor;
 use ff_core::bigfix::{frac_limbs_for, BigComplex};
 use ff_core::coloring::{InsideMode, OutsideMode};
+use ff_core::drawn::Drawn;
 use ff_core::ir::{BailoutTest, Func};
 use ff_core::{deep, Complex, FloatExp, Location, PrecisionMode};
+use ff_formats::DrawnFractal;
 use ff_formula::builtins::{self, BUILTIN_TYPES};
 use ff_formula::FrmFile;
 use ff_render::BackendChoice;
@@ -33,9 +36,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Render to a PNG: a .par entry (`ff-cli render file.par entry`), a PNG
-    /// saved by Fractal Forge (`ff-cli render image.png`), a built-in type
-    /// (`--type julia`), or the Mandelbrot set by default. The PNG carries
-    /// the image's parameters as `.par` text.
+    /// saved by Fractal Forge (`ff-cli render image.png`), an L-system or IFS
+    /// (`ff-cli render fractint.l koch1 --params 4`), a built-in type or
+    /// attractor (`--type julia`, `--type lorenz`), or the Mandelbrot set by
+    /// default. The PNG carries the image's parameters as `.par` text.
     Render {
         #[command(flatten)]
         image: ImageArgs,
@@ -51,6 +55,56 @@ enum Command {
         /// Entry name for the parameters of an image that is not from a .par entry.
         #[arg(long, default_value = "ff_cli_render")]
         name: String,
+    },
+    /// Export a movie: a zoom from the type's whole view (or --from),
+    /// through any --via locations, to the image's location; or with
+    /// --cycle-loop, color cycling at that location that loops seamlessly.
+    /// MP4 and GIF are encoded by ffmpeg, which must be installed (or named
+    /// by FF_FFMPEG); an output path without an extension gets a folder of
+    /// numbered PNG frames instead.
+    /// Example: `ff-cli movie --center-mag=-0.7436439/0.1318259/1e7 -o zoom.mp4`
+    Movie {
+        #[command(flatten)]
+        image: ImageArgs,
+        /// Output: a .mp4 or .gif file, or a folder for PNG frames.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Length in seconds.
+        #[arg(long, default_value_t = 10.0)]
+        seconds: f64,
+        /// Frames per second.
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Where the zoom starts, as x/y/mag[/xmag[/rotation]] (default: the
+        /// type's whole view).
+        #[arg(long, allow_hyphen_values = true)]
+        from: Option<String>,
+        /// A location to pass through on the way, as x/y/mag[/xmag[/rotation]];
+        /// repeat for more, in order.
+        #[arg(long, allow_hyphen_values = true)]
+        via: Vec<String>,
+        /// Instead of zooming, cycle the colors at the image's location for
+        /// this many whole turns of the palette, so the movie loops seamlessly.
+        #[arg(long, conflicts_with_all = ["from", "via"])]
+        cycle_loop: Option<u32>,
+        /// Color cycling during a zoom, in palette entries per second.
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        cycle_speed: f32,
+        /// Fraction of a zoom spent speeding up at the start and slowing
+        /// down at the end (0 to 0.5).
+        #[arg(long, default_value_t = 0.1)]
+        ease: f64,
+        /// MP4 quality as x264's constant rate factor: lower is better, and
+        /// 18 looks lossless to most eyes.
+        #[arg(long, default_value_t = 18)]
+        crf: u32,
+        /// After writing, check the file with ffprobe and fail unless it
+        /// has every frame at the right size and length.
+        #[arg(long)]
+        verify: bool,
+        /// Also print the result as Markdown (for CI job summaries).
+        #[arg(long)]
+        markdown: bool,
     },
     /// Print the .par text stored in a PNG saved by Fractal Forge.
     ParFromPng {
@@ -181,15 +235,17 @@ enum Command {
 /// What to render.
 #[derive(Debug, Args)]
 struct FractalArgs {
-    /// A .par file (or a PNG saved by Fractal Forge) to take the image from.
+    /// A .par file (or a PNG saved by Fractal Forge) to take the image from,
+    /// or a .l or .ifs file to draw.
     par: Option<PathBuf>,
-    /// The entry in the .par file (the first one if not given).
+    /// The entry in the file (the first one if not given).
     entry: Option<String>,
-    /// A built-in type instead of a .par entry (see `ff-cli types`).
+    /// A built-in type or attractor instead of a file entry (see `ff-cli types`).
     #[arg(long = "type", conflicts_with = "par")]
     type_name: Option<String>,
-    /// With --type: parameters as Fractint's params=, e.g. 0.3/0.6.
-    #[arg(long, requires = "type_name", allow_hyphen_values = true)]
+    /// With --type or a .l or .ifs file: parameters as Fractint's params=,
+    /// e.g. 0.3/0.6 (for an L-system, its order).
+    #[arg(long, allow_hyphen_values = true)]
     params: Option<String>,
     /// With --type: functions as Fractint's function=, e.g. sin/cos.
     #[arg(long = "fn", requires = "type_name")]
@@ -211,11 +267,55 @@ impl FractalArgs {
         Ok(self.par_origin(width, height)?.map(|(req, _)| req))
     }
 
-    /// A `.par` entry (the first, if none was named) and where it came from.
-    fn par_origin(&self, width: u32, height: u32) -> Result<Option<(RenderRequest, ParOrigin)>> {
-        let Some(par) = &self.par else {
+    /// The numbers of `--params`, at most `max` of them.
+    fn param_values(&self, max: usize) -> Result<Option<Vec<f64>>> {
+        let Some(p) = &self.params else {
             return Ok(None);
         };
+        let values = ff_formats::par::numbers(p).map_err(anyhow::Error::msg)?;
+        if values.len() > max {
+            bail!("--params takes at most {max} values here");
+        }
+        Ok(Some(values))
+    }
+
+    /// An L-system or IFS from a `.l` or `.ifs` file, or an attractor
+    /// named by `--type`, with `--params` applied.
+    fn drawn(&self) -> Result<Option<DrawnFractal>> {
+        let mut drawn = if let Some(path) = self.par.as_ref().filter(|p| is_drawn_file(p)) {
+            let (d, warnings) = ff_formats::disk::load_drawn(path, self.entry.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            for w in warnings {
+                eprintln!("warning: {}: {w}", path.display());
+            }
+            d
+        } else if let Some(t) = self
+            .type_name
+            .as_deref()
+            .filter(|n| builtins::find(n).is_none())
+            .and_then(attractor::find)
+        {
+            DrawnFractal {
+                drawn: Drawn::Attractor(t),
+                params: t.defaults,
+            }
+        } else {
+            return Ok(None);
+        };
+        if let Some(values) = self.param_values(4)? {
+            drawn.params[..values.len()].copy_from_slice(&values);
+        }
+        Ok(Some(drawn))
+    }
+
+    /// A `.par` entry (the first, if none was named) and where it came from.
+    fn par_origin(&self, width: u32, height: u32) -> Result<Option<(RenderRequest, ParOrigin)>> {
+        let Some(par) = self.par.as_ref().filter(|p| !is_drawn_file(p)) else {
+            return Ok(None);
+        };
+        if self.params.is_some() {
+            bail!("--params goes with --type or a .l or .ifs file, not a .par entry");
+        }
         let loaded = ff_formats::disk::load_entry(par, self.entry.as_deref(), &self.formula_dirs)
             .map_err(anyhow::Error::msg)?;
         for w in &loaded.resolved.warnings {
@@ -238,14 +338,13 @@ impl FractalArgs {
             return Ok(None);
         };
         let Some(t) = builtins::find(name) else {
+            if attractor::find(name).is_some() {
+                bail!("`{name}` is drawn, not iterated per pixel");
+            }
             bail!("unknown type `{name}`; `ff-cli types` lists them");
         };
         let mut params = t.default_params();
-        if let Some(p) = &self.params {
-            let values = ff_formats::par::numbers(p).map_err(anyhow::Error::msg)?;
-            if values.len() > 10 {
-                bail!("--params takes at most 10 values");
-            }
+        if let Some(values) = self.param_values(10)? {
             let mut all = [0.0; 10];
             all[..values.len()].copy_from_slice(&values);
             params.p = std::array::from_fn(|i| Complex::new(all[2 * i], all[2 * i + 1]));
@@ -384,7 +483,9 @@ impl ImageArgs {
         }
         let mut req = RenderRequest::default_view(self.width, self.height);
         let mut origin = None;
-        if let Some((par, o)) = self.fractal.par_origin(self.width, self.height)? {
+        if let Some(d) = self.fractal.drawn()? {
+            req = RenderRequest::drawn(d, self.width, self.height);
+        } else if let Some((par, o)) = self.fractal.par_origin(self.width, self.height)? {
             req = par;
             origin = Some(o);
         } else if let Some((fractal, location, max_iter)) = self.fractal.fractal()? {
@@ -436,6 +537,183 @@ fn main() -> ExitCode {
     }
 }
 
+/// The `movie` command's settings beyond the image.
+struct MovieArgs {
+    seconds: f64,
+    fps: u32,
+    from: Option<String>,
+    via: Vec<String>,
+    cycle_loop: Option<u32>,
+    cycle_speed: f32,
+    ease: f64,
+    crf: u32,
+    verify: bool,
+    markdown: bool,
+}
+
+fn movie(image: &ImageArgs, output: &std::path::Path, args: MovieArgs) -> Result<()> {
+    use ff_cli::movie::{export_movie, home_location, keyframe_of, MoviePlan};
+    use ff_formats::video::{self, VideoFormat, VideoSettings};
+
+    if !(args.seconds.is_finite() && args.seconds > 0.0 && args.seconds <= 3600.0) {
+        bail!("--seconds must be above 0 and at most 3600");
+    }
+    if args.fps == 0 || args.fps > 240 {
+        bail!("--fps must be 1 to 240");
+    }
+    let format = VideoFormat::from_path(output).map_err(anyhow::Error::msg)?;
+    let ffmpeg = video::find_ffmpeg();
+    if format.needs_ffmpeg() && ffmpeg.is_none() {
+        bail!(
+            "{} needs ffmpeg, which was not found on the PATH (or in FF_FFMPEG). {}",
+            format.label(),
+            video::install_hint()
+        );
+    }
+    let base = image.request()?;
+    let keyframe = |text: &str, what: &str| -> Result<_> {
+        let (location, center_text) =
+            parse_center_mag_text(text).map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
+        Ok(keyframe_of(&location, center_text.as_ref()))
+    };
+    let plan = match args.cycle_loop {
+        Some(turns) => MoviePlan::cycle_loop(base, turns, args.seconds, args.fps),
+        None => {
+            let start = match &args.from {
+                Some(text) => keyframe(text, "--from")?,
+                None => keyframe_of(&home_location(&base), None),
+            };
+            let via = args
+                .via
+                .iter()
+                .map(|t| keyframe(t, "--via"))
+                .collect::<Result<Vec<_>>>()?;
+            let mut plan = MoviePlan::zoom(base, start, via, args.seconds, args.fps, args.ease)
+                .map_err(anyhow::Error::msg)?;
+            plan.cycle_speed = args.cycle_speed;
+            plan
+        }
+    };
+    let size = [plan.base.width, plan.base.height];
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut renderer = image.renderer()?;
+    let settings = VideoSettings {
+        size,
+        fps: plan.fps,
+        crf: args.crf,
+        ffmpeg: ffmpeg.clone(),
+    };
+    let started = std::time::Instant::now();
+    let mut next_note = 0.0;
+    let mut progress = |done: u32, total: u32| {
+        let elapsed = started.elapsed().as_secs_f64();
+        if done == total || elapsed >= next_note {
+            let left = elapsed / f64::from(done) * f64::from(total - done);
+            eprintln!(
+                "frame {done}/{total} ({:.0}%), {elapsed:.1} s so far, about {left:.0} s left",
+                100.0 * f64::from(done) / f64::from(total)
+            );
+            next_note = elapsed + 5.0;
+        }
+    };
+    let report = export_movie(
+        &mut renderer,
+        &plan,
+        output,
+        format,
+        &settings,
+        &mut progress,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let encoder = report.encoder.as_deref().unwrap_or("png");
+    println!(
+        "wrote {}: {} frames of {}×{} at {} fps ({:.1} s), {}, in {:.1} s ({:.0} ms a frame; {} iterated, the rest recolored) on {}",
+        report.path.display(),
+        report.frames,
+        size[0],
+        size[1],
+        plan.fps,
+        report.seconds,
+        encoder,
+        report.elapsed,
+        report.elapsed * 1e3 / f64::from(report.frames),
+        report.iterated,
+        renderer.adapter_summary(),
+    );
+    let mut checked = None;
+    if args.verify && format.needs_ffmpeg() {
+        let ffmpeg = ffmpeg.as_deref().expect("checked above");
+        let info = video::probe(&report.path, ffmpeg).map_err(anyhow::Error::msg)?;
+        println!(
+            "ffprobe: {}, {}×{}, {} frames, {:.2} s",
+            info.codec, info.size[0], info.size[1], info.frames, info.seconds
+        );
+        let even = size.map(|v| v + v % 2);
+        let size_ok = info.size == size || (format == VideoFormat::Mp4 && info.size == even);
+        // GIF frame delays are whole hundredths of a second, so its length
+        // can drift from the requested rate.
+        let tolerance = if format == VideoFormat::Gif {
+            0.1 * report.seconds
+        } else {
+            1.5 / f64::from(plan.fps)
+        };
+        if info.frames != u64::from(report.frames)
+            || !size_ok
+            || (info.seconds - report.seconds).abs() > tolerance
+        {
+            bail!(
+                "the movie is not as written: expected {} frames of {}×{} lasting {:.2} s",
+                report.frames,
+                size[0],
+                size[1],
+                report.seconds
+            );
+        }
+        checked = Some(info);
+    }
+    if args.markdown {
+        let start = plan.path.keyframes()[0].mag;
+        let end = plan.path.keyframes().last().map_or(start, |k| k.mag);
+        let what = if args.cycle_loop.is_some() {
+            "color cycling loop".to_string()
+        } else {
+            format!("zoom from 10^{:.1} to 10^{:.1}", start.log10(), end.log10())
+        };
+        println!();
+        println!(
+            "| Movie | Size | Frames | Length | Export time | Per frame | Encoder | Checked |"
+        );
+        println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+        println!(
+            "| {what} | {}×{} at {} fps | {} | {:.1} s | {:.1} s | {:.0} ms | {encoder} | {} |",
+            size[0],
+            size[1],
+            plan.fps,
+            report.frames,
+            report.seconds,
+            report.elapsed,
+            report.elapsed * 1e3 / f64::from(report.frames),
+            checked.map_or("no".to_string(), |i| format!(
+                "ffprobe: {} frames, {:.2} s, {}",
+                i.frames, i.seconds, i.codec
+            )),
+        );
+        println!();
+        println!("Adapter: {}", renderer.adapter_summary());
+    }
+    Ok(())
+}
+
+/// Whether `path` names a `.l` or `.ifs` file.
+fn is_drawn_file(path: &std::path::Path) -> bool {
+    matches!(
+        ff_formats::disk::FileKind::of(path),
+        Some(ff_formats::disk::FileKind::LSystem | ff_formats::disk::FileKind::Ifs)
+    )
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Render {
@@ -446,6 +724,9 @@ fn run(cli: Cli) -> Result<()> {
             name,
         } => {
             let (req, origin) = image.request_with_origin()?;
+            if cpu.is_some() && req.drawn.is_some() {
+                bail!("--cpu renders escape-time fractals only; L-systems, IFS and attractors are drawn on the GPU");
+            }
             let img = match cpu.as_deref() {
                 Some(p) => render_cpu(
                     &req,
@@ -482,6 +763,35 @@ fn run(cli: Cli) -> Result<()> {
                 req.precision().label()
             );
         }
+        Command::Movie {
+            image,
+            output,
+            seconds,
+            fps,
+            from,
+            via,
+            cycle_loop,
+            cycle_speed,
+            ease,
+            crf,
+            verify,
+            markdown,
+        } => movie(
+            &image,
+            &output,
+            MovieArgs {
+                seconds,
+                fps,
+                from,
+                via,
+                cycle_loop,
+                cycle_speed,
+                ease,
+                crf,
+                verify,
+                markdown,
+            },
+        )?,
         Command::Bench {
             image,
             frames,
@@ -607,6 +917,9 @@ fn run(cli: Cli) -> Result<()> {
                     String::new()
                 };
                 println!("{:<16} {}{fns}", t.name, t.title);
+            }
+            for t in attractor::ATTRACTOR_TYPES {
+                println!("{:<16} {}  (drawn)", t.name, t.title);
             }
         }
         Command::Shader { fractal } => {
