@@ -13,6 +13,7 @@ mod document;
 mod export;
 mod history;
 mod library;
+mod movie;
 mod navigate;
 mod preview;
 mod saving;

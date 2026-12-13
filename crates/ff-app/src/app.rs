@@ -10,17 +10,18 @@ use eframe::egui::{self, RichText, Theme};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
 use ff_core::drawn::Drawn;
 use ff_core::ir::{BailoutTest, Func};
-use ff_core::{Location, PrecisionMode};
+use ff_core::PrecisionMode;
 use ff_formula::builtins::{Group, BUILTIN_TYPES};
 
 use crate::actions::{self, Action, Menu, ACTIONS};
 use crate::bookmarks::{BookmarkAction, Bookmarks, BOOKMARK_SIZE};
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer, CanvasState};
 use crate::colors::ColorTools;
-use crate::document::{Document, Source};
+use crate::document::Document;
 use crate::export::ExportDialog;
 use crate::history::{History, THUMB_SIZE};
 use crate::library::{Library, LibraryAction, Message};
+use crate::movie::MovieDialog;
 use crate::navigate::Tool;
 use crate::preview::{julia_doc, JuliaPreview};
 use crate::saving::{encode_image, save_image_dialog, SaveDialog};
@@ -147,6 +148,7 @@ pub struct ForgeApp {
     settings: Settings,
     save: SaveDialog,
     export: ExportDialog,
+    movie: MovieDialog,
     history: History,
     bookmarks: Bookmarks,
     /// A bookmark waiting for its image: name and the document then.
@@ -237,6 +239,7 @@ impl ForgeApp {
             settings,
             save: SaveDialog::default(),
             export: ExportDialog::default(),
+            movie: MovieDialog::default(),
             history,
             bookmarks: Bookmarks::load(),
             pending_bookmark: None,
@@ -362,20 +365,12 @@ impl ForgeApp {
     }
 
     fn reset_view(&mut self) {
-        let corners = match &self.doc.source {
-            Source::Builtin(t) => t.corners,
-            Source::Formula { .. } => ff_formats::resolve::FORMULA_CORNERS,
-            Source::Drawn(_) => {
-                self.doc.refit_drawn();
-                return;
-            }
-        };
-        self.doc.frame_terms = crate::document::PLAIN_TERMS;
-        self.doc.view = Location::Corners {
-            corners,
-            third: None,
+        if self.doc.drawn().is_some() {
+            self.doc.refit_drawn();
+            return;
         }
-        .view();
+        self.doc.frame_terms = crate::document::PLAIN_TERMS;
+        self.doc.view = self.doc.home_view();
     }
 
     fn open_dropped_files(&mut self, ctx: &egui::Context) {
@@ -427,6 +422,7 @@ impl ForgeApp {
                 }
             }
             Action::Export => self.export.show(),
+            Action::ExportMovie => self.movie.show(&self.doc),
             Action::Bookmark => {
                 let name = self.bookmarks.unique_name(&self.doc.suggested_name());
                 self.pending_bookmark = Some((name, self.doc.clone()));
@@ -1136,6 +1132,12 @@ impl eframe::App for ForgeApp {
             self.renderer.as_ref().map(CanvasRenderer::render_state),
             &mut self.settings,
             canvas_size,
+        );
+        self.movie.ui(
+            &ctx,
+            &self.doc,
+            self.renderer.as_ref().map(CanvasRenderer::render_state),
+            &mut self.settings,
         );
         self.welcome_window(&ctx);
         self.keyboard_window(&ctx);

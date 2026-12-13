@@ -519,7 +519,21 @@ impl Document {
         self.colors.inside_color = inside_color;
     }
 
-    /// Frames a drawn fractal to fit, as when it was opened.
+    /// The type's whole view, where Reset view goes.
+    pub fn home_view(&self) -> View {
+        let corners = match &self.source {
+            Source::Builtin(t) => t.corners,
+            Source::Formula { .. } => ff_formats::resolve::FORMULA_CORNERS,
+            Source::Drawn(d) => return location_for(d.frame(self.drawn_params())).view(),
+        };
+        Location::Corners {
+            corners,
+            third: None,
+        }
+        .view()
+    }
+
+    /// Frames an L-system, IFS or attractor to fit the window.
     pub fn refit_drawn(&mut self) {
         if let Source::Drawn(d) = &self.source {
             self.frame_terms = PLAIN_TERMS;
