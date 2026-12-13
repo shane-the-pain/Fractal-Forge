@@ -61,17 +61,22 @@ jobs:
           - name: macOS arm64 (Metal)
             os: macos-15
             backend: metal
+            ffmpeg: "1"
           - name: Windows (DX12)
             os: windows-latest
             backend: dx12
+            ffmpeg: ""
           - name: Linux (Vulkan, lavapipe)
             os: ubuntu-24.04
             backend: vulkan
+            ffmpeg: "1"
     runs-on: ${{ matrix.os }}
     env:
       # GPU tests skip without an adapter locally; in CI a missing GPU is a failure.
       FF_REQUIRE_GPU: "1"
       WGPU_BACKEND: ${{ matrix.backend }}
+      # Movie tests skip without ffmpeg locally; where CI installs it, it must be found.
+      FF_REQUIRE_FFMPEG: ${{ matrix.ffmpeg }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -83,8 +88,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            mesa-vulkan-drivers libvulkan1 \
+            mesa-vulkan-drivers libvulkan1 ffmpeg \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Install ffmpeg (macOS, for movie export)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: command -v ffmpeg || brew install ffmpeg
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests (GPU tests on ${{ matrix.backend }})
@@ -164,6 +176,30 @@ jobs:
             ./target/release/ff-cli render crates/ff-cli/tests/fixtures/m4.par "$entry" \
               --backend ${{ matrix.backend }} --width 960 --height 540 -o "out/$entry-${{ matrix.backend }}.png"
           done
+      - name: Movie export (M6 target a 30 s 1080p zoom movie exports to MP4 with ffmpeg)
+        run: |
+          zoom=-0.743643887037151/0.131825904205330
+          if [ "${{ matrix.backend }}" = "metal" ]; then
+            # The acceptance movie: 30 s of 1080p at 30 fps, from the whole
+            # set down to 1e10, crossing from f32 into perturbation on the way.
+            {
+              echo
+              ./target/release/ff-cli movie --backend metal --center-mag="$zoom/1e10" \
+                --seconds 30 --fps 30 --width 1920 --height 1080 \
+                -o out/zoom-30s-1080p.mp4 --verify --markdown
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ matrix.backend }}" = "vulkan" ]; then
+            # lavapipe is slow: a short zoom, and a color cycling loop as a GIF.
+            ./target/release/ff-cli movie --backend vulkan --center-mag="$zoom/1e10" \
+              --seconds 2 --fps 15 --width 480 --height 270 -o out/zoom-lavapipe.mp4 --verify
+            ./target/release/ff-cli movie --backend vulkan crates/ff-cli/tests/fixtures/m2.par ClassicMandel \
+              --cycle-loop 1 --seconds 2 --fps 15 --width 320 --height 240 -o out/cycle-loop.gif --verify
+          else
+            # No ffmpeg on this runner: numbered PNG frames.
+            ./target/release/ff-cli movie --backend dx12 --center-mag="$zoom/1e6" \
+              --seconds 1 --fps 10 --width 320 --height 180 -o out/zoom-frames-dx12
+            test "$(ls out/zoom-frames-dx12 | wc -l)" -eq 10
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: render-${{ matrix.backend }}

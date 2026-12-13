@@ -2,6 +2,22 @@
 
 Tick each acceptance criterion from SPEC.md as it passes, with evidence.
 
+## Rollback points
+
+Each milestone is one squash commit on `main`, so any of them can be checked out or restored on its own.
+
+| Milestone | Commit on `main` | Pull request |
+| --- | --- | --- |
+| M0 Skeleton | `0b19630` | [#1](https://github.com/shane-the-pain/Fractal-Forge/pull/1) |
+| M1 Formula core | `4ca7bfe` | [#2](https://github.com/shane-the-pain/Fractal-Forge/pull/2) |
+| M2 Color | `05127ac` | [#3](https://github.com/shane-the-pain/Fractal-Forge/pull/3) |
+| M3 Classic files | `957de57` | [#4](https://github.com/shane-the-pain/Fractal-Forge/pull/4) |
+| M4 Deep zoom | `989b01f` | [#5](https://github.com/shane-the-pain/Fractal-Forge/pull/5) |
+| M5 GUI polish and v1.0 | `cd1ef24` | [#6](https://github.com/shane-the-pain/Fractal-Forge/pull/6) |
+| M6 Extended types | the squash commit of #7 | [#7](https://github.com/shane-the-pain/Fractal-Forge/pull/7) |
+
+To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`) can be added by the owner; this repository's automation cannot push tags.
+
 ## M0 Skeleton
 
 Scope (SPEC.md): Cargo workspace with all seven crates; eframe window with docked empty panels; wgpu f32 Mandelbrot in the canvas with wheel zoom and drag pan; GitHub Actions builds and tests on all three OSes.
@@ -139,3 +155,25 @@ Scope (SPEC.md): full inspector, history and bookmarks, live Julia preview, clas
   - Needs a person: the first-run prompt asks for the Fractint folder, the Library lists its files, and a click (or the search box) opens an entry. Left for the owner to try with someone new to the app.
 
 Left for the owner (in M5's scope, not an acceptance box): a signed and notarized `.dmg`. The universal `.dmg` is built and ad-hoc signed in CI; signing and notarization need an Apple Developer ID (a paid account) and secrets that only the owner can set up (see `packaging/macos/build-dmg.sh`). MSI, AppImage and Flatpak come after, as the spec says.
+
+## M6 Extended types (v1.1)
+
+Scope (SPEC.md): L-systems, IFS, attractors, orbit display, evolver, zoom and cycle animation export, Fractint GIF import.
+
+| Scope item | Evidence |
+| --- | --- |
+| L-systems from `.l` | `ff-formats` `lsys.rs` reads `.l` files leniently (warnings, never a panic) and writes them back; `ff-core` `lsystem.rs` expands the rules and walks Fractint's turtle (`F`, `G`, `D`, `M`, `+`, `-`, `\|`, `!`, `\nn`, `/nn`, `@nn` with `q`/`i`, `C`, `<`, `>`, `[`, `]`), with limits on steps, nesting and segments so no file can exhaust memory. The segments are drawn on the GPU (`ff-render` `geometry.rs`, `shaders/geometry.wgsl`) in batches. Tests in `lsystem.rs` and `lsys.rs` (including `systems_write_back_as_the_same_system`); golden images `lsys_snowflake`, `lsys_bush`, `lsys_odds` in `ff-cli/tests/drawn.rs` |
+| IFS from `.ifs` | `ifs.rs` (formats) reads 2D maps (7 numbers) and 3D maps (13 numbers) and writes them back; the chaos game runs on the GPU into a density buffer, colored by log density, or by map with Fractint's palette (the inspector's "By map"). Golden images `ifs_triangle`, `ifs_spiral_by_map`, `ifs_corners_3d` |
+| Strange attractors | Lorenz, Rössler, Hénon, Pickover, KAM torus and Popcorn (`ff-core` `attractor.rs`), thousands of orbits at once on the GPU into the same density buffer. A golden image for each; `bars_hold_for_a_different_sampling` checks that the bars still hold when the batches and the parameters change slightly |
+| In the app | `.l` and `.ifs` files open from the Library, from Open, by drag and drop or from the command line; attractors are listed in the Library and in the type chooser (`T`). The inspector edits an L-system's order (and shows its angle), how an IFS is colored, or an attractor's coefficients; the canvas draws progressively in GPU batches; exports draw them in one piece. `.par` entries of these types load (definitions from files beside the `.par` or embedded `lsys:`/`ifs:` blocks) and save back with the definition embedded. Tests `drawn_types_open_framed_and_save_back`, `l_and_ifs_files_open_and_their_entries_draw`, `drawn_types_export_in_one_piece`, `par_entries_load_render_and_save_back`, `new_entries_name_their_definition`. Screenshots `docs/screenshots/m6-lsystem-bush.png`, `docs/screenshots/m6-lorenz-attractor.png` (original fixture `m6.l` and the Lorenz attractor) |
+| Orbit display | From M5: `O` traces the orbit of the point under the cursor |
+| Evolver | Cmd/Ctrl+E (and Fractint's Ctrl+E): a 3×3, 4×4 or 5×5 grid of variations on the image, rendered as thumbnails on a thread of their own. Parameters, functions, location and colors can each be varied, with a strength slider; clicking a variation takes it and the next generation grows from it, and the first cell keeps the image they came from (`evolve.rs`; tests `variations_are_repeatable_and_differ`, `only_the_chosen_genes_change`, `small_changes_stay_close`, `functions_and_attractor_coefficients_vary`, `a_generation_renders_as_thumbnails`). Screenshot `docs/screenshots/m6-evolver.png` |
+| Zoom and cycle animation export | `ff_core::movie`: a keyframed path (steady zoom rate, the next keyframe gliding steadily to the middle, centres at full precision, an eased start and stop, time shared by how far apart keyframes look). `ff_formats::video`: frames piped to the system's `ffmpeg` as raw RGBA, H.264 MP4 (libx264, else VideoToolbox, OpenH264 or MPEG-4) or a looping GIF with its own palette, or numbered PNG frames without `ffmpeg`. `ff-cli movie` (zoom from the type's whole view, `--from`, `--via`, `--cycle-loop`, `--cycle-speed`, `--verify` with ffprobe) and the app's File > Export movie… (Cmd/Ctrl+Shift+M: a list of views, a color cycling loop, 720p to 4K, 24 to 60 fps, progress and cancel). A view that holds still is only recolored, so a cycling loop iterates once. Tests `ff-core` `movie::tests::*`, `ff-formats` `video::tests::*` (MP4 and GIF read back by ffprobe), `ff-cli/tests/movie.rs` (first and last frames match still images, a zoom deep enough for perturbation, a loop that comes back to its first frame), `ff-app` `movie::tests::*`. Screenshot `docs/screenshots/m6-export-movie.png` |
+| Fuzz targets for the new readers | `fuzz/fuzz_targets/lsys.rs` and `ifs.rs`: parse, draw, write back and read again; CI runs each for 60 s. Locally 651,037 and 209,831 runs clean, after fixing what the fuzzer found: unbounded `[` nesting, a direction table of 170 million entries for a huge angle count, and an overflow when turning |
+| Fractint GIF import (P2) | Not done; see DECISIONS.md |
+
+- [x] Every `.l` and `.ifs` entry in the test corpus renders
+  - Evidence: CI's "Fractint corpus" job fetches Fractint's own `.l` and `.ifs` files from Ubuntu's `xfractint` package (they are not ours to commit) and runs `drawn.rs` `every_corpus_entry_renders`: every entry must parse, draw something and be written out (the PNGs are uploaded as the `drawn-renders` artifact). Locally on lavapipe: "drawn corpus: 92 L-systems and 20 IFS rendered, 0 failed, 0 warnings" in 1.3 s; contact sheets checked by eye. The repository's own fixtures (`m6.l`, `m6.ifs`, `m6.par`) have golden images.
+- [x] A 30 s 1080p zoom movie exports to MP4 when ffmpeg is installed
+  - Evidence: CI's macOS job installs ffmpeg and runs `ff-cli movie --center-mag=-0.743643887037151/0.131825904205330/1e10 --seconds 30 --fps 30 --width 1920 --height 1080 -o out/zoom-30s-1080p.mp4 --verify`: 900 frames from the whole Mandelbrot set down to 1e10, crossing from `f32` into perturbation on the way, checked afterwards with ffprobe (codec, size, frame count, length). M1_RESULT The movie is in that job's `render-metal` artifact. The Linux job makes a short MP4 and a looping GIF on lavapipe, and the Windows job, which has no ffmpeg, numbered PNG frames.
+
