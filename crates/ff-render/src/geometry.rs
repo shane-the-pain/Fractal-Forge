@@ -518,6 +518,12 @@ impl GeometryJob {
         }
     }
 
+    /// The work in the whole drawing: points, orbits, popcorn rows or
+    /// segments (the units of [`GeometryJob::encode_batch`]).
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
     /// Batches encoded so far.
     pub fn batches(&self) -> u32 {
         self.batches

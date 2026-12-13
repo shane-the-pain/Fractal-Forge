@@ -152,6 +152,7 @@ That's the tour. Some things to try next:
 - The **Evolver** breeds variations of your image.
 - **Export movie** makes a zoom or a color-cycling video.
 - **Keyboard** lists every key.
+- The **Showcase** is a three-minute show of what the engine can do.
 
 Keep the view you have now, or go back to where you were before the tour."""
-buttons = ["Evolver", "ExportMovie", "Keyboard", "keep", "back"]
+buttons = ["Evolver", "ExportMovie", "Keyboard", "demo:showcase", "keep", "back"]

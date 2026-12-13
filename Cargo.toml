@@ -27,6 +27,7 @@ ff-formula = { path = "crates/ff-formula" }
 ff-formats = { path = "crates/ff-formats" }
 ff-render = { path = "crates/ff-render" }
 ff-color = { path = "crates/ff-color" }
+ff-app = { path = "crates/ff-app" }
 
 # GPU and GUI. `wgpu` must stay on the major version that `egui-wgpu` uses,
 # because the app shares eframe's wgpu device with ff-render.

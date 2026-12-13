@@ -439,6 +439,9 @@ fn read_step(
     if let Some(v) = f.get("duration") {
         s.duration = r.positive(v, "duration");
     }
+    if let Some(v) = f.get("reveal") {
+        s.reveal = r.positive(v, "reveal");
+    }
     if let Some(v) = f.get("until") {
         s.until = read_condition(r, v);
     }

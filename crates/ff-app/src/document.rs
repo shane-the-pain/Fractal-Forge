@@ -701,10 +701,11 @@ impl Document {
         let c = &self.colors;
         let [r, g, b] = c.inside_color;
         format!(
-            "mode = {}\ndensity = {}\noffset = {}\ninside_color = {r} {g} {b}\nedge_shading = {}\nauto_max_iter = {}\nbase_max_iter = {}\n",
+            "mode = {}\ndensity = {}\noffset = {}\ncycle = {}\ninside_color = {r} {g} {b}\nedge_shading = {}\nauto_max_iter = {}\nbase_max_iter = {}\n",
             c.mode.key(),
             c.density,
             c.offset,
+            c.cycle,
             c.edge_shading,
             self.auto_max_iter,
             self.base_max_iter,
@@ -728,6 +729,7 @@ impl Document {
                 }
                 "density" => self.colors.density = num(value).unwrap_or(self.colors.density),
                 "offset" => self.colors.offset = num(value).unwrap_or(self.colors.offset),
+                "cycle" => self.colors.cycle = num(value).unwrap_or(self.colors.cycle),
                 "inside_color" => {
                     let v: Vec<f32> = value.split_whitespace().filter_map(num).collect();
                     if let [r, g, b] = v[..] {
@@ -935,6 +937,8 @@ mod tests {
         d.colors.mode = ff_color::ColorMode::Distance;
         d.colors.density = 3.5;
         d.colors.edge_shading = true;
+        // Where color cycling stopped is part of the image.
+        d.colors.cycle = 37.25;
         d.base_max_iter = 1234;
         let mut e = Document::default();
         e.apply_look(&d.look_text());

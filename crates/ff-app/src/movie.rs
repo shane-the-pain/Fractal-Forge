@@ -245,6 +245,11 @@ impl std::fmt::Debug for MovieDialog {
 }
 
 impl MovieDialog {
+    /// Whether a job is running.
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Opens the window. The zoom starts as the whole fractal to this view.
     pub fn show(&mut self, doc: &Document) {
         self.open = true;

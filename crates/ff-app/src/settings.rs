@@ -44,6 +44,17 @@ pub struct Settings {
     pub offer_tour: bool,
     /// The Tour step to resume at, after leaving the Tour part way.
     pub tour_step: Option<usize>,
+    /// The Notes panel beside the Showcase ("What's happening").
+    pub demo_notes: bool,
+    /// Play the Showcase when the app has been idle (attract mode).
+    pub attract: bool,
+    /// Minutes of idleness before attract mode starts (1 to 60).
+    pub attract_minutes: u32,
+    /// Attract mode has said once why it started.
+    pub attract_explained: bool,
+    /// Calmer demos: slower cameras and cycling, crossfades for cuts.
+    /// `None` follows the system's "Reduce motion".
+    pub calmer_demos: Option<bool>,
 }
 
 impl Default for Settings {
@@ -61,9 +72,18 @@ impl Default for Settings {
             history_limit: 0,
             offer_tour: true,
             tour_step: None,
+            demo_notes: false,
+            attract: true,
+            attract_minutes: DEFAULT_ATTRACT_MINUTES,
+            attract_explained: false,
+            calmer_demos: None,
         }
     }
 }
+
+/// Minutes of idleness before attract mode starts, unless the settings
+/// say otherwise.
+pub const DEFAULT_ATTRACT_MINUTES: u32 = 5;
 
 /// Undo history length unless the settings say otherwise.
 pub const DEFAULT_HISTORY: usize = 200;
@@ -76,6 +96,17 @@ impl Settings {
         } else {
             self.history_limit.clamp(10, 10_000)
         }
+    }
+
+    /// Seconds of idleness before attract mode starts.
+    pub fn attract_after(&self) -> f64 {
+        f64::from(self.attract_minutes.clamp(1, 60)) * 60.0
+    }
+
+    /// Whether demos play calmer: the setting, or else the system's
+    /// "Reduce motion" (`reduce_motion`).
+    pub fn calmer(&self, reduce_motion: bool) -> bool {
+        self.calmer_demos.unwrap_or(reduce_motion)
     }
 }
 
@@ -161,6 +192,11 @@ mod tests {
             history_limit: 50,
             offer_tour: false,
             tour_step: Some(4),
+            demo_notes: true,
+            attract: false,
+            attract_minutes: 12,
+            attract_explained: true,
+            calmer_demos: Some(true),
         };
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), s);
@@ -169,9 +205,13 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert!(loaded.asked_for_fractint_folder);
         assert!(loaded.library_folders.is_empty());
-        // Settings files from before the Tour offer it.
+        // Settings files from before the Tour offer it, and from before the
+        // Showcase play it when idle, without notes, calmer as the system says.
         assert!(loaded.offer_tour);
         assert_eq!(loaded.tour_step, None);
+        assert!(loaded.attract && !loaded.demo_notes);
+        assert_eq!(loaded.attract_after(), 300.0);
+        assert!(loaded.calmer(true) && !loaded.calmer(false));
         // A broken file gives the defaults.
         std::fs::write(&path, "library_folders = [").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());

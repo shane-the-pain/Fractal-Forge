@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "ff_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "fractal-forge"
 path = "src/main.rs"
@@ -22,6 +26,7 @@ clap.workspace = true
 eframe.workspace = true
 egui_dock.workspace = true
 env_logger.workspace = true
+half.workspace = true
 image.workspace = true
 log.workspace = true
 rfd.workspace = true

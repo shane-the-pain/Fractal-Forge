@@ -200,6 +200,40 @@ jobs:
               --seconds 1 --fps 10 --width 320 --height 180 -o out/zoom-frames-dx12
             test "$(ls out/zoom-frames-dx12 | wc -l)" -eq 10
           fi
+      - name: Showcase (M7c targets 3:10 ± 10 s with no frame gap over 250 ms down to 1e40, no flashing, Save as movie)
+        run: |
+          if [ "${{ matrix.backend }}" = "metal" ]; then
+            # The app plays the Showcase in a window at the default size and
+            # logs every frame it presents, without and then with the Notes
+            # panel (which must not change the timing).
+            FF_DEMO_LOG=out/showcase-frames.csv ./target/release/fractal-forge \
+              --demo showcase --quit-after-demo --window 1440x900
+            FF_DEMO_LOG=out/showcase-frames-notes.csv ./target/release/fractal-forge \
+              --demo showcase --quit-after-demo --window 1440x900 --notes
+            {
+              echo
+              echo "On the macOS M1 runner (paravirtual GPU), not the reference MacBook."
+              ./target/release/ff-cli demo showcase --timing-log out/showcase-frames.csv \
+                --min-mag 1e40 --markdown
+              echo
+              echo "With the Notes panel:"
+              ./target/release/ff-cli demo showcase --timing-log out/showcase-frames-notes.csv \
+                --min-mag 1e40 --markdown
+              echo
+              # Photosensitivity: every frame of a 30 fps pass, with and
+              # without Calmer demos. The first pass is also the whole show
+              # saved as a movie (the app's default is 1080p60; deep frames
+              # take seconds each on this runner, so CI makes a smaller one).
+              ./target/release/ff-cli demo showcase --flash-check --fps 30 --size 640x360 \
+                -o out/showcase-360p30.mp4 --verify --markdown
+              echo
+              ./target/release/ff-cli demo showcase --flash-check --fps 30 --size 640x360 --calmer --markdown
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            # Software GPUs: a still of every scene.
+            ./target/release/ff-cli demo showcase --scenes --size 480x270 -o out/showcase-stills
+            test "$(ls out/showcase-stills | wc -l)" -eq 12
+          fi
       - uses: actions/upload-artifact@v6
         with:
           name: render-${{ matrix.backend }}

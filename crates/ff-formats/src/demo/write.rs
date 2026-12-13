@@ -268,6 +268,9 @@ fn step(out: &mut String, s: &Step) {
     if let Some(d) = s.duration {
         line("duration", number(d));
     }
+    if let Some(d) = s.reveal {
+        line("reveal", number(d));
+    }
     if let Some(u) = &s.until {
         line("until", condition(u));
     }

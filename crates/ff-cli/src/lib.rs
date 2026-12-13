@@ -11,6 +11,7 @@
 
 pub mod compare;
 pub mod cpu;
+pub mod demo;
 mod headless;
 pub mod movie;
 

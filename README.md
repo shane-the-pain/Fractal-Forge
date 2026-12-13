@@ -7,12 +7,13 @@ A modern, GPU-powered fractal explorer inspired by Fractint, for macOS first, pl
 - Instant palette cycling and a modern docked interface
 - L-systems, IFS fractals and strange attractors drawn on the GPU
 - Zoom and color-cycling movies (MP4 or GIF with ffmpeg, or PNG frames), and an evolver
+- A guided Tour of the app, and a three-minute hands-free Showcase that also plays when the app sits idle
 
 ![Fractal Forge: Seahorse Valley with the live Julia preview and the History](docs/screenshots/m5-julia-preview-history.png)
 
 ## Status
 
-Milestone **M6 (extended types, v1.1)**: Fractint's L-systems (`.l`) and IFS fractals (`.ifs`, 2D and 3D) and its strange attractors (Lorenz, Rössler, Hénon, Pickover, the KAM torus and Popcorn) are drawn on the GPU, and `.par` entries that use them open and save. "Export movie…" turns a flight from the whole fractal down to the current view, or a full turn of color cycling, into an MP4, a GIF or numbered PNG frames, and the evolver (Ctrl/Cmd+E, as in Fractint) breeds a grid of variations of the current image. M5 (GUI polish, v1.0) put every command in the menus, the toolbar and on the keyboard, with Fractint's classic keys too (Help > Keyboard, F1, lists them all). Images render progressively, a quarter-size preview first, in batches sized to keep the window at 60 frames per second. Undo and redo walk a History with thumbnails, Bookmarks keep favourite views, a live Julia preview follows the cursor (J), and Export renders any view at up to 16K as PNG, 16-bit TIFF or OpenEXR. Zoom with a box (drag), by clicking, or with Fractint's keyboard zoom box (PgUp/PgDn). M4 added deep zoom to 1e300 by perturbation, M3 `.par` saving, PNG files that carry their parameters and a Library of your old Fractint folder, M2 color as its own GPU pass (instant recoloring and cycling, Fractint's classic colors, `.map` palettes, a palette editor), M1 Fractint's formula language (54 classic types built in), M0 the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
+Milestone **M7 (demos)**: Help > "Take the tour" teaches the app in twelve steps on the live canvas, and Help > "Play the showcase" plays three minutes of what the engine does, from a dive to 10^40 to a formula typed in live, with a Notes panel (N) that explains each scene. M6 (extended types, v1.1): Fractint's L-systems (`.l`) and IFS fractals (`.ifs`, 2D and 3D) and its strange attractors (Lorenz, Rössler, Hénon, Pickover, the KAM torus and Popcorn) are drawn on the GPU, and `.par` entries that use them open and save. "Export movie…" turns a flight from the whole fractal down to the current view, or a full turn of color cycling, into an MP4, a GIF or numbered PNG frames, and the evolver (Ctrl/Cmd+E, as in Fractint) breeds a grid of variations of the current image. M5 (GUI polish, v1.0) put every command in the menus, the toolbar and on the keyboard, with Fractint's classic keys too (Help > Keyboard, F1, lists them all). Images render progressively, a quarter-size preview first, in batches sized to keep the window at 60 frames per second. Undo and redo walk a History with thumbnails, Bookmarks keep favourite views, a live Julia preview follows the cursor (J), and Export renders any view at up to 16K as PNG, 16-bit TIFF or OpenEXR. Zoom with a box (drag), by clicking, or with Fractint's keyboard zoom box (PgUp/PgDn). M4 added deep zoom to 1e300 by perturbation, M3 `.par` saving, PNG files that carry their parameters and a Library of your old Fractint folder, M2 color as its own GPU pass (instant recoloring and cycling, Fractint's classic colors, `.map` palettes, a palette editor), M1 Fractint's formula language (54 classic types built in), M0 the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
 
 ## Build and run
 
@@ -33,6 +34,14 @@ On first run Fractal Forge asks where your Fractint (or Iterated Dynamics) folde
 "Save" in the toolbar saves the parameters as a `.par` entry (Ctrl/Cmd+S) or the canvas as a PNG with the parameters inside (Ctrl/Cmd+Shift+S). Saving an entry you opened updates it in place: settings you did not change are written exactly as they were. Settings live in `settings.toml` in the OS config folder (`~/Library/Application Support/Fractal Forge` on macOS); set `FF_CONFIG_DIR` to use another folder.
 
 The Library also lists every built-in type, and the Inspector edits its parameters, functions, bailout and iterations.
+
+### Demos
+
+Help > Demos… (Cmd+Shift+D) lists the demos: the Tour (interactive, about eight minutes), the Showcase (hands free, 3:10) and a short sample, each with a looping thumbnail. The Tour runs on your own window: each card asks you to do one thing, "Show me" does it for you, and you can leave and resume it later. In the Showcase, Space pauses, ← and → jump between scenes, N shows or hides the Notes panel, E ("Explore from here") ends the show and keeps the image on screen as your own document, and Esc leaves with everything as it was. The Showcase card's "Save as movie…" writes the whole show as an MP4 (with ffmpeg) or as PNG frames.
+
+When the app sits idle for 5 minutes on mains power, the Showcase plays by itself, without the Notes panel, until any key, click or pointer movement ends it; that input is not passed on, so it cannot change your view. Settings > Demos sets the idle time or turns this off, and has "Calmer demos" (half speed, crossfades instead of cuts), which is on by default when macOS's Reduce motion is.
+
+Demos are TOML files (`.ffdemo`) next to a `.par` file of scenes, described in [docs/specs/demos.md](docs/specs/demos.md). `cargo run -p ff-app --release -- --demo my.ffdemo` plays one, `--demo-step N` starts at step N, and `ff-cli demo my.ffdemo --check` checks one without a window.
 
 ### Deep zoom
 
@@ -67,7 +76,8 @@ Everything below is also in the menus; Help > Keyboard (F1 or ?) lists every key
 | Find an entry, type or bookmark | Library search box | | Cmd+F or /, then ↑/↓ and Enter |
 | Export a zoom or color-cycling movie | File > Export movie… | | Cmd+Shift+M |
 | Evolver: a grid of variations to pick from | Fractal > Evolver… | | Cmd+E (Fractint: Ctrl+E) |
-| Settings (theme, quality, mouse tool, folders, history length) | File > Settings | | Cmd+, |
+| Demos: the Tour, the Showcase, demo files | Help > Demos… | | Cmd+Shift+D |
+| Settings (theme, quality, mouse tool, folders, history length, demos) | File > Settings | | Cmd+, |
 
 Inspector fields scrub: drag a field's label sideways to change it (Shift for fine steps). Drag a Library entry onto the canvas to open it.
 
@@ -102,6 +112,9 @@ cargo run -p ff-cli --release -- bench-deep crates/ff-cli/tests/fixtures/m4.par 
 cargo run -p ff-cli --release -- find-minibrot 0/1 --radius 1e-20         # a deep minibrot near a point
 cargo run -p ff-cli --release -- render --precision floatexp --center-mag=<x>/<y>/1e50 -o deep.png
 cargo run -p ff-cli --release -- check-frm --verbose *.frm  # compile every formula, list errors
+cargo run -p ff-cli --release -- demo showcase --check                  # check a demo file (or a bundled one by id)
+cargo run -p ff-cli --release -- demo showcase --scenes -o stills       # a still at the start of every scene
+cargo run -p ff-cli --release -- demo showcase --size 1920x1080 --fps 60 -o showcase.mp4   # the whole show as a movie
 cargo run -p ff-cli --release -- types      # the built-in types
 cargo run -p ff-cli --release -- bench      # 1920×1080 default view timing
 cargo run -p ff-cli --release -- adapters   # GPUs wgpu can see

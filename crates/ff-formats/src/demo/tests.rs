@@ -74,7 +74,7 @@ fn written_demos_read_back_the_same() {
     // Every kind of field, including awkward text.
     let text = format!(
         "{HEAD}seed = -3\nminutes = 2.5\nwarning = \"Bright\"\n\
-         [[step]]\nname = \"A \\\"quoted\\\" name\"\nload = \"X\"\nduration = 3\n\
+         [[step]]\nname = \"A \\\"quoted\\\" name\"\nload = \"X\"\nduration = 3\nreveal = 1.5\n\
          look = {{ mode = \"distance\", density = 2.5, offset = -0.25, inside_color = [0, 0.5, 1], edge_shading = true, palette = \"Ice\", max_iter = 900, auto_max_iter = false }}\n\
          camera = {{ zoom = 8, at = [-0.75, 0.1], ease = 0.2, ladder = true, seconds = 2 }}\n\
          animate = [{{ target = \"palette\", to = [\"Ember\", \"Ice\"], every = 6, blend = 1.5 }}, \
@@ -96,6 +96,7 @@ fn written_demos_read_back_the_same() {
     let s = &demo.steps[0];
     assert_eq!(s.animate.len(), 4);
     assert_eq!(s.captions.len(), 2);
+    assert_eq!(s.reveal, Some(1.5));
     let back = parse(None, &demo.to_toml()).ok().unwrap();
     assert_eq!(without_spans(back), without_spans(demo));
 

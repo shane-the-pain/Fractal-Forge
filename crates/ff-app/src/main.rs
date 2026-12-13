@@ -4,32 +4,12 @@
 
 //! Fractal Forge desktop application.
 
-mod actions;
-mod app;
-mod bookmarks;
-mod canvas;
-mod colors;
-mod demo;
-mod document;
-mod evolve;
-mod export;
-mod history;
-mod library;
-mod movie;
-mod navigate;
-mod preview;
-mod saving;
-mod scrub;
-mod settings;
-#[cfg(test)]
-mod test_gpu;
-mod theme;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+use ff_app::app;
 use ff_render::BackendChoice;
 
 /// Command-line options.
@@ -47,8 +27,8 @@ struct Args {
     /// GPU backend: auto, vulkan, metal, dx12 or gl. `auto` also honours WGPU_BACKEND.
     #[arg(long, default_value = "auto")]
     backend: BackendChoice,
-    /// Play a demo at start: a bundled one by id (`tour`, `sample`), or a
-    /// .ffdemo file.
+    /// Play a demo at start: a bundled one by id (`tour`, `showcase`,
+    /// `sample`), or a .ffdemo file.
     #[arg(long, value_name = "ID|FILE")]
     demo: Option<String>,
     /// With --demo: start at this step, counting from 1 (for demo authors).
@@ -57,6 +37,14 @@ struct Args {
     /// The window's size in points at start, such as 1280x800.
     #[arg(long, value_name = "WxH", value_parser = parse_size)]
     window: Option<[f32; 2]>,
+    /// With --demo: close the window when the demo ends (a Showcase at its
+    /// end card). With FF_DEMO_LOG=path set, a Showcase writes a frame log
+    /// there: how CI times the Showcase.
+    #[arg(long, requires = "demo")]
+    quit_after_demo: bool,
+    /// With --demo: show the Notes panel beside a Showcase, as N does.
+    #[arg(long, requires = "demo")]
+    notes: bool,
 }
 
 /// Reads a size such as `1280x800`.
@@ -104,10 +92,14 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let step = args.demo_step.map_or(0, |n| n as usize - 1);
-            let demo = args.demo.map(|d| (d, step));
-            Ok(Box::new(app::ForgeApp::new(
-                cc, args.file, args.entry, demo,
-            )))
+            let launch = app::Launch {
+                file: args.file,
+                entry: args.entry,
+                demo: args.demo.map(|d| (d, step)),
+                quit_after_demo: args.quit_after_demo,
+                notes: args.notes,
+            };
+            Ok(Box::new(app::ForgeApp::new(cc, launch)))
         }),
     )
 }

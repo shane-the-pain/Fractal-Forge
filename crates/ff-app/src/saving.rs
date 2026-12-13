@@ -116,6 +116,11 @@ fn file_name(path: &Path) -> String {
 }
 
 impl SaveDialog {
+    /// Whether the dialog is open.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Opens the window for `doc`, suggesting the entry it came from.
     pub fn open_for(&mut self, doc: &Document, settings: &Settings) {
         self.open = true;

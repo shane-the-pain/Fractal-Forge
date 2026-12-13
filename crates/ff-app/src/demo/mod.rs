@@ -18,12 +18,21 @@
 //!   me ([`show`]) does the step for the user.
 
 pub mod anchors;
+pub mod attract;
+pub mod frames;
+pub mod ladder;
+pub mod live;
+pub mod notes;
 mod overlay;
 pub mod picker;
+pub mod picture;
 pub mod progress;
 pub mod rich;
+pub mod save_movie;
 pub mod scene;
 pub mod show;
+pub mod stage;
+pub mod thumbs;
 pub mod timeline;
 
 use std::path::PathBuf;
@@ -100,6 +109,12 @@ pub struct Host<'a> {
     pub bookmarks: &'a mut Bookmarks,
 }
 
+impl std::fmt::Debug for Host<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host").finish_non_exhaustive()
+    }
+}
+
 /// Everything [`Host`] holds, as it was when a demo started (bookmarks are
 /// files, not state: Show me's bookmark is offered for removal instead).
 #[derive(Clone)]
@@ -116,6 +131,12 @@ pub struct Snapshot {
     zoom_box: Option<ZoomBox>,
     cycling: Cycling,
     julia_preview: bool,
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot").finish_non_exhaustive()
+    }
 }
 
 impl Snapshot {
@@ -212,6 +233,8 @@ pub enum Command {
     ShowMe,
     /// Delete the bookmark Show me made.
     RemoveBookmark,
+    /// Show or hide the Notes panel (N); the choice is remembered.
+    ToggleNotes,
 }
 
 /// Seconds the Showcase's control bar stays after the last input.
@@ -219,6 +242,9 @@ pub const CONTROLS_HIDE_AFTER: f64 = 2.5;
 
 /// Seconds a Tour step shows that it is done before the next one.
 pub const DONE_PAUSE: f64 = 1.5;
+
+/// Seconds a step's notes take to fade in.
+pub const NOTES_FADE: f64 = 0.6;
 
 /// A demo being played.
 pub struct Player {
@@ -251,7 +277,23 @@ pub struct Player {
     bookmark_asked: bool,
     /// The bookmark Show me made, offered for removal: name and file.
     made_bookmark: Option<(String, PathBuf)>,
+    /// How far into the step the show may go (the zoom ladder's rungs
+    /// ready); it eases to a stop there.
+    limit: Option<f64>,
+    /// `clock` when the current step was entered (the notes fade in from
+    /// then).
+    entered_at: f64,
+    /// Play again from the start instead of stopping at the end card
+    /// (attract mode).
+    looping: bool,
+    /// Has come round to the start again (it crossfades in rather than
+    /// fading from black).
+    looped: bool,
 }
+
+/// Seconds before a [`Player::set_limit`] limit that the show starts
+/// slowing down.
+const LIMIT_EASE: f64 = 1.0;
 
 impl std::fmt::Debug for Player {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -292,6 +334,10 @@ impl Player {
             requests: Vec::new(),
             bookmark_asked: false,
             made_bookmark: None,
+            limit: None,
+            entered_at: 0.0,
+            looping: false,
+            looped: false,
         };
         if player.is_showcase() {
             // Cycling follows the timeline, not the cycling controls.
@@ -300,6 +346,109 @@ impl Player {
         }
         player.enter(first, host);
         Ok(player)
+    }
+
+    /// A player for rendering a demo without the app (a saved movie,
+    /// `ff-cli`): its timeline starts from the default document, and there
+    /// is nothing to restore.
+    pub fn offline(loaded: Loaded) -> Result<Self, String> {
+        let mut doc = Document::default();
+        let mut history = History::new(&doc);
+        let mut dock = DockState::new(vec![Tab::Canvas]);
+        let mut tab = InspectorTab::default();
+        let mut settings = Settings::default();
+        let mut view = CanvasState::new(Tool::default(), Quality::Full, false);
+        let mut cycling = Cycling::default();
+        let mut preview = false;
+        let mut bookmarks = Bookmarks::default();
+        let mut host = Host {
+            doc: &mut doc,
+            history: &mut history,
+            dock: &mut dock,
+            inspector_tab: &mut tab,
+            settings: &mut settings,
+            view: &mut view,
+            cycling: &mut cycling,
+            julia_preview: &mut preview,
+            bookmarks: &mut bookmarks,
+        };
+        Self::start(loaded, &mut host, 0)
+    }
+
+    /// The timeline.
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
+    /// The scene library.
+    pub fn scenes(&self) -> &SceneLibrary {
+        &self.scenes
+    }
+
+    /// The step playing and the seconds into it.
+    pub fn position(&self) -> (usize, f64) {
+        (self.step, self.t)
+    }
+
+    /// Lets the show go no further than `limit` seconds into the current
+    /// step (`None`: to its end). The live app sets this every frame from
+    /// the zoom ladder, so the camera never outruns the rungs ready.
+    pub fn set_limit(&mut self, limit: Option<f64>) {
+        self.limit = limit;
+    }
+
+    /// Puts an offline player `t` seconds (on the clock) into the demo
+    /// (finished at its end). The documents are the timeline's; nothing
+    /// else changes.
+    pub fn set_time(&mut self, t: f64) {
+        let speed = self.timeline.speed();
+        let show = t * speed;
+        let (step, into) = self.timeline.locate(show);
+        self.step = step;
+        self.t = into;
+        self.clock = t.max(0.0);
+        self.entered_at = self.clock - into / speed;
+        self.state = if show >= self.timeline.total() {
+            State::Finished
+        } else {
+            State::Playing
+        };
+    }
+
+    /// Plays the show calmer (see [`Timeline::calmer`]) or not.
+    pub fn set_calmer(&mut self, on: bool) {
+        self.timeline.calmer = on;
+    }
+
+    /// The show's length in seconds on the clock (longer when calmer).
+    pub fn clock_total(&self) -> f64 {
+        self.timeline.total() / self.timeline.speed()
+    }
+
+    /// Seconds on the clock into a Showcase (paused time aside).
+    pub fn clock_elapsed(&self) -> f64 {
+        self.elapsed() / self.timeline.speed()
+    }
+
+    /// The picture on the stage now.
+    pub fn picture(&self) -> picture::Picture {
+        let mut p = picture::Picture::at(&self.timeline, &self.demo, self.step, self.t);
+        if self.looped && self.step == 0 {
+            // Round again: the end crossfades into the cold open.
+            p.previous = p.previous.max(p.black);
+            p.black = 0.0;
+        }
+        p
+    }
+
+    /// Plays round and round with no end card (attract mode).
+    pub fn set_looping(&mut self, on: bool) {
+        self.looping = on;
+    }
+
+    /// Whether the demo has played to its end (a Showcase's end card).
+    pub fn is_finished(&self) -> bool {
+        self.state == State::Finished
     }
 
     /// Whether this is a hands-free Showcase, which owns the keys and the
@@ -344,16 +493,27 @@ impl Player {
         self.state != State::Playing || self.clock - self.controls_at < CONTROLS_HIDE_AFTER
     }
 
+    /// Whether any step has notes (the Notes panel has something to show).
+    pub fn has_notes(&self) -> bool {
+        self.demo.steps.iter().any(|s| s.notes.is_some())
+    }
+
+    /// How far the current step's notes have faded in, 0 to 1.
+    pub fn notes_fade(&self) -> f32 {
+        ff_formats::demo::smoothstep((self.clock - self.entered_at) / NOTES_FADE) as f32
+    }
+
     /// Shows step `i` from its start.
     fn enter(&mut self, i: usize, host: &mut Host) {
         self.step = i.min(self.demo.steps.len() - 1);
         self.t = 0.0;
+        self.entered_at = self.clock;
         self.dispatch_base = None;
         self.show = None;
         self.done_at = None;
         self.auto_advance = true;
         if self.is_showcase() {
-            *host.doc = self.timeline.doc_at(&self.demo, self.step, 0.0);
+            *host.doc = self.shown_doc();
             return;
         }
         // A Tour step works on the user's live document.
@@ -395,7 +555,11 @@ impl Player {
         if self.state != State::Playing {
             return;
         }
-        self.t += dt;
+        // Slow down nearing the limit, rather than stop dead at it.
+        let rate = self
+            .limit
+            .map_or(1.0, |limit| ((limit - self.t) / LIMIT_EASE).clamp(0.0, 1.0));
+        self.t += dt * rate * self.timeline.speed();
         if !self.is_showcase() {
             self.tour_tick(host, dt);
             return;
@@ -409,13 +573,29 @@ impl Player {
                 let over = self.t - duration;
                 self.enter(self.step + 1, host);
                 self.t = over;
+            } else if self.looping {
+                let over = self.t - duration;
+                self.enter(0, host);
+                self.t = over;
+                self.looped = true;
             } else {
                 self.t = duration;
                 self.state = State::Finished;
                 break;
             }
         }
-        *host.doc = self.timeline.doc_at(&self.demo, self.step, self.t);
+        *host.doc = self.shown_doc();
+    }
+
+    /// The document on screen in a Showcase: the main layer of its
+    /// picture (an evolver's picked cell, the Julia set of a split screen),
+    /// which "Explore from here" keeps.
+    pub fn shown_doc(&self) -> Document {
+        let picture = self.picture();
+        match picture.main_doc() {
+            Some(doc) => doc.clone(),
+            None => self.timeline.doc_at(&self.demo, self.step, self.t),
+        }
     }
 
     /// Does what the user asked. Returns how to leave when the command
@@ -449,7 +629,7 @@ impl Player {
                 } else if self.is_showcase() {
                     self.t = self.timeline.plans[last].duration;
                     self.state = State::Finished;
-                    *host.doc = self.timeline.doc_at(&self.demo, last, self.t);
+                    *host.doc = self.shown_doc();
                 } else {
                     return Some((Exit::Keep, Then::Nothing));
                 }
@@ -463,6 +643,10 @@ impl Player {
                 if self.can_show_me() {
                     self.show = Some(ShowRun::new(&self.current().show_me));
                 }
+            }
+            Command::ToggleNotes => {
+                host.settings.demo_notes = !host.settings.demo_notes;
+                self.controls_at = self.clock;
             }
             Command::RemoveBookmark => {
                 if let Some((_, path)) = self.made_bookmark.take() {
@@ -603,7 +787,10 @@ impl Player {
     /// the image on screen the document, as one History entry.
     pub fn finish(self, host: &mut Host, exit: Exit) {
         let shown = host.doc.clone();
+        // Showing the notes is the user's choice, made during the demo.
+        let notes = host.settings.demo_notes;
         self.snapshot.restore(host);
+        host.settings.demo_notes = notes;
         if exit == Exit::Keep {
             *host.doc = shown;
             host.history.commit(host.doc);
@@ -626,6 +813,7 @@ impl Player {
             key(Key::ArrowLeft, Command::Prev);
             key(Key::ArrowRight, Command::Next);
             key(Key::E, Command::Leave(Exit::Keep));
+            key(Key::N, Command::ToggleNotes);
             key(Key::Escape, Command::Leave(Exit::Restore));
             let stirred = i.pointer.delta() != egui::Vec2::ZERO
                 || i.events.iter().any(|e| {
