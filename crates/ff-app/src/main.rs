@@ -1,0 +1,61 @@
+// Fractal Forge, a GPU fractal explorer inspired by Fractint.
+// Copyright (C) 2026 Fractal Forge contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Fractal Forge desktop application.
+
+mod app;
+mod canvas;
+mod document;
+mod theme;
+
+use std::sync::Arc;
+
+use clap::Parser;
+use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+use ff_render::BackendChoice;
+
+/// Command-line options.
+#[derive(Debug, Parser)]
+#[command(
+    name = "fractal-forge",
+    version,
+    about = "A GPU fractal explorer inspired by Fractint"
+)]
+struct Args {
+    /// GPU backend: auto, vulkan, metal, dx12 or gl. `auto` also honours WGPU_BACKEND.
+    #[arg(long, default_value = "auto")]
+    backend: BackendChoice,
+}
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,wgpu_hal::gles=off"),
+    )
+    .init();
+    let args = Args::parse();
+
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    if args.backend != BackendChoice::Auto {
+        setup.instance_descriptor.backends = args.backend.backends();
+    }
+    setup.device_descriptor = Arc::new(ff_render::device_descriptor);
+
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Fractal Forge")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([720.0, 480.0]),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: WgpuConfiguration {
+            wgpu_setup: WgpuSetup::CreateNew(setup),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Fractal Forge",
+        options,
+        Box::new(|cc| Ok(Box::new(app::ForgeApp::new(cc)))),
+    )
+}

@@ -1,0 +1,24 @@
+# Secret scanning for Fractal Forge (public repository).
+# Runs in CI (.github/workflows/ci.yml) and as a pre-commit hook (.pre-commit-config.yaml).
+title = "Fractal Forge gitleaks config"
+
+[extend]
+# Start from gitleaks' built-in rules (API keys, tokens, private keys and so on).
+useDefault = true
+
+# Private keys, signing identities and provisioning files should never be committed
+# in any form, even if they would not match a token pattern.
+[[rules]]
+id = "private-key-or-signing-file"
+description = "Private key, certificate bundle or Apple provisioning file"
+path = '''(?i)\.(pem|p12|pfx|key|keystore|jks|mobileprovision|provisionprofile)$'''
+
+[[rules]]
+id = "dotenv-file"
+description = "Environment file that usually holds credentials"
+path = '''(^|/)\.env(\.[A-Za-z0-9_-]+)?$'''
+
+# Build output is never committed (.gitignore) but `gitleaks dir` would read it.
+[allowlist]
+description = "Local build output"
+paths = ['''(^|/)target/''']

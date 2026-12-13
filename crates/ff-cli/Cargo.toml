@@ -1,0 +1,27 @@
+[package]
+name = "ff-cli"
+description = "Fractal Forge headless renderer and benchmark tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ff-cli"
+path = "src/main.rs"
+
+[dependencies]
+ff-color.workspace = true
+ff-core.workspace = true
+ff-render.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+image.workspace = true
+log.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true

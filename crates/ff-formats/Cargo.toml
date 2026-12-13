@@ -1,0 +1,16 @@
+[package]
+name = "ff-formats"
+description = "Fractal Forge classic file formats: .par, .map, .l, .ifs, GIF info block, PNG metadata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ff-core.workspace = true
+ff-formula.workspace = true
+
+[lints]
+workspace = true
