@@ -24,6 +24,8 @@ impl BatchSizer {
     pub const MAX_PIXELS: u64 = 1 << 26;
     /// First batch, before anything is known about the image.
     pub const START_PIXELS: u64 = 1 << 17;
+    /// Fewest batches a full image is split into (see [`Self::rows_capped`]).
+    pub const MIN_BATCHES_PER_IMAGE: u32 = 16;
 
     /// A sizer aiming for `target_ms` per batch.
     pub fn new(target_ms: f64) -> Self {
@@ -46,11 +48,22 @@ impl BatchSizer {
         rows.min(u64::from(u32::MAX)) as u32
     }
 
+    /// [`Self::rows`] for the full image of a progressive render, `width`
+    /// by `height`: at most a sixteenth of the image per batch. Costs vary
+    /// from row to row (a band through the set's interior iterates to the
+    /// limit), so a batch sized from cheap rows can land on dear ones;
+    /// smaller batches keep that overshoot within a frame. The preview is
+    /// not capped, so it still comes in one quick batch.
+    pub fn rows_capped(&self, width: u32, height: u32) -> u32 {
+        let cap = (height.div_ceil(Self::MIN_BATCHES_PER_IMAGE)).div_ceil(8) * 8;
+        self.rows(width).min(cap.max(8))
+    }
+
     /// Learns from a batch of `pixels` that took `ms`: the next batch aims
-    /// for the target at the rate just seen, growing at most 2× and
+    /// for the target at the rate just seen, growing at most 1.5× and
     /// shrinking at most 8× per batch (a slow band means slow rows ahead).
     pub fn record(&mut self, pixels: u64, ms: f64) {
-        let grown = (self.pixels * 2).min(Self::MAX_PIXELS);
+        let grown = (self.pixels + self.pixels / 2).min(Self::MAX_PIXELS);
         if !(ms.is_finite() && ms > 0.0) {
             self.pixels = grown;
             return;
@@ -90,7 +103,20 @@ mod tests {
         s.record(px, px as f64 / 1_000.0);
         assert_eq!(s.pixels(), 100_000);
         s.record(s.pixels(), 0.0);
-        assert_eq!(s.pixels(), 200_000);
+        assert_eq!(s.pixels(), 150_000);
+    }
+
+    #[test]
+    fn full_images_come_in_at_least_sixteen_batches() {
+        let mut s = BatchSizer::new(8.0);
+        for _ in 0..40 {
+            s.record(s.pixels(), 0.01);
+        }
+        assert_eq!(s.rows(1920), BatchSizer::MAX_PIXELS as u32 / 1920 / 8 * 8);
+        assert_eq!(s.rows_capped(1920, 1080), 72);
+        assert_eq!(s.rows_capped(64, 20), 8);
+        // Small batches are not made bigger by the cap.
+        assert_eq!(BatchSizer::new(8.0).rows_capped(1920, 1080), 64);
     }
 
     #[test]

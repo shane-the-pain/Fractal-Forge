@@ -798,7 +798,12 @@ impl CanvasRenderer {
                     F32Stage::Full(_) => return F32Step::Finished,
                 }
             }
-            let end = (next + self.sizer.rows(w)).min(h);
+            let rows = if preview {
+                self.sizer.rows(w)
+            } else {
+                self.sizer.rows_capped(w, h)
+            };
+            let end = (next + rows).min(h);
             let band = Band {
                 rows: next..end,
                 origin: [0, 0],

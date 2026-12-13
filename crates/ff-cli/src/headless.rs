@@ -793,7 +793,13 @@ impl HeadlessRenderer {
                 let [w, h] = params.map.size;
                 let mut next = 0;
                 while next < h {
-                    let end = (next + sizer.rows(w)).min(h);
+                    // As the canvas does: the full image in at least 16 batches.
+                    let rows = if is_preview {
+                        sizer.rows(w)
+                    } else {
+                        sizer.rows_capped(w, h)
+                    };
+                    let end = (next + rows).min(h);
                     let band = Band {
                         rows: next..end,
                         origin: [0, 0],
