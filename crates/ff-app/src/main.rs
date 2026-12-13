@@ -10,6 +10,7 @@ mod bookmarks;
 mod canvas;
 mod colors;
 mod document;
+mod evolve;
 mod export;
 mod history;
 mod library;

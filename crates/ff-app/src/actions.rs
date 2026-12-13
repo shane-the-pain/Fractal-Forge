@@ -63,6 +63,8 @@ pub enum Action {
     Search,
     /// Choose a fractal type.
     ChooseType,
+    /// The evolver: a grid of variations.
+    Evolver,
     /// Inspector: Parameters.
     TabParameters,
     /// Inspector: Location.
@@ -145,6 +147,7 @@ const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> {
 
 const NONE: Modifiers = Modifiers::NONE;
 const CMD: Modifiers = Modifiers::COMMAND;
+const CTRL: Modifiers = Modifiers::CTRL;
 const CMD_SHIFT: Modifiers = Modifiers {
     alt: false,
     ctrl: false,
@@ -193,6 +196,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(RenderQuality, "Render quality", "Full resolution, or half for speed", View, true, None, key(NONE, Key::V)),
     action!(Theme, "Light or dark theme", "Switch between the dark and light themes", View, false, key(CMD_SHIFT, Key::T), None),
     action!(ChooseType, "Choose type…", "Pick a fractal type", Fractal, false, None, key(NONE, Key::T)),
+    action!(Evolver, "Evolver…", "A grid of variations on the image; click one to take it and evolve from there", Fractal, false, key(CMD, Key::E), key(CTRL, Key::E)),
     action!(JuliaToggle, "Mandelbrot/Julia toggle", "The Julia set for the point under the cursor, or back to the Mandelbrot form", Fractal, true, None, key(NONE, Key::Space)),
     action!(Precision, "Precision mode", "Auto, f32, perturbation or floatexp", Fractal, false, None, key(NONE, Key::F)),
     action!(TabParameters, "Parameters", "Inspector: type, p1..p5, functions, bailout, iterations", Fractal, false, None, key(NONE, Key::Z)),

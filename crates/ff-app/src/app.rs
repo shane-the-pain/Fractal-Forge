@@ -18,6 +18,7 @@ use crate::bookmarks::{BookmarkAction, Bookmarks, BOOKMARK_SIZE};
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer, CanvasState};
 use crate::colors::ColorTools;
 use crate::document::Document;
+use crate::evolve::Evolver;
 use crate::export::ExportDialog;
 use crate::history::{History, THUMB_SIZE};
 use crate::library::{Library, LibraryAction, Message};
@@ -149,6 +150,7 @@ pub struct ForgeApp {
     save: SaveDialog,
     export: ExportDialog,
     movie: MovieDialog,
+    evolver: Evolver,
     history: History,
     bookmarks: Bookmarks,
     /// A bookmark waiting for its image: name and the document then.
@@ -240,6 +242,7 @@ impl ForgeApp {
             save: SaveDialog::default(),
             export: ExportDialog::default(),
             movie: MovieDialog::default(),
+            evolver: Evolver::default(),
             history,
             bookmarks: Bookmarks::load(),
             pending_bookmark: None,
@@ -423,6 +426,10 @@ impl ForgeApp {
             }
             Action::Export => self.export.show(),
             Action::ExportMovie => self.movie.show(&self.doc),
+            Action::Evolver => self.evolver.toggle(
+                &self.doc,
+                self.renderer.as_ref().map(CanvasRenderer::render_state),
+            ),
             Action::Bookmark => {
                 let name = self.bookmarks.unique_name(&self.doc.suggested_name());
                 self.pending_bookmark = Some((name, self.doc.clone()));
@@ -1139,6 +1146,13 @@ impl eframe::App for ForgeApp {
             self.renderer.as_ref().map(CanvasRenderer::render_state),
             &mut self.settings,
         );
+        if let Some(picked) = self.evolver.ui(
+            &ctx,
+            &self.doc,
+            self.renderer.as_ref().map(CanvasRenderer::render_state),
+        ) {
+            self.doc = picked;
+        }
         self.welcome_window(&ctx);
         self.keyboard_window(&ctx);
         self.settings_window(&ctx);
