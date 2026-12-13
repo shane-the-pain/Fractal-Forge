@@ -86,7 +86,20 @@ codesign --verify --strict --verbose=2 "$app"
 staging=$(mktemp -d)
 cp -R "$app" "$staging/"
 ln -s /Applications "$staging/Applications"
-hdiutil create -volname "Fractal Forge" -srcfolder "$staging" -ov -format UDZO "$dmg"
+# hdiutil fails now and then with "Resource busy" while XProtect (macOS 13
+# and later) is still scanning the files just written; it succeeds when
+# tried again a moment later, so give it a few tries.
+for attempt in 1 2 3 4 5; do
+  if hdiutil create -volname "Fractal Forge" -srcfolder "$staging" -ov -format UDZO "$dmg"; then
+    break
+  fi
+  if [ "$attempt" -eq 5 ]; then
+    echo "hdiutil create failed 5 times" >&2
+    exit 1
+  fi
+  echo "hdiutil create failed (attempt $attempt of 5); trying again in $((attempt * 5)) s" >&2
+  sleep $((attempt * 5))
+done
 rm -rf "$staging"
 
 if [ -n "${FF_SIGN_IDENTITY:-}" ]; then
