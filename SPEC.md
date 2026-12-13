@@ -85,6 +85,7 @@ v1 ships the Fractint features people actually use day to day; the rest are tagg
 | Lyapunov, cellular automata, diffusion, plasma | Type list | P2 |  |
 | Evolver (parameter mutation grid) | `ctrl-E` | P1 | 3×3 to 5×5 grid of thumbnails |
 | Random batch / exploration mode |  | P2 |  |
+| Built-in demos: interactive Tour and hands-free Showcase | Demo autokey scripts | P1 (M7) | Scripted from `.ffdemo` files; see `docs/specs/demos.md` |
 | Image export PNG / 16-bit TIFF / EXR, up to 16K with tiled render | Save GIF | P0 | Parameters embedded in PNG `tEXt` as `.par` text |
 | Animation export: zoom movie and palette cycle loop (MP4 via ffmpeg, GIF) |  | P1 | Keyframed location path |
 | Fractint GIF import (read the fractal-info extension block) | `r` restore | P2 | Lets old saved GIFs reopen as live fractals |
@@ -316,6 +317,8 @@ flowchart LR
 
 - [ ] Every `.l` and `.ifs` entry in the test corpus renders
 - [ ] A 30 s 1080p zoom movie exports to MP4 when ffmpeg is installed
+
+**M7 Demos (v1.2, proposed 2026-12-13).** A guided Tour (interactive tutorial) and a hands-free Showcase, both run by one demo player from `.ffdemo` files. Full spec and acceptance criteria: [`docs/specs/demos.md`](docs/specs/demos.md). Built as four pull requests: M7a player and format, M7b Tour, M7c Showcase (with Notes panel and attract mode), M7d demo recording.
 
 ## Testing
 
