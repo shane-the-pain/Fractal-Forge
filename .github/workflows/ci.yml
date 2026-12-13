@@ -201,6 +201,9 @@ jobs:
             test "$(ls out/zoom-frames-dx12 | wc -l)" -eq 10
           fi
       - name: Showcase (M7c targets 3:10 ± 10 s with no frame gap over 250 ms down to 1e40, no flashing, Save as movie)
+        # A show that stops (as the zoom ladder once made it) must fail the
+        # job, not hold the runner for hours.
+        timeout-minutes: 120
         run: |
           if [ "${{ matrix.backend }}" = "metal" ]; then
             # The app plays the Showcase in a window at the default size and

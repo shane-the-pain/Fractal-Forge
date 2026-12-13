@@ -90,6 +90,9 @@ enum RungState {
         _texture: wgpu::Texture,
         view: wgpu::TextureView,
     },
+    /// Rendered, passed by the camera and given back; rendered again if
+    /// the camera comes back to it.
+    Released,
     Failed,
 }
 
@@ -162,6 +165,8 @@ pub struct Ladder {
     in_flight: usize,
     /// The step playing.
     step: usize,
+    /// The rung showing in that step's dive (0 before its dive).
+    showing: usize,
     /// Rungs ahead of the one showing that may be kept.
     ahead: usize,
     /// The first error, for the log.
@@ -269,6 +274,7 @@ impl Ladder {
             done,
             in_flight: 0,
             step: 0,
+            showing: 0,
             ahead,
             error: None,
             rendered: 0,
@@ -317,6 +323,22 @@ impl Ladder {
                 }
             }
         }
+        // The dive playing, or the next one, and the rung showing in it,
+        // which [`Ladder::limit`] counts from.
+        let dive = self
+            .dives
+            .iter()
+            .position(|d| d.step == step)
+            .or_else(|| self.dives.iter().position(|d| d.step > step));
+        let showing = match dive {
+            Some(d) if self.dives[d].step == step => self.dives[d]
+                .rungs
+                .iter()
+                .rposition(|r| r.at <= t)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        self.showing = showing;
         // Whole views first: one render each, needed when a dive ends.
         for index in 0..self.holds.len() {
             if self.in_flight >= IN_FLIGHT {
@@ -335,30 +357,16 @@ impl Ladder {
                 }
             }
         }
-        // The dive playing, or the next one, from the rung showing on.
-        let Some(d) = self
-            .dives
-            .iter()
-            .position(|d| d.step == step)
-            .or_else(|| self.dives.iter().position(|d| d.step > step))
-        else {
+        // That dive's rungs, from the one showing on.
+        let Some(d) = dive else {
             return;
-        };
-        let showing = if self.dives[d].step == step {
-            self.dives[d]
-                .rungs
-                .iter()
-                .rposition(|r| r.at <= t)
-                .unwrap_or(0)
-        } else {
-            0
         };
         let dive = &mut self.dives[d];
         // Rungs passed long ago give their memory back (seeking back asks
         // for them again).
         for rung in dive.rungs.iter_mut().take(showing.saturating_sub(1)) {
             if matches!(rung.state, RungState::Ready { .. }) {
-                rung.state = RungState::Missing;
+                rung.state = RungState::Released;
             }
         }
         for index in showing..dive.rungs.len().min(showing + self.ahead) {
@@ -366,7 +374,7 @@ impl Ladder {
                 break;
             }
             let rung = &mut dive.rungs[index];
-            if !rung.needed || !matches!(rung.state, RungState::Missing) {
+            if !rung.needed || !matches!(rung.state, RungState::Missing | RungState::Released) {
                 continue;
             }
             let job = Job::Rung {
@@ -385,13 +393,15 @@ impl Ladder {
     }
 
     /// How far into step `step` the camera may go with the rungs ready:
-    /// `None` when it may go to the end.
+    /// `None` when it may go to the end. Rungs the camera has passed do not
+    /// count, whether or not they still hold their image.
     pub fn limit(&self, step: usize) -> Option<f64> {
         let dive = self.dives.iter().find(|d| d.step == step)?;
+        let from = if step == self.step { self.showing } else { 0 };
         let covered =
             |r: &Rung| !r.needed || matches!(r.state, RungState::Ready { .. } | RungState::Failed);
-        let gap = dive.rungs.iter().position(|r| !covered(r))?;
-        Some(dive.rungs[gap].at)
+        let gap = dive.rungs.iter().skip(from).position(|r| !covered(r))?;
+        Some(dive.rungs[from + gap].at)
     }
 
     /// Whether every rung and whole view is rendered (for tests and logs).
@@ -736,6 +746,65 @@ Bottom {
         let image = ladder.take_exact(&end, stage).expect("the held view");
         assert_eq!(image.whole(), Some(stage));
         assert!(ladder.take_exact(&end, stage).is_none(), "taken");
+    }
+
+    /// Plays step 1 of the dive as the live player does: the clock goes as
+    /// far as the ladder's limit lets it, a frame at a time.
+    fn play_the_dive(ladder: &mut Ladder) {
+        let started = std::time::Instant::now();
+        let mut t = 0.0;
+        while t < 6.0 {
+            ladder.pump(1, t);
+            match ladder.limit(1) {
+                Some(limit) if limit <= t => {
+                    assert!(
+                        started.elapsed().as_secs() < 120,
+                        "held at {t:.2} s by the rung at {limit:.2} s"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                _ => t += 0.05,
+            }
+        }
+    }
+
+    #[test]
+    fn passed_rungs_give_their_memory_back_without_holding_the_camera() {
+        let Some(gpu) = crate::test_gpu::gpu() else {
+            return;
+        };
+        let loaded =
+            ff_formats::demo::load(Some("dive.ffdemo"), DIVE, Some("dive.par"), Some(DIVE_PAR))
+                .expect("the dive demo");
+        let player = super::super::Player::offline(loaded).unwrap();
+        let worker =
+            ff_render::request_worker_device(&gpu.adapter, &gpu.device).expect("a second device");
+        let mut ladder = Ladder::start(
+            (&gpu.device, &gpu.queue),
+            worker,
+            &player.demo,
+            player.timeline(),
+            [96, 54],
+        )
+        .expect("a ladder");
+        // Once two deep rungs had gone by, the first of them held the
+        // camera for ever (the Showcase's dive stopped at 10^4.5).
+        play_the_dive(&mut ladder);
+        let released = |l: &Ladder| {
+            l.dives[0]
+                .rungs
+                .iter()
+                .filter(|r| matches!(r.state, RungState::Released))
+                .count()
+        };
+        assert!(released(&ladder) > 5, "passed rungs gave their memory back");
+        assert!(ladder.error.is_none(), "{:?}", ladder.error);
+        // Back to the start (a replay, or ← to the scene): the rungs given
+        // back are rendered again, and hold the camera until they are.
+        ladder.pump(1, 0.0);
+        assert!(ladder.limit(1).is_some_and(|l| l < 6.0));
+        play_the_dive(&mut ladder);
+        assert!(ladder.error.is_none(), "{:?}", ladder.error);
     }
 
     #[test]
