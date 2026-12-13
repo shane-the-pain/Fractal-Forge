@@ -81,6 +81,10 @@ pub enum Action {
     Keyboard,
     /// The Demo picker: the Tour, the Showcase and demo files.
     Demos,
+    /// Start recording a demo, or stop and edit the steps.
+    RecordDemo,
+    /// While recording a demo: a step boundary here.
+    MarkStep,
 }
 
 /// Where a command lives in the menu bar.
@@ -180,6 +184,8 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(Export, "Export…", "Render a large image (up to 16K) to a PNG file", File, true, key(CMD_SHIFT, Key::E), None),
     action!(ExportMovie, "Export movie…", "A zoom through views you pick, or a looping color cycle, as MP4 or GIF (with ffmpeg) or PNG frames", File, false, key(CMD_SHIFT, Key::M), None),
     action!(Bookmark, "Bookmark this view", "Keep this image in the Library's Bookmarks", File, true, key(CMD, Key::D), None),
+    action!(RecordDemo, "Record demo…", "Turn what you do into a demo: each view you settle on becomes a step; press it again to stop, then name, caption, time and save the steps", File, false, key(CMD_SHIFT, Key::R), None),
+    action!(MarkStep, "Mark a demo step", "While recording a demo: start a new step here, even if nothing changed", File, false, key(CMD_SHIFT, Key::K), None),
     action!(Settings, "Settings…", "Theme, render quality, mouse tool and library folders", File, false, key(CMD, Key::Comma), None),
     action!(Undo, "Undo", "Back to the previous view", Edit, true, key(CMD, Key::Z), key(NONE, Key::Backslash)),
     action!(Redo, "Redo", "Forward to the next view", Edit, true, key(CMD_SHIFT, Key::Z), key(CMD, Key::Y)),

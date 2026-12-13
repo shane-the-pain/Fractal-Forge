@@ -74,6 +74,8 @@ pub const ACTION_NAMES: &[&str] = &[
     "Settings",
     "Keyboard",
     "Demos",
+    "RecordDemo",
+    "MarkStep",
 ];
 
 /// Inspector tabs a coach mark can point at (`tab:Palette`).
