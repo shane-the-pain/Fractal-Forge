@@ -2,10 +2,11 @@
 
 //! Precision modes (SPEC.md, "Precision modes").
 //!
-//! M0 implements only [`PrecisionMode::F32`]; [`PrecisionMode::recommended`] already
-//! says which mode a view needs so the GUI can warn when f32 runs out.
+//! [`PrecisionMode::recommended`] picks the cheapest mode a view needs: direct
+//! `f32` iteration, or perturbation (`ff_core::deep`) with `f32` or floatexp
+//! deltas.
 
-use crate::Viewport;
+use crate::{PixelMap, Viewport};
 
 /// Arithmetic used to iterate a view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,14 +25,21 @@ pub enum PrecisionMode {
 /// place of the coordinates being iterated.
 const F32_MIN_ULPS_PER_PIXEL: f64 = 2.0;
 
-/// Below this pixel size `f32` deltas start to underflow during perturbation.
-const PERTURBATION_F32_MIN_STEP: f64 = 1e-30;
+/// Below this pixel size `f32` deltas get too close to underflow during
+/// perturbation (products of small deltas and small reference values must
+/// stay well above `f32`'s smallest normal number, about 1e-38).
+const PERTURBATION_F32_MIN_STEP: f64 = 1e-25;
 
 impl PrecisionMode {
     /// The cheapest mode that renders `viewport` without visible precision loss.
     pub fn recommended(viewport: &Viewport) -> Self {
-        let step = viewport.pixel_step();
-        let c = viewport.view.center;
+        Self::for_map(&viewport.pixel_map())
+    }
+
+    /// The cheapest mode for an image with this pixel mapping.
+    pub fn for_map(map: &PixelMap) -> Self {
+        let step = map.pixel_step();
+        let c = map.center;
         let coord_scale = c.re.abs().max(c.im.abs()).max(1.0);
         let f32_ulp = f64::from(f32::EPSILON) * coord_scale;
         if step >= F32_MIN_ULPS_PER_PIXEL * f32_ulp {

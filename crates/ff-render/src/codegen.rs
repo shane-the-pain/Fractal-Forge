@@ -2,9 +2,10 @@
 
 //! IR to WGSL: one compute shader per formula.
 //!
-//! The generated shader is the prelude (`shaders/formula_prelude.wgsl`), a
-//! bailout-test function and an entry point that runs the program for one
-//! pixel exactly as `ff_formula::Interpreter` does: predefined variables get
+//! The generated shader is the prelude (`shaders/formula_params.wgsl` and
+//! `shaders/common.wgsl`), a bailout-test function and an entry point that
+//! runs the program for one pixel exactly as `ff_formula::Interpreter` does:
+//! predefined variables get
 //! their values, the initialization block runs once, the iteration block runs
 //! until its last value has a zero real part or `max_iter - 1` runs, and the
 //! result goes into a [`ff_core::PixelRecord`].
@@ -19,7 +20,14 @@ use ff_core::ir::{BailoutTest, BinOp, Block, Func, Op, Predef, Program, Stmt, Va
 use ff_core::{InsideTrack, OutsideTrack};
 
 /// The shared part of every formula shader.
-pub const PRELUDE: &str = include_str!("shaders/formula_prelude.wgsl");
+pub const PRELUDE: &str = concat!(
+    include_str!("shaders/formula_params.wgsl"),
+    include_str!("shaders/common.wgsl")
+);
+
+/// The part of the prelude every iterate pass shares (records, math, record
+/// helpers); the perturbation pass uses it too.
+pub const COMMON: &str = include_str!("shaders/common.wgsl");
 
 /// Choices baked into a shader rather than passed as parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

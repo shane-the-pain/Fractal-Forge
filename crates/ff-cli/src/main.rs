@@ -11,13 +11,14 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ff_cli::cpu::{render_cpu, CpuPrecision};
 use ff_cli::{
-    parse_center_mag, BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, ParOrigin,
-    RenderRequest,
+    parse_center_mag_text, BenchResult, CycleBenchResult, DeepBenchResult, Fractal,
+    HeadlessRenderer, ParOrigin, RenderRequest,
 };
 use ff_color::{ColorMode, Palette};
+use ff_core::bigfix::{frac_limbs_for, BigComplex};
 use ff_core::coloring::{InsideMode, OutsideMode};
 use ff_core::ir::{BailoutTest, Func};
-use ff_core::{Complex, Location};
+use ff_core::{deep, Complex, FloatExp, Location, PrecisionMode};
 use ff_formula::builtins::{self, BUILTIN_TYPES};
 use ff_formula::FrmFile;
 use ff_render::BackendChoice;
@@ -79,6 +80,37 @@ enum Command {
         /// Also print the result as Markdown (for CI job summaries).
         #[arg(long)]
         markdown: bool,
+    },
+    /// Time a deep-zoom image from reference orbit to colors (M4 target:
+    /// 1e-100 at 1920×1080 with 100,000 iterations in under 10 s).
+    BenchDeep {
+        #[command(flatten)]
+        image: ImageArgs,
+        /// Timed runs (one more untimed run compiles the shader first).
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        /// Exit with an error if the median run takes longer than this many seconds.
+        #[arg(long)]
+        max_seconds: Option<f64>,
+        /// Exit with an error if any pixel is still glitched after correction.
+        #[arg(long)]
+        no_glitches: bool,
+        /// Also print the result as Markdown (for CI job summaries).
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Find the lowest-period minibrot near a point of the Mandelbrot set and
+    /// print its nucleus, period and size (for finding deep locations).
+    FindMinibrot {
+        /// Where to look, as x/y (any number of digits).
+        #[arg(allow_hyphen_values = true)]
+        near: String,
+        /// Search radius around the point.
+        #[arg(long)]
+        radius: f64,
+        /// Highest period to try.
+        #[arg(long, default_value_t = 100_000)]
+        max_period: u32,
     },
     /// Time color cycling: iterate once, then re-run only the color pass per
     /// frame (M2 target: 4K holds 60 fps with zero iterate dispatches).
@@ -234,9 +266,13 @@ struct ImageArgs {
     /// Image height in pixels.
     #[arg(long, default_value_t = 1080)]
     height: u32,
-    /// Location as Fractint's x/y/mag[/xmag[/rotation[/skew]]].
-    #[arg(long, value_parser = parse_center_mag, allow_hyphen_values = true)]
-    center_mag: Option<Location>,
+    /// Location as Fractint's x/y/mag[/xmag[/rotation[/skew]]]; x and y may
+    /// have any number of digits.
+    #[arg(long, allow_hyphen_values = true)]
+    center_mag: Option<String>,
+    /// Arithmetic: auto (by depth), f32, perturbation or floatexp.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "f32", "perturbation", "floatexp"])]
+    precision: String,
     /// Iteration limit (default: the .par file's, else 500 at the default view, scaled with depth).
     #[arg(long)]
     max_iter: Option<u32>,
@@ -342,9 +378,18 @@ impl ImageArgs {
             req.max_iter = max_iter;
         }
         self.colors.apply(&mut req)?;
-        if let Some(location) = self.center_mag {
+        if let Some(text) = &self.center_mag {
+            let (location, center_text) =
+                parse_center_mag_text(text).map_err(|e| anyhow::anyhow!("--center-mag: {e}"))?;
             req.location = location;
+            req.center_text = center_text;
         }
+        req.precision = match self.precision.as_str() {
+            "f32" => Some(PrecisionMode::F32),
+            "perturbation" => Some(PrecisionMode::PerturbationF32),
+            "floatexp" => Some(PrecisionMode::PerturbationFloatExp),
+            _ => None,
+        };
         if let Some(m) = self.max_iter {
             req.max_iter = Some(m);
         }
@@ -413,12 +458,13 @@ fn run(cli: Cli) -> Result<()> {
                     .with_context(|| format!("writing {}", output.display()))?;
             }
             println!(
-                "wrote {} ({}, {}×{}, max_iter {})",
+                "wrote {} ({}, {}×{}, max_iter {}, {})",
                 output.display(),
                 req.fractal.title,
                 req.width,
                 req.height,
-                req.max_iter()
+                req.max_iter(),
+                req.precision().label()
             );
         }
         Command::Bench {
@@ -444,6 +490,36 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::BenchDeep {
+            image,
+            runs,
+            max_seconds,
+            no_glitches,
+            markdown,
+        } => {
+            let req = image.request()?;
+            let mut renderer = image.renderer()?;
+            let result = renderer
+                .bench_deep(&req, runs)
+                .map_err(anyhow::Error::msg)?;
+            print_deep_bench(&result, markdown);
+            if no_glitches && result.last.glitched_left > 0 {
+                bail!("{} pixels are still glitched", result.last.glitched_left);
+            }
+            if let Some(limit) = max_seconds {
+                if result.total_ms.median > limit * 1e3 {
+                    bail!(
+                        "median render time {:.2} s exceeds the {limit} s limit",
+                        result.total_ms.median / 1e3
+                    );
+                }
+            }
+        }
+        Command::FindMinibrot {
+            near,
+            radius,
+            max_period,
+        } => find_minibrot(&near, radius, max_period)?,
         Command::BenchCycle {
             image,
             frames,
@@ -599,6 +675,81 @@ fn check_par(files: &[PathBuf]) -> Result<()> {
         bail!("{changed} entries do not round-trip");
     }
     Ok(())
+}
+
+fn print_deep_bench(r: &DeepBenchResult, markdown: bool) {
+    println!("adapter: {}", r.adapter);
+    println!(
+        "image: {}×{}, 1e{:.0} deep, max_iter {}, {}",
+        r.size[0],
+        r.size[1],
+        r.depth,
+        r.max_iter,
+        r.mode.label()
+    );
+    println!(
+        "whole image: median {:.0} ms, min {:.0} ms, p95 {:.0} ms over {} runs",
+        r.total_ms.median, r.total_ms.min, r.total_ms.p95, r.runs
+    );
+    println!(
+        "reference orbits and tables: median {:.0} ms; references {}, glitched pixels {} before correction, {} after",
+        r.reference_ms.median, r.last.references, r.last.glitched_first, r.last.glitched_left
+    );
+    if markdown {
+        println!();
+        println!("| Deep zoom | Value |");
+        println!("| --- | --- |");
+        println!("| Adapter | {} |", r.adapter);
+        println!(
+            "| Image | {}×{}, magnification 1e{:.0}, max_iter {}, {} |",
+            r.size[0],
+            r.size[1],
+            r.depth,
+            r.max_iter,
+            r.mode.label()
+        );
+        println!("| Whole image, median | {:.0} ms |", r.total_ms.median);
+        println!(
+            "| Reference orbits and tables, median | {:.0} ms |",
+            r.reference_ms.median
+        );
+        println!(
+            "| References / glitched before / after | {} / {} / {} |",
+            r.last.references, r.last.glitched_first, r.last.glitched_left
+        );
+    }
+}
+
+fn find_minibrot(near: &str, radius: f64, max_period: u32) -> Result<()> {
+    if !(radius > 0.0 && radius.is_finite()) {
+        bail!("--radius must be positive");
+    }
+    let (x, y) = near.split_once('/').context("expected x/y")?;
+    let frac = frac_limbs_for(radius * 1e-3);
+    let point = BigComplex::parse(x, y, frac).context("x and y must be numbers")?;
+    let found = deep::find_minibrot(&point, FloatExp::from_f64(radius), max_period)
+        .context("no minibrot found within the radius and period limit")?;
+    let (period, size) = (found.period, found.size.norm());
+    // Digits after the point down to a thousandth of the minibrot.
+    let digits = (3.0 - size.log2() * std::f64::consts::LOG10_2).ceil() as usize;
+    let x = found.nucleus.re.to_decimal(digits);
+    let y = found.nucleus.im.to_decimal(digits);
+    let mag = FloatExp::from_f64(0.25).div(size);
+    println!("period: {period}");
+    println!("size: 2^{:.1}", size.log2());
+    println!("nucleus: {x}/{y}");
+    println!(
+        "center-mag (minibrot fills a quarter of the height): {x}/{y}/{}",
+        mag_text(mag)
+    );
+    Ok(())
+}
+
+/// A magnification as decimal text, also beyond `f64`'s range.
+fn mag_text(mag: FloatExp) -> String {
+    let log10 = mag.log2() * std::f64::consts::LOG10_2;
+    let exp = log10.floor();
+    format!("{:.4}e{exp:.0}", 10f64.powf(log10 - exp))
 }
 
 fn print_bench(req: &RenderRequest, r: &BenchResult, markdown: bool) {

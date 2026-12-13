@@ -491,6 +491,10 @@ pub struct ParView {
     pub fractal_type: Option<String>,
     /// `center-mag=` or `corners=`, whichever came last.
     pub location: Option<Location>,
+    /// The centre of a `center-mag=` as written, when it has more digits
+    /// than an `f64` holds (deep zooms). Writing uses it in place of the
+    /// rounded centre.
+    pub center_text: Option<[String; 2]>,
     /// `params=`: all ten values; parts not given are 0, as in Fractint.
     pub params: Option<[f64; 10]>,
     /// `function=`: up to four function names.
@@ -585,12 +589,17 @@ impl ParView {
                         rotation: get(4, 0.0),
                         skew: get(5, 0.0),
                     });
+                    let parts: Vec<&str> = value.split('/').map(str::trim).collect();
+                    self.center_text = (significant_digits(parts[0]) > F64_DIGITS
+                        || significant_digits(parts[1]) > F64_DIGITS)
+                        .then(|| [parts[0].to_string(), parts[1].to_string()]);
                 }
                 Ok(_) => self.warn(arg, "needs x/y/mag with a non-zero mag"),
                 Err(e) => self.warn(arg, e),
             },
             "corners" => match numbers(value) {
                 Ok(n) if n.len() == 4 || n.len() == 6 => {
+                    self.center_text = None;
                     self.location = Some(Location::Corners {
                         corners: [n[0], n[1], n[2], n[3]],
                         third: (n.len() == 6).then(|| [n[4], n[5]]),
@@ -664,7 +673,9 @@ impl ParView {
         let same = match key {
             "reset" => probe.reset == self.reset,
             "type" => probe.fractal_type == self.fractal_type,
-            "center-mag" | "corners" => probe.location == self.location,
+            "center-mag" | "corners" => {
+                probe.location == self.location && probe.center_text == self.center_text
+            }
             "params" => probe.params == self.params,
             "function" => probe.functions == self.functions,
             "formulafile" => probe.formula_file == self.formula_file,
@@ -718,7 +729,12 @@ impl ParView {
         }
         match &self.location {
             Some(loc @ Location::CenterMag { .. }) => {
-                push("center-mag", pick("center-mag", location_value(loc)))
+                let mut fresh = location_value(loc);
+                if let Some([x, y]) = &self.center_text {
+                    let rest: Vec<&str> = fresh.split('/').skip(2).collect();
+                    fresh = format!("{x}/{y}/{}", rest.join("/"));
+                }
+                push("center-mag", pick("center-mag", fresh))
             }
             Some(loc @ Location::Corners { .. }) => {
                 push("corners", pick("corners", location_value(loc)))
@@ -821,6 +837,17 @@ pub fn location_value(loc: &Location) -> String {
         .map(|&v| number_text(v))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Significant digits an `f64` round-trips.
+const F64_DIGITS: usize = 17;
+
+/// Significant digits in a decimal number as written (`-0.00125e3` has 3).
+pub fn significant_digits(text: &str) -> usize {
+    let mantissa = text.split(['e', 'E']).next().unwrap_or("");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let trimmed = digits.trim_start_matches('0').trim_end_matches('0');
+    trimmed.len().max(1)
 }
 
 /// `params=` values: trailing pairs of zeros dropped, at least one pair kept.

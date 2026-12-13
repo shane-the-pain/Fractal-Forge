@@ -54,7 +54,7 @@ pub fn save_par(
 pub fn image_png(doc: &Document, renderer: &CanvasRenderer) -> Result<Vec<u8>, String> {
     let (w, h, rgba) = renderer
         .read_image()
-        .ok_or("nothing has been rendered yet")?;
+        .ok_or("the image is not finished yet")?;
     let comments = doc
         .origin
         .as_ref()

@@ -18,6 +18,11 @@ pub const REFERENCE_ASPECT: f64 = 4.0 / 3.0;
 /// Smallest magnification a view may zoom out to.
 pub const MIN_MAG: f64 = 1e-3;
 
+/// Largest magnification a view may zoom in to: pixel steps are `f64`, so
+/// they must stay well inside its range (centres keep any precision; see
+/// [`crate::BigComplex`]).
+pub const MAX_MAG: f64 = 1e300;
+
 /// Default base for [`View::auto_max_iter`]: max iterations at the default view.
 pub const DEFAULT_MAX_ITER: u32 = 500;
 
@@ -52,7 +57,7 @@ impl View {
         if !(factor.is_finite() && factor > 0.0) {
             return;
         }
-        let new_mag = (self.mag * factor).max(MIN_MAG);
+        let new_mag = (self.mag * factor).clamp(MIN_MAG, MAX_MAG);
         let applied = new_mag / self.mag;
         self.center = anchor + (self.center - anchor).scale(1.0 / applied);
         self.mag = new_mag;
@@ -206,14 +211,18 @@ impl Location {
         match *self {
             Location::CenterMag { center, mag, .. } => View {
                 center,
-                mag: mag.abs().max(MIN_MAG),
+                mag: mag.abs().clamp(MIN_MAG, MAX_MAG),
             },
             Location::Corners { corners, .. } => {
                 let [xmin, xmax, ymin, ymax] = corners;
                 let h = (ymax - ymin).abs();
                 View {
                     center: Complex::new((xmin + xmax) * 0.5, (ymin + ymax) * 0.5),
-                    mag: if h > 0.0 { (2.0 / h).max(MIN_MAG) } else { 1.0 },
+                    mag: if h > 0.0 {
+                        (2.0 / h).clamp(MIN_MAG, MAX_MAG)
+                    } else {
+                        1.0
+                    },
                 }
             }
         }
@@ -440,6 +449,9 @@ mod tests {
         assert_eq!(view.mag, MIN_MAG);
         view.zoom_about(Complex::ZERO, f64::NAN);
         assert_eq!(view.mag, MIN_MAG);
+        view.zoom_about(Complex::ZERO, 1e200);
+        view.zoom_about(Complex::ZERO, 1e200);
+        assert_eq!(view.mag, MAX_MAG);
     }
 
     #[test]

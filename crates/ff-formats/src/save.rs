@@ -35,6 +35,9 @@ pub struct SaveState {
     pub params: [f64; 10],
     /// `center-mag=` or `corners=`.
     pub location: Location,
+    /// The centre as decimal text, for deep zooms where `location`'s `f64`
+    /// centre is too coarse.
+    pub center_text: Option<[String; 2]>,
     /// `maxiter=`.
     pub max_iter: u32,
     /// `bailout=`.
@@ -78,6 +81,23 @@ pub fn function_names(p: &ProgramParams, count: usize) -> Vec<String> {
 pub const DEFAULT_PROXIMITY: f64 = 0.01;
 
 impl SaveState {
+    /// [`Self::center_text`] while it still spells the centre of
+    /// [`Self::location`] (code that moves the location in `f64` may leave
+    /// it behind; it is then ignored).
+    pub fn spelled_center(&self) -> Option<[String; 2]> {
+        let (Location::CenterMag { center, .. }, Some([x, y])) =
+            (&self.location, &self.center_text)
+        else {
+            return None;
+        };
+        let near = |text: &str, value: f64| {
+            text.trim().parse::<f64>().is_ok_and(|t| {
+                t == value || (t - value).abs() <= 4.0 * f64::EPSILON * t.abs().max(value.abs())
+            })
+        };
+        (near(x, center.re) && near(y, center.im)).then(|| [x.clone(), y.clone()])
+    }
+
     /// The state a resolved entry describes, as the command line renders it.
     pub fn from_resolved(r: &Resolved) -> SaveState {
         let fn_count = match r.builtin {
@@ -101,6 +121,7 @@ impl SaveState {
             functions: function_names(&r.params, fn_count),
             params: params_array(&r.params),
             location: r.location,
+            center_text: r.center_text.clone(),
             max_iter: r.params.max_iter,
             bailout: r.params.bailout,
             bailout_test: r.params.bailout_test,
@@ -123,6 +144,10 @@ impl SaveState {
             functions: self.functions.clone(),
             params: Some(self.params),
             location: Some(self.location),
+            center_text: match self.location {
+                Location::CenterMag { .. } => self.spelled_center(),
+                Location::Corners { .. } => None,
+            },
             max_iter: Some(self.max_iter),
             bailout: Some(self.bailout),
             bailout_test: Some(self.bailout_test),
@@ -174,8 +199,12 @@ impl ParView {
         if now.params != then.params {
             v.params = Some(now.params);
         }
-        if now.location != then.location {
+        if now.location != then.location || now.center_text != then.center_text {
             v.location = Some(now.location);
+            v.center_text = match now.location {
+                Location::CenterMag { .. } => now.spelled_center(),
+                Location::Corners { .. } => None,
+            };
         }
         if now.max_iter != then.max_iter {
             v.max_iter = Some(now.max_iter);

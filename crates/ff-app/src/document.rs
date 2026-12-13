@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ff_color::{ColorSettings, Gradient, Palette};
+use ff_core::bigfix::{frac_limbs_for, frac_limbs_for_text};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
-use ff_core::{Location, View, Viewport, DEFAULT_MAX_ITER};
+use ff_core::{BigComplex, Complex, FeComplex, Location, View, Viewport, DEFAULT_MAX_ITER};
 use ff_formats::save::{self, SaveState};
 use ff_formats::{ParEntry, ParView};
 use ff_formula::builtins::{self, BuiltinType};
@@ -80,6 +81,9 @@ pub struct Document {
     pub frame_terms: [f64; 3],
     /// The `.par` entry the image was loaded from, so saving updates it.
     pub origin: Option<Origin>,
+    /// The centre at full precision; `view.center` is its nearest `f64`.
+    /// Deep zooms move this one (see [`Document::move_view`]).
+    pub precise_center: BigComplex,
 }
 
 /// The `.par` entry an image was loaded from.
@@ -116,9 +120,14 @@ impl Default for Document {
             palette_map: None,
             frame_terms: PLAIN_TERMS,
             origin: None,
+            precise_center: BigComplex::from_complex(View::MANDELBROT_DEFAULT.center, 1),
         }
     }
 }
+
+/// Magnification from which saved centres carry every digit as text: `f64`
+/// holds about 16 significant digits, and a view needs `log10(mag) + 8`.
+const TEXT_CENTER_MAG: f64 = 1e8;
 
 /// `frame_terms` of a plain view: no stretch, rotation or skew.
 pub const PLAIN_TERMS: [f64; 3] = [1.0, 0.0, 0.0];
@@ -198,6 +207,60 @@ impl Document {
         self.palette_map = Some((name.to_string(), palette));
     }
 
+    /// Fraction limbs the centre needs at this depth (for canvases up to 8K
+    /// pixels high).
+    fn center_limbs(&self) -> usize {
+        frac_limbs_for(self.view.frame_height() / 8192.0)
+    }
+
+    /// Brings [`Self::precise_center`] in line with `view.center` after code
+    /// that moved the view in `f64` (a new type, the Julia toggle, an edited
+    /// centre): the extra digits stay only while `view.center` is still their
+    /// nearest `f64`. Also adds precision as the view gets deeper.
+    pub fn sync_precise_center(&mut self) {
+        let limbs = self.center_limbs();
+        if self.precise_center.to_complex() != self.view.center {
+            self.precise_center = BigComplex::from_complex(self.view.center, limbs);
+        } else if self.precise_center.frac_limbs() < limbs {
+            self.precise_center = self.precise_center.with_frac(limbs);
+        }
+    }
+
+    /// Moves the centre by `offset`, applied at full precision however small
+    /// it is, and sets the magnification.
+    pub fn move_view(&mut self, offset: Complex, mag: f64) {
+        self.sync_precise_center();
+        self.view.mag = mag;
+        self.sync_precise_center();
+        if offset != Complex::ZERO {
+            self.precise_center = self.precise_center.offset(FeComplex::from_complex(offset));
+        }
+        self.view.center = self.precise_center.to_complex();
+    }
+
+    /// The centre as decimal text, when the view is too deep for `f64` to
+    /// hold it. An unmoved view loaded from a `.par` entry keeps its text.
+    pub fn center_text(&self) -> Option<[String; 2]> {
+        if self.view.mag < TEXT_CENTER_MAG {
+            return None;
+        }
+        if let Some([x, y]) = self
+            .origin
+            .as_ref()
+            .and_then(|o| o.loaded.center_text.as_ref())
+        {
+            let limbs = self.precise_center.frac_limbs();
+            if BigComplex::parse(x, y, limbs).as_ref() == Some(&self.precise_center) {
+                return Some([x.clone(), y.clone()]);
+            }
+        }
+        let digits = self.view.mag.log10() as usize + 8;
+        Some([
+            self.precise_center.re.to_decimal(digits),
+            self.precise_center.im.to_decimal(digits),
+        ])
+    }
+
     /// The location, with the stretch, rotation and skew of a loaded entry.
     pub fn location(&self) -> Location {
         let [xmag, rotation, skew] = self.frame_terms;
@@ -234,6 +297,7 @@ impl Document {
             functions: save::function_names(&self.params, self.fn_count()),
             params: save::params_array(&self.params),
             location: self.location(),
+            center_text: self.center_text(),
             max_iter: self.max_iter(),
             bailout: self.params.bailout,
             bailout_test: self.params.bailout_test,
@@ -361,6 +425,18 @@ impl Document {
         };
         self.params = r.params.clone();
         self.view = r.location.view();
+        let limbs = self.center_limbs();
+        self.precise_center = r
+            .center_text
+            .as_ref()
+            .and_then(|[x, y]| {
+                let limbs = limbs
+                    .max(frac_limbs_for_text(x))
+                    .max(frac_limbs_for_text(y));
+                BigComplex::parse(x, y, limbs)
+            })
+            .unwrap_or_else(|| BigComplex::from_complex(self.view.center, limbs));
+        self.view.center = self.precise_center.to_complex();
         self.frame_terms = match r.location {
             Location::CenterMag {
                 xmag,
@@ -459,6 +535,14 @@ impl Document {
 
     /// The location in Fractint `.par` syntax, e.g. `center-mag=-0.5/0/0.6666667`.
     pub fn center_mag(&self) -> String {
+        if let Some([x, y]) = self.center_text() {
+            let mag = format!("{:.6e}", self.view.mag);
+            let (mantissa, exponent) = mag.split_once('e').unwrap_or((&mag, "0"));
+            return format!(
+                "center-mag={x}/{y}/{}e{exponent}",
+                trim(mantissa.to_string())
+            );
+        }
         // Enough digits to pin the location to well under a pixel at f32 depths.
         let digits = (self.view.mag.log10().max(0.0) as usize) + 8;
         format!(
@@ -636,6 +720,43 @@ mod tests {
         d.apply_resolved(&b);
         assert_eq!(d.palette, Palette::vga());
         assert_eq!(d.palette_name, "Fractint VGA");
+    }
+
+    #[test]
+    fn deep_centres_survive_loading_panning_and_saving() {
+        let zeros = "0".repeat(60);
+        let (x, y) = (format!("0.{zeros}6"), format!("1.{zeros}4"));
+        let text = format!("Deep {{ type=mandel center-mag={x}/{y}/1e60 maxiter=900 }}");
+        let par = ff_formats::ParFile::parse(Some("t.par"), &text);
+        let entry = par.find("Deep").unwrap();
+        let r =
+            ff_formats::resolve(&entry.view(), &par.formulas, &mut |_| Err("none".into())).unwrap();
+        let mut d = Document::default();
+        d.apply_resolved(&r);
+        d.loaded_from(entry, &entry.view(), None);
+        assert_eq!(d.precise_center.re.to_decimal(80), x);
+        assert_eq!(d.precise_center.im.to_decimal(80), y);
+        assert_eq!(d.view.center, d.precise_center.to_complex());
+        // Unmoved, the entry keeps its text.
+        assert_eq!(d.center_text(), Some([x.clone(), y.clone()]));
+        assert!(d.par_text("Deep", &[]).contains(&y[..40]));
+
+        // A pan far below f64's resolution moves only the precise centre.
+        let before = d.view.center;
+        d.move_view(Complex::new(0.0, 2e-61), d.view.mag);
+        assert_eq!(d.view.center, before);
+        d.sync_precise_center();
+        assert_eq!(d.precise_center.im.to_decimal(70), format!("1.{zeros}6"));
+        let [_, saved_y] = d.center_text().unwrap();
+        assert_eq!(saved_y, format!("1.{zeros}6"));
+
+        // Zooming in adds precision; an f64 edit of the centre resets it.
+        let limbs = d.precise_center.frac_limbs();
+        d.move_view(Complex::ZERO, 1e200);
+        assert!(d.precise_center.frac_limbs() > limbs);
+        d.view.center = Complex::new(-0.75, 0.1);
+        d.sync_precise_center();
+        assert_eq!(d.precise_center.to_complex(), Complex::new(-0.75, 0.1));
     }
 
     #[test]

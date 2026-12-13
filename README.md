@@ -6,11 +6,11 @@ A modern, GPU-powered fractal explorer inspired by Fractint, for macOS first, pl
 - Opens classic Fractint `.frm`, `.par`, `.map`, `.l` and `.ifs` files
 - Instant palette cycling and a modern docked interface
 
-![Fractal Forge M3: a library folder, a .par entry with inline colors, and the save confirmation](docs/screenshots/m3-library-folders.png)
+![Fractal Forge M4: a minibrot 1e-100 deep, rendered by perturbation with 100,000 iterations](docs/screenshots/m4-deep-minibrot.png)
 
 ## Status
 
-Milestone **M3 (classic files)**: images save as Fractint `.par` entries and load back exactly as they were, with the formula they use embedded as `frm:` and every argument Fractal Forge does not use yet kept as written; all 211 entries of the `.par` files that ship with xfractint survive a load and save. Saved PNGs carry their parameters, so opening one brings the fractal back. The Library indexes your old Fractint folder (it asks on first run) and searches every entry in it. M2 made color its own GPU pass (instant recoloring and cycling, Fractint's classic colors, `.map` palettes, a palette editor), M1 added Fractint's formula language (54 classic types built in), M0 the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
+Milestone **M4 (deep zoom)**: zoom as deep as 1e300. Past what `f32` can show, Fractal Forge switches by itself to perturbation: one reference orbit at full precision on the CPU, every pixel as a small difference from it on the GPU, with bilinear approximation to skip iterations, rebasing, and glitch correction. A minibrot 1e-100 deep at 1920×1080 with 100,000 iterations renders in seconds, and GPU results match full-precision math on 99.9% of pixels. M3 made images save as Fractint `.par` entries that load back exactly (PNG files carry their parameters, and the Library indexes your old Fractint folder), M2 made color its own GPU pass (instant recoloring and cycling, Fractint's classic colors, `.map` palettes, a palette editor), M1 added Fractint's formula language (54 classic types built in), M0 the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
 
 ## Build and run
 
@@ -29,6 +29,10 @@ On first run Fractal Forge asks where your Fractint (or Iterated Dynamics) folde
 "Save" in the toolbar saves the parameters as a `.par` entry (Ctrl/Cmd+S) or the canvas as a PNG with the parameters inside (Ctrl/Cmd+Shift+S). Saving an entry you opened updates it in place: settings you did not change are written exactly as they were. Settings live in `settings.toml` in the OS config folder (`~/Library/Application Support/Fractal Forge` on macOS); set `FF_CONFIG_DIR` to use another folder.
 
 The Library also lists every built-in type, and the Inspector edits its parameters, functions, bailout and iterations.
+
+### Deep zoom
+
+Keep zooming: once `f32` runs out of digits (around magnification 1e4), the status bar switches from `f32` to `perturbation`, then to `floatexp` (from about 1e22), and shows how long each image took. Deep images fill in row by row while the window stays responsive. Deep zoom works for the Mandelbrot and Julia sets and their fourth-power versions; other types stay in `f32` and say so on the canvas. Try the entries in `crates/ff-cli/tests/fixtures/m4.par`: a minibrot 1e-100 deep, a view 1e-300 deep and a deep Julia set. `.par` entries keep every digit of a deep centre, and the Inspector shows it in full.
 
 ### Controls
 
@@ -63,6 +67,9 @@ cargo run -p ff-cli --release -- render --color-mode classic --vga --inside bof6
 cargo run -p ff-cli --release -- render --map my.map --color-mode classic -o mapped.png
 cargo run -p ff-cli --release -- render --color-mode distance --edges -o de.png
 cargo run -p ff-cli --release -- bench-cycle --width 3840 --height 2160   # color cycling cost, 4K
+cargo run -p ff-cli --release -- bench-deep crates/ff-cli/tests/fixtures/m4.par MinibrotE100  # 1e-100, 100k iterations
+cargo run -p ff-cli --release -- find-minibrot 0/1 --radius 1e-20         # a deep minibrot near a point
+cargo run -p ff-cli --release -- render --precision floatexp --center-mag=<x>/<y>/1e50 -o deep.png
 cargo run -p ff-cli --release -- check-frm --verbose *.frm  # compile every formula, list errors
 cargo run -p ff-cli --release -- types      # the built-in types
 cargo run -p ff-cli --release -- bench      # 1920×1080 default view timing

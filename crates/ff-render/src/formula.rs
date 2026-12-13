@@ -75,7 +75,7 @@ pub fn shader_options(params: &ProgramParams) -> ShaderOptions {
 
 const OPT_INTERIOR_SHORTCUT: u32 = 1;
 
-/// Matches `struct Params` in `formula_prelude.wgsl`.
+/// Matches `struct Params` in `formula_params.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ParamsUniform {
@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn uniform_matches_wgsl_layout() {
-        // See `struct Params` in formula_prelude.wgsl: 144 bytes, no padding.
+        // See `struct Params` in formula_params.wgsl: 144 bytes, no padding.
         assert_eq!(std::mem::size_of::<ParamsUniform>(), 144);
         use std::mem::offset_of;
         assert_eq!(offset_of!(ParamsUniform, step_x), 24);

@@ -13,7 +13,8 @@ pub mod cpu;
 mod headless;
 
 pub use headless::{
-    BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, ParOrigin, RenderRequest, Stats,
+    BenchResult, CycleBenchResult, DeepBenchResult, DeepPlan, Fractal, HeadlessRenderer, ParOrigin,
+    RenderRequest, Stats, MAX_CORRECTIONS,
 };
 
 /// Writes `img` as a PNG at `path`. With `par` (the `.par` text and the
@@ -32,6 +33,19 @@ pub fn write_png(
     let texts: Vec<(&str, &str)> = chunks.iter().map(|(k, t)| (*k, t.as_str())).collect();
     let bytes = ff_formats::png_meta::encode_png(img.width(), img.height(), img.as_raw(), &texts)?;
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Parses `center-mag` like [`parse_center_mag`], and also returns the
+/// centre as written when it has more digits than an `f64` holds.
+pub fn parse_center_mag_text(s: &str) -> Result<(ff_core::Location, Option<[String; 2]>), String> {
+    let location = parse_center_mag(s)?;
+    let parts: Vec<&str> = s.split('/').map(str::trim).collect();
+    let digits = ff_formats::par::significant_digits;
+    let deep = digits(parts[0]) > 17 || digits(parts[1]) > 17;
+    Ok((
+        location,
+        deep.then(|| [parts[0].to_string(), parts[1].to_string()]),
+    ))
 }
 
 /// Parses Fractint's `center-mag` value `x/y/mag[/xmag[/rotation[/skew]]]`.
