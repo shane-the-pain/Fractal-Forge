@@ -14,9 +14,19 @@ Each milestone is one squash commit on `main`, so any of them can be checked out
 | M3 Classic files | `957de57` | [#4](https://github.com/shane-the-pain/Fractal-Forge/pull/4) |
 | M4 Deep zoom | `989b01f` | [#5](https://github.com/shane-the-pain/Fractal-Forge/pull/5) |
 | M5 GUI polish and v1.0 | `cd1ef24` | [#6](https://github.com/shane-the-pain/Fractal-Forge/pull/6) |
-| M6 Extended types | the squash commit of #7 | [#7](https://github.com/shane-the-pain/Fractal-Forge/pull/7) |
+| M6 Extended types (v1.1) | `e2660e4` | [#7](https://github.com/shane-the-pain/Fractal-Forge/pull/7) |
 
 To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`) can be added by the owner; this repository's automation cannot push tags.
+
+## Left for the owner
+
+Every milestone is merged. These need a person, a machine or an account that automation does not have:
+
+- **M2 and M3: compare with Iterated Dynamics.** Two acceptance boxes ask for perceptual diffs against Iterated Dynamics renders, which have to be made by hand (CI uploads Fractal Forge's renders of the corpus, with their parameters inside, to compare against).
+- **M5: the hallway test.** Watch someone new open a `.par` file from an old Fractint folder.
+- **M5: a signed and notarized `.dmg`.** Needs an Apple Developer ID; see `packaging/macos/build-dmg.sh`.
+- **M6: Fractint GIF import** (a P2 item) was deferred; see DECISIONS.md.
+- **Movies need ffmpeg** for MP4 and GIF (`brew install ffmpeg`); without it the app saves PNG frames.
 
 ## M0 Skeleton
 
