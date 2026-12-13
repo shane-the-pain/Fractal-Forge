@@ -488,6 +488,10 @@ impl Library {
         ui.horizontal(|ui| {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
+                    // A fixed id: the panes around the box change as a search
+                    // starts, and an automatic id would change with them,
+                    // taking the keyboard focus away mid-word.
+                    .id(egui::Id::unique("library-search"))
                     .hint_text("🔍 Search (Cmd/Ctrl+F or /)")
                     .desired_width(ui.available_width() - 28.0),
             );

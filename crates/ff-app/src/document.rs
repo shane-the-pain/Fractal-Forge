@@ -394,7 +394,7 @@ impl Document {
         b.cycle = 0.0;
         a != b
             || self.view != other.view
-            || self.precise_center != other.precise_center
+            || !same_value(&self.precise_center, &other.precise_center)
             || self.frame_terms != other.frame_terms
             || self.source != other.source
             || self.params != other.params
@@ -720,10 +720,27 @@ pub fn scroll_action(
     }
 }
 
+/// Whether two centres are the same number, however many limbs each keeps.
+fn same_value(a: &BigComplex, b: &BigComplex) -> bool {
+    let limbs = a.frac_limbs().max(b.frac_limbs());
+    a.with_frac(limbs) == b.with_frac(limbs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ff_core::Complex;
+
+    #[test]
+    fn syncing_the_precise_centre_is_not_a_change() {
+        let start = Document::default();
+        let mut d = start.clone();
+        d.sync_precise_center();
+        assert!(!d.differs_from(&start));
+        d.view.center.re += 1e-3;
+        d.sync_precise_center();
+        assert!(d.differs_from(&start));
+    }
 
     #[test]
     fn types_switch_and_julia_toggles() {

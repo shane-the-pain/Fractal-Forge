@@ -152,6 +152,8 @@ impl SaveDialog {
         let mut close = false;
         egui::Window::new("Save parameters")
             .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .collapsible(false)
             .resizable(false)
             .default_width(460.0)

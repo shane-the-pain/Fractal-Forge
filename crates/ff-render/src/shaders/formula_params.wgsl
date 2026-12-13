@@ -29,7 +29,8 @@ struct Params {
     period_incr: u32,         // saves before the period check lengthens its interval
     row_offset: u32,          // first row of this dispatch (images render in bands)
     origin: vec2<u32>,        // this image's top-left pixel in the whole picture (tiles)
-    _pad: vec2<u32>,
+    row_end: u32,             // end of this dispatch's rows (whole workgroups overshoot)
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;

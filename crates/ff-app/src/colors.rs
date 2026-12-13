@@ -298,7 +298,7 @@ impl ColorTools {
             }
         });
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let c = &mut self.cycling;
             let label = if c.playing { "⏸ Pause" } else { "▶ Cycle" };
             if ui
@@ -372,6 +372,8 @@ impl ColorTools {
         let mut open = self.editor_open;
         egui::Window::new("Palette editor")
             .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .default_width(560.0)
             .resizable(true)
             .show(ctx, |ui| self.editor_ui(ui, doc));
@@ -387,17 +389,17 @@ impl ColorTools {
         e.lo = e.lo.min(last);
         e.hi = e.hi.clamp(e.lo, last);
 
-        ui.horizontal(|ui| {
+        // Rows wrap rather than run past a narrow inspector: a row wider
+        // than the panel would also widen, and so clip, every row after it.
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&doc.palette_name).strong());
             ui.label(format!("{} colors", doc.palette.len()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Save .map…").clicked() {
-                    self.message = save_map(doc);
-                }
-                if ui.button("Load .map…").clicked() {
-                    self.message = load_map(doc);
-                }
-            });
+            if ui.button("Load .map…").clicked() {
+                self.message = load_map(doc);
+            }
+            if ui.button("Save .map…").clicked() {
+                self.message = save_map(doc);
+            }
         });
         let e = &mut self.editor;
         if let Some((lo, hi)) = palette_strip(ui, &doc.palette, Some((e.lo, e.hi))) {
@@ -407,7 +409,14 @@ impl ColorTools {
         // Gradient stops, while the palette is still a gradient.
         if let Some(mut g) = doc.gradient.clone() {
             ui.separator();
-            ui.label(RichText::new("Gradient").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Gradient").strong());
+                ui.label(
+                    RichText::new("double-click the strip to add a stop")
+                        .weak()
+                        .small(),
+                );
+            });
             if gradient_ui(ui, &mut g, &mut e.stop) {
                 let entries = doc.palette.len();
                 let name = doc.palette_name.clone();
@@ -684,7 +693,7 @@ fn gradient_ui(ui: &mut egui::Ui, g: &mut Gradient, selected: &mut usize) -> boo
         }
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let s = &mut stops[*selected];
         ui.label(format!("Stop {} at {:.3}", *selected + 1, s.pos));
         if egui::color_picker::color_edit_button_srgb(ui, &mut s.color).changed() {
@@ -716,7 +725,7 @@ fn gradient_ui(ui: &mut egui::Ui, g: &mut Gradient, selected: &mut usize) -> boo
             changed = true;
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button("Remove stop")
             .on_hover_text("The first and last stops stay")
@@ -728,12 +737,6 @@ fn gradient_ui(ui: &mut egui::Ui, g: &mut Gradient, selected: &mut usize) -> boo
             *selected -= 1;
             changed = true;
         }
-        ui.label(
-            RichText::new("Double-click the strip to add a stop")
-                .weak()
-                .small(),
-        );
-        ui.separator();
         ui.label("Blend");
         let before = blend;
         egui::ComboBox::from_id_salt("blend")
@@ -812,7 +815,7 @@ fn grid_ui(
         }
     }
     let mut edited = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut c = palette.get(*lo);
         ui.label(format!("Entry {lo}"));
         if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {

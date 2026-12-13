@@ -13,8 +13,9 @@ use ff_core::{FeComplex, Location, PixelMap, PixelRecord, PrecisionMode, View, D
 use ff_formats::save::{self, SaveState};
 use ff_formula::builtins::{self, BuiltinType};
 use ff_render::{
-    read_output_rgba, read_records, BackendChoice, CodegenError, DeepOutcome, FormulaParams,
-    FormulaPass, GpuContext, GpuError, GpuTimer, PerturbParams, PerturbPass, RenderTarget,
+    preview_size, read_output_rgba, read_records, BackendChoice, Band, BatchSizer, CodegenError,
+    DeepOutcome, FormulaParams, FormulaPass, GpuContext, GpuError, GpuTimer, PerturbParams,
+    PerturbPass, RenderTarget,
 };
 use image::RgbaImage;
 
@@ -386,6 +387,43 @@ pub struct CycleBenchResult {
     pub gpu_ms: Option<Stats>,
 }
 
+/// The UI's frame budget (60 frames per second), in milliseconds.
+pub const FRAME_BUDGET_MS: f64 = 16.0;
+
+/// Progressive-render benchmark outcome (M5 target: UI frames stay under
+/// 16 ms while rendering). The canvas gives the GPU one batch per frame: a
+/// band of rows, sized by [`BatchSizer`] to about 8 ms, plus the color pass
+/// over the image so far. This replays that loop headless, quarter-size
+/// preview first, and times each batch from submit to done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressiveBenchResult {
+    /// "Adapter · Backend".
+    pub adapter: String,
+    /// Image size.
+    pub size: [u32; 2],
+    /// Iteration limit.
+    pub max_iter: u32,
+    /// Timed renders after the first (the canvas keeps its batch sizes from
+    /// one image to the next, so these are what zooming around feels like).
+    pub runs: usize,
+    /// Batches per render, preview included (the last run).
+    pub frames: usize,
+    /// Of them, preview batches.
+    pub preview_frames: usize,
+    /// Batch times over the timed runs.
+    pub frame_ms: Stats,
+    /// The slowest batch of the timed runs.
+    pub max_ms: f64,
+    /// Batches of the timed runs over [`FRAME_BUDGET_MS`].
+    pub over_budget: usize,
+    /// The slowest batch of the first render, which starts from a guess.
+    pub first_render_max_ms: f64,
+    /// Median time until the preview covers the canvas.
+    pub preview_ms: f64,
+    /// Median time until the full image is done.
+    pub total_ms: f64,
+}
+
 /// Deep-zoom benchmark outcome (M4 target: 1e-100 at 1920×1080 with
 /// 100,000 iterations in under 10 s).
 #[derive(Clone, Debug, PartialEq)]
@@ -712,6 +750,120 @@ impl HeadlessRenderer {
             iterate_dispatches: self.iterate.dispatch_count() - dispatches_before,
             wall_ms: Stats::of(&wall).expect("at least one frame"),
             gpu_ms: Stats::of(&gpu),
+        })
+    }
+}
+
+impl HeadlessRenderer {
+    /// Replays the canvas's progressive rendering of `req` `runs + 1` times
+    /// (see [`ProgressiveBenchResult`]). f32 images only.
+    pub fn bench_progressive(
+        &mut self,
+        req: &RenderRequest,
+        runs: usize,
+    ) -> Result<ProgressiveBenchResult, CodegenError> {
+        self.use_palette(&req.palette);
+        let full = req.formula_params();
+        let [w, h] = full.map.size;
+        let preview = FormulaParams {
+            map: full.map.resized(preview_size([w, h])),
+            ..full.clone()
+        };
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+        let shader = self
+            .iterate
+            .shader(device, &req.fractal.program, &full.program)?;
+        let full_target = RenderTarget::new(device, w, h);
+        let small_target = RenderTarget::new(device, preview.map.size[0], preview.map.size[1]);
+        let frame = ColorFrame::for_params(&full.program);
+        let mut sizer = BatchSizer::default();
+        let mut timed = Vec::new();
+        let mut first_render_max_ms = 0.0f64;
+        let (mut previews, mut totals) = (Vec::new(), Vec::new());
+        let (mut frames, mut preview_frames) = (0, 0);
+        for run in 0..=runs {
+            let start = Instant::now();
+            frames = 0;
+            preview_frames = 0;
+            for (params, target, is_preview) in [
+                (&preview, &small_target, true),
+                (&full, &full_target, false),
+            ] {
+                let [w, h] = params.map.size;
+                let mut next = 0;
+                while next < h {
+                    let end = (next + sizer.rows(w)).min(h);
+                    let band = Band {
+                        rows: next..end,
+                        origin: [0, 0],
+                    };
+                    let t = Instant::now();
+                    let mut encoder = device.create_command_encoder(&wgpu_encoder_desc());
+                    self.iterate.encode_band(
+                        device,
+                        queue,
+                        &mut encoder,
+                        target,
+                        &shader,
+                        params,
+                        &band,
+                        None,
+                    );
+                    self.color.encode_rows(
+                        device,
+                        queue,
+                        &mut encoder,
+                        (target.records(), target.output_view(), target.generation()),
+                        [w, h],
+                        next.saturating_sub(1)..end,
+                        &req.colors,
+                        &frame,
+                        None,
+                    );
+                    queue.submit([encoder.finish()]);
+                    self.ctx.wait_idle();
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    sizer.record(u64::from(w) * u64::from(end - next), ms);
+                    if run == 0 {
+                        first_render_max_ms = first_render_max_ms.max(ms);
+                    } else {
+                        timed.push(ms);
+                    }
+                    frames += 1;
+                    if is_preview {
+                        preview_frames += 1;
+                    }
+                    next = end;
+                }
+                if is_preview && run > 0 {
+                    previews.push(start.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            if run > 0 {
+                totals.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        let (frame_ms, max_ms) = match Stats::of(&timed) {
+            Some(s) => (s, timed.iter().copied().fold(0.0, f64::max)),
+            None => (
+                Stats::of(&[first_render_max_ms]).expect("one sample"),
+                first_render_max_ms,
+            ),
+        };
+        Ok(ProgressiveBenchResult {
+            adapter: self.adapter_summary(),
+            size: [w, h],
+            max_iter: full.program.max_iter,
+            runs,
+            frames,
+            preview_frames,
+            frame_ms,
+            max_ms,
+            over_budget: timed.iter().filter(|&&t| t > FRAME_BUDGET_MS).count(),
+            first_render_max_ms,
+            preview_ms: Stats::of(&previews).map_or(0.0, |s| s.median),
+            total_ms: Stats::of(&totals).map_or(0.0, |s| s.median),
         })
     }
 }

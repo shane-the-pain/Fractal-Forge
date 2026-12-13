@@ -18,6 +18,8 @@ mod preview;
 mod saving;
 mod scrub;
 mod settings;
+#[cfg(test)]
+mod test_gpu;
 mod theme;
 
 use std::path::PathBuf;

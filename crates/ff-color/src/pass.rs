@@ -338,7 +338,8 @@ struct ParamsUniform {
     range_hi: u32,
     cycle_shift: u32,
     options: u32,
-    _pad: [u32; 2],
+    row_offset: u32,
+    row_end: u32,
 }
 
 /// Compute pipeline, palette buffer and uniforms for the color pass.
@@ -476,7 +477,8 @@ impl ColorPass {
             range_hi: settings.cycle_range[1],
             cycle_shift: settings.cycle_shift(),
             options: u32::from(settings.edge_shading),
-            _pad: [0; 2],
+            row_offset: 0,
+            row_end: size[1],
         }
     }
 
@@ -500,7 +502,41 @@ impl ColorPass {
         frame: &ColorFrame,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
-        let uniform = self.uniform_for(size, settings, frame);
+        self.encode_rows(
+            device,
+            queue,
+            encoder,
+            (records, output, target_key),
+            size,
+            0..size[1],
+            settings,
+            frame,
+            timestamp_writes,
+        );
+    }
+
+    /// [`Self::encode`] for the rows `rows` only; the rest of the output
+    /// keeps what it had. A progressive render colors each band of rows as
+    /// it is iterated rather than the whole image every time. Distance
+    /// shading reads the rows on either side of a pixel, so after a band
+    /// comes in, color from the row above it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_rows(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        (records, output, target_key): (&wgpu::Buffer, &wgpu::TextureView, u64),
+        size: [u32; 2],
+        rows: std::ops::Range<u32>,
+        settings: &ColorSettings,
+        frame: &ColorFrame,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        let rows = rows.start.min(size[1])..rows.end.min(size[1]);
+        let mut uniform = self.uniform_for(size, settings, frame);
+        uniform.row_offset = rows.start;
+        uniform.row_end = rows.end;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
         if self.bind_group.as_ref().map(|(k, _)| *k) != Some(target_key) {
@@ -532,13 +568,17 @@ impl ColorPass {
             unreachable!("bind group created above")
         };
 
+        // The pass is recorded even with no rows, so timestamps get written.
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("color pass"),
             timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        let height = rows.end - rows.start;
+        if size[0] > 0 && height > 0 {
+            pass.dispatch_workgroups(size[0].div_ceil(8), height.div_ceil(8), 1);
+        }
     }
 }
 
@@ -553,6 +593,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ParamsUniform, inside_color), 32);
         assert_eq!(std::mem::offset_of!(ParamsUniform, inside_mode), 48);
         assert_eq!(std::mem::offset_of!(ParamsUniform, options), 84);
+        assert_eq!(std::mem::offset_of!(ParamsUniform, row_offset), 88);
+        assert_eq!(std::mem::offset_of!(ParamsUniform, row_end), 92);
     }
 
     #[test]

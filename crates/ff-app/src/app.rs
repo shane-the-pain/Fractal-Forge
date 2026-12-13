@@ -695,9 +695,12 @@ impl ForgeApp {
     /// The keyboard sheet (Help > Keyboard).
     fn keyboard_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_keyboard;
+        // One grid for every section, so the columns line up throughout.
         egui::Window::new("Keyboard")
             .open(&mut open)
-            .default_width(560.0)
+            .default_size([760.0, 620.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.label(
@@ -706,14 +709,15 @@ impl ForgeApp {
                     )
                     .weak(),
                 );
-                for menu in Menu::ALL {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(menu.title()).strong());
-                    egui::Grid::new(("keys", menu.title()))
-                        .num_columns(3)
-                        .striped(true)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
+                ui.add_space(4.0);
+                egui::Grid::new("keyboard-sheet")
+                    .num_columns(3)
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        for menu in Menu::ALL {
+                            ui.label(RichText::new(menu.title()).strong());
+                            ui.end_row();
                             for a in ACTIONS.iter().filter(|a| a.menu == menu) {
                                 ui.label(a.label.trim_end_matches('…'));
                                 let modern = a
@@ -725,7 +729,7 @@ impl ForgeApp {
                                     .map(|s| actions::shortcut_text(ctx, &s))
                                     .unwrap_or_default();
                                 let keys = match (modern.is_empty(), classic.is_empty()) {
-                                    (false, false) => format!("{modern}   ·   {classic}"),
+                                    (false, false) => format!("{modern}  ·  {classic}"),
                                     (false, true) => modern,
                                     _ => classic,
                                 };
@@ -733,14 +737,9 @@ impl ForgeApp {
                                 ui.label(RichText::new(a.help).weak());
                                 ui.end_row();
                             }
-                        });
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new("Mouse, trackpad and other keys").strong());
-                egui::Grid::new("mouse-keys")
-                    .num_columns(2)
-                    .striped(true)
-                    .show(ui, |ui| {
+                        }
+                        ui.label(RichText::new("Mouse, trackpad and other keys").strong());
+                        ui.end_row();
                         for (what, how) in [
                             ("Zoom at the pointer", "Mouse wheel, pinch, Cmd/Ctrl+scroll"),
                             ("Pan", "Right-drag, two-finger scroll, arrows, or left-drag with the pan tool"),
@@ -748,10 +747,11 @@ impl ForgeApp {
                             ("Zoom in / out 2×", "Double-click / right double-click"),
                             ("Keyboard zoom box", "PgUp smaller, PgDn larger, arrows move, Enter in, Cmd/Ctrl+Enter out, Esc"),
                             ("While cycling", "+/- direction, arrows speed, Enter random palette, Shift+Enter banded, Esc stop"),
-                            ("Library search", "↑/↓ choose, Enter open"),
+                            ("Library search", "Up/Down choose, Enter open"),
                             ("Open an entry", "Click it, or drag it onto the canvas"),
                         ] {
                             ui.label(what);
+                            ui.label("");
                             ui.label(RichText::new(how).weak());
                             ui.end_row();
                         }
@@ -768,6 +768,8 @@ impl ForgeApp {
         let mut add = false;
         egui::Window::new("Settings")
             .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .default_width(420.0)
             .show(ctx, |ui| {
                 egui::Grid::new("settings")
@@ -953,25 +955,26 @@ impl ForgeApp {
         };
         let texture = preview.update(&julia);
         let side = 180.0;
-        let pos = rect.right_bottom() - egui::vec2(side + 16.0, side + 46.0);
+        // Anchored by its bottom-right corner, so it stays inside the canvas
+        // whatever its caption's width.
         egui::Area::new(egui::Id::unique("julia-preview"))
-            .fixed_pos(pos)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(rect.right_bottom() - egui::vec2(12.0, 12.0))
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(side);
                     ui.image(egui::load::SizedTexture::new(
                         texture,
                         egui::vec2(side, side),
                     ));
                     ui.label(
-                        RichText::new(format!(
-                            "Julia {:+.4} {:+.4}i  ·  Space",
-                            point.re, point.im
-                        ))
-                        .small()
-                        .monospace(),
+                        RichText::new(format!("Julia {:+.4} {:+.4}i", point.re, point.im))
+                            .small()
+                            .monospace(),
                     );
+                    ui.label(RichText::new("Space opens it").small().weak());
                 });
             });
     }
@@ -1037,6 +1040,14 @@ impl eframe::App for ForgeApp {
             } else {
                 Theme::Dark
             });
+        }
+        // Esc closes the keyboard sheet or the settings window before it
+        // does anything else.
+        if (self.show_keyboard || self.show_settings)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.show_keyboard = false;
+            self.show_settings = false;
         }
         let dt = ui.input(|i| i.stable_dt);
         self.colors.frame(&ctx, &mut self.doc, dt);
@@ -1190,34 +1201,55 @@ impl TabViewer for Viewer<'_> {
                 );
             }
             Tab::Library => {
-                let action = self
-                    .library
-                    .ui(ui, self.doc, self.bookmark_hits, self.focus_search);
-                if action != LibraryAction::None {
-                    *self.library_action = action;
-                }
+                // Bookmarks and History get their own resizable pane at the
+                // bottom, so they stay in view below a long type list. A
+                // search covers bookmarks too, so the pane steps aside then.
                 if self.library.search.trim().is_empty() {
-                    egui::CollapsingHeader::new("Bookmarks")
-                        .default_open(true)
+                    let height = ui.available_height();
+                    egui::Panel::bottom("library-saved")
+                        .resizable(true)
+                        .default_size(height * 0.4)
+                        .size_range(80.0..=(height - 80.0).max(80.0))
                         .show(ui, |ui| {
-                            let a = self.bookmarks.ui(ui);
-                            if a != BookmarkAction::None {
-                                *self.bookmark_action = a;
-                            }
-                        });
-                    egui::CollapsingHeader::new("History")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            if let Some(i) = self.history.ui(ui) {
-                                *self.history_pick = Some(i);
-                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("library-saved-scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::CollapsingHeader::new("Bookmarks")
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            let a = self.bookmarks.ui(ui);
+                                            if a != BookmarkAction::None {
+                                                *self.bookmark_action = a;
+                                            }
+                                        });
+                                    egui::CollapsingHeader::new("History")
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            if let Some(i) = self.history.ui(ui) {
+                                                *self.history_pick = Some(i);
+                                            }
+                                        });
+                                });
                         });
                 }
+                egui::ScrollArea::vertical()
+                    .id_salt("library-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let action =
+                            self.library
+                                .ui(ui, self.doc, self.bookmark_hits, self.focus_search);
+                        if action != LibraryAction::None {
+                            *self.library_action = action;
+                        }
+                    });
             }
             Tab::Inspector => {
                 self.library.message_ui(ui);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     for t in InspectorTab::ALL {
                         let keys = actions::keys_text(ui.ctx(), actions::info(t.action()));
                         if ui
@@ -1250,8 +1282,9 @@ impl TabViewer for Viewer<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            Tab::Canvas => [false, false],
-            _ => [false, true],
+            // The Library scrolls its own panes.
+            Tab::Canvas | Tab::Library => [false, false],
+            Tab::Inspector => [false, true],
         }
     }
 }

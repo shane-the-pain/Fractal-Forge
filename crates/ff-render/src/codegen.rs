@@ -417,7 +417,7 @@ impl Gen<'_> {
         // where this image sits in the whole picture (export tiles).
         self.line("let col = gid.x;");
         self.line("let row = gid.y + params.row_offset;");
-        self.line("if (col >= params.size.x || row >= params.size.y) {");
+        self.line("if (col >= params.size.x || row >= params.size.y || row >= params.row_end) {");
         self.line("    return;");
         self.line("}");
         self.line("let abs_col = col + params.origin.x;");

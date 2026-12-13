@@ -31,7 +31,7 @@ impl FormulaParams {
         shader_options(&self.program)
     }
 
-    fn uniform(&self, rows_from: u32, origin: [u32; 2]) -> ParamsUniform {
+    fn uniform(&self, rows: std::ops::Range<u32>, origin: [u32; 2]) -> ParamsUniform {
         let p = &self.program;
         let c = |v: ff_core::Complex| [v.re as f32, v.im as f32];
         let [center, step_x, step_y] = self.map.f32_terms();
@@ -58,9 +58,10 @@ impl FormulaParams {
             proximity: p.proximity as f32,
             closenuff: self.frame.period_tolerance() as f32,
             period_incr: ff_core::coloring::period_save_increment(p.effective_max_iter()),
-            row_offset: rows_from,
+            row_offset: rows.start,
             origin,
-            _pad: [0; 2],
+            row_end: rows.end,
+            _pad: 0,
         }
     }
 }
@@ -101,7 +102,8 @@ struct ParamsUniform {
     period_incr: u32,
     row_offset: u32,
     origin: [u32; 2],
-    _pad: [u32; 2],
+    row_end: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -338,7 +340,7 @@ impl FormulaPass {
         }
         let start = band.rows.start.min(h);
         let rows = band.rows.end.min(h).saturating_sub(start);
-        let uniform = params.uniform(start, band.origin);
+        let uniform = params.uniform(start..start + rows, band.origin);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
         let generation = target.generation();
@@ -403,6 +405,7 @@ mod tests {
         assert_eq!(offset_of!(ParamsUniform, row_offset), 140);
         // vec2<u32> aligns to 8 bytes.
         assert_eq!(offset_of!(ParamsUniform, origin), 144);
+        assert_eq!(offset_of!(ParamsUniform, row_end), 152);
     }
 
     #[test]
@@ -419,8 +422,8 @@ mod tests {
             program,
             frame: FrameConsts::default(),
         };
-        let u = params.uniform(16, [64, 32]);
-        assert_eq!((u.row_offset, u.origin), (16, [64, 32]));
+        let u = params.uniform(16..40, [64, 32]);
+        assert_eq!((u.row_offset, u.row_end, u.origin), (16, 40, [64, 32]));
         assert_eq!(u.size, [64, 48]);
         assert_eq!(u.options, OPT_INTERIOR_SHORTCUT);
         assert_eq!(u.p[4], [1.5, -2.0]);

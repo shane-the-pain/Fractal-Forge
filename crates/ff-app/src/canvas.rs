@@ -646,14 +646,15 @@ impl CanvasRenderer {
             let _ = device.poll(wgpu::PollType::Poll);
         }
 
-        // Recolor (palette edits, cycling) without iterating; f32 batches
-        // color what they wrote themselves, deep bands are colored here.
+        // Recolor (palette edits, cycling) without iterating. f32 batches
+        // color only the rows they wrote, so a color change recolors the
+        // whole image and its preview; deep bands are colored here.
         let have_image = self.last_iterate.is_some() || self.busy();
-        if (recolor && have_image && f32_drew != Some(false)) || deep_drew {
+        if (recolor && have_image) || deep_drew {
             let timed = recolor && !deep_drew;
             self.color_full(&device, &queue, doc, &frame, render_size, timed);
         }
-        if recolor && self.f32_job.is_some() && f32_drew != Some(true) {
+        if recolor && self.f32_job.is_some() {
             self.color_preview(&device, &queue, doc, &frame);
         }
         if recolor || deep_drew || f32_drew.is_some() {
@@ -825,14 +826,15 @@ impl CanvasRenderer {
             } else {
                 &mut self.color
             };
-            color.encode(
+            // Only the new rows, and the one above them for distance
+            // shading's seam: the rows before are colored already.
+            color.encode_rows(
                 device,
                 queue,
                 &mut encoder,
-                target.records(),
-                target.output_view(),
-                target.generation(),
+                (target.records(), target.output_view(), target.generation()),
                 [w, h],
+                next.saturating_sub(1)..end,
                 &doc.colors,
                 frame,
                 last,
@@ -1398,6 +1400,89 @@ pub fn physical_size(size_points: Vec2, pixels_per_point: f32) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The canvas colors each band of rows as it comes in, from the row
+    /// above it; the finished image must match one color pass over it all,
+    /// distance shading included, whatever the target held before.
+    #[test]
+    fn banded_coloring_matches_one_pass() {
+        use ff_color::ColorMode;
+        use ff_render::{read_output_rgba, FormulaPass, RenderTarget};
+        let Some(ctx) = crate::test_gpu::gpu() else {
+            return;
+        };
+        let (device, queue) = (&ctx.device, &ctx.queue);
+        let mut doc = Document::default();
+        doc.colors.mode = ColorMode::Distance;
+        doc.colors.edge_shading = true;
+        let size = [97, 61];
+        let params = doc.formula_params(size);
+        let target = RenderTarget::new(device, size[0], size[1]);
+        let mut iterate = FormulaPass::new(device);
+        let shader = iterate
+            .shader(device, &doc.program(), &params.program)
+            .unwrap();
+        let frame = ColorFrame::for_params(&params.program);
+        let mut color = ColorPass::new(device, queue, &doc.palette);
+        let run = |encode: &mut dyn FnMut(&mut wgpu::CommandEncoder)| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encode(&mut encoder);
+            queue.submit([encoder.finish()]);
+            ctx.wait_idle();
+        };
+        let mut iterate_rows = |rows: std::ops::Range<u32>, params: &FormulaParams| {
+            run(&mut |e| {
+                let band = Band {
+                    rows: rows.clone(),
+                    origin: [0, 0],
+                };
+                iterate.encode_band(device, queue, e, &target, &shader, params, &band, None);
+            });
+        };
+        // One pass.
+        iterate_rows(0..size[1], &params);
+        run(&mut |e| {
+            color.encode_rows(
+                device,
+                queue,
+                e,
+                (target.records(), target.output_view(), target.generation()),
+                size,
+                0..size[1],
+                &doc.colors,
+                &frame,
+                None,
+            );
+        });
+        let whole = read_output_rgba(device, queue, &target, size[0], size[1]);
+        // Something else in the target first, then bands as the canvas does.
+        let mut other = params.clone();
+        other.map = Document::default()
+            .formula_params([size[0] * 3, size[1] * 3])
+            .map;
+        other.map.size = size;
+        iterate_rows(0..size[1], &other);
+        let mut next = 0;
+        for end in [10, 11, 25, 60, 61] {
+            iterate_rows(next..end, &params);
+            run(&mut |e| {
+                color.encode_rows(
+                    device,
+                    queue,
+                    e,
+                    (target.records(), target.output_view(), target.generation()),
+                    size,
+                    next.saturating_sub(1)..end,
+                    &doc.colors,
+                    &frame,
+                    None,
+                );
+            });
+            next = end;
+        }
+        let banded = read_output_rgba(device, queue, &target, size[0], size[1]);
+        assert_eq!(whole, banded);
+    }
 
     #[test]
     fn physical_size_rounds_and_never_hits_zero() {

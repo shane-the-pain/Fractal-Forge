@@ -50,7 +50,6 @@ pub fn strip_rows(width: u32, height: u32, max_pixels: u64) -> u32 {
 
 /// Renders `doc` at `size` into the PNG file `path`, strip by strip.
 /// `rows_done` counts finished rows; setting `cancel` stops early.
-#[allow(clippy::too_many_arguments)]
 pub fn export_png(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -60,12 +59,33 @@ pub fn export_png(
     rows_done: &AtomicU32,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    render_export(
+        device,
+        queue,
+        doc,
+        size,
+        path,
+        (rows_done, cancel),
+        STRIP_PIXELS,
+    )
+}
+
+/// [`export_png`] with strips of at most `strip_pixels` pixels.
+fn render_export(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    doc: &Document,
+    size: [u32; 2],
+    path: &std::path::Path,
+    (rows_done, cancel): (&AtomicU32, &AtomicBool),
+    strip_pixels: u64,
+) -> Result<(), String> {
     let [w, h] = size;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return Err(format!("{w}×{h} is outside 1 to {MAX_SIDE} pixels a side"));
     }
     let full = doc.formula_params(size);
-    let max_pixels = RenderTarget::max_pixels(&device.limits());
+    let max_pixels = RenderTarget::max_pixels(&device.limits()).min(strip_pixels);
     let rows_per_strip = strip_rows(w, h, max_pixels);
     let target = RenderTarget::new(device, w, rows_per_strip);
     let mut iterate = FormulaPass::new(device);
@@ -289,6 +309,8 @@ impl ExportDialog {
         let mut start = None;
         egui::Window::new("Export image")
             .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .collapsible(false)
             .resizable(false)
             .default_width(360.0)
@@ -400,6 +422,7 @@ impl ExportDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_gpu::gpu;
 
     #[test]
     fn strips_fit_the_budget() {
@@ -407,5 +430,83 @@ mod tests {
         assert_eq!(strip_rows(1920, 100, u64::MAX), 100);
         assert_eq!(strip_rows(1920, 1080, 1920 * 10), 10);
         assert_eq!(strip_rows(100_000, 10, 10), 1);
+    }
+
+    /// Exports `doc` with strips of `strip_pixels` and reads the file back.
+    fn export(
+        ctx: &ff_render::GpuContext,
+        doc: &Document,
+        size: [u32; 2],
+        strip_pixels: u64,
+        name: &str,
+    ) -> image::RgbaImage {
+        let path =
+            std::env::temp_dir().join(format!("ff-export-test-{}-{name}.png", std::process::id()));
+        let rows = AtomicU32::new(0);
+        let cancel = AtomicBool::new(false);
+        render_export(
+            &ctx.device,
+            &ctx.queue,
+            doc,
+            size,
+            &path,
+            (&rows, &cancel),
+            strip_pixels,
+        )
+        .unwrap();
+        assert_eq!(rows.load(Ordering::Relaxed), size[1]);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // The parameters and the Forge coloring travel inside the file.
+        assert!(png_meta::png_text(&bytes, png_meta::LOOK_KEYWORD).is_some());
+        let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (size[0], size[1]));
+        assert!(img.pixels().all(|p| p[3] == 255), "exports are opaque");
+        img
+    }
+
+    /// Share of pixels that differ by more than a rounding step.
+    fn differing(a: &image::RgbaImage, b: &image::RgbaImage) -> f64 {
+        let n = a
+            .pixels()
+            .zip(b.pixels())
+            .filter(|(p, q)| p.0.iter().zip(q.0).any(|(x, y)| x.abs_diff(y) > 2))
+            .count();
+        n as f64 / f64::from(a.width() * a.height())
+    }
+
+    #[test]
+    fn strips_make_the_same_image_as_one_pass() {
+        let Some(ctx) = gpu() else { return };
+        let doc = Document::default();
+        let size = [160, 120];
+        let whole = export(&ctx, &doc, size, u64::MAX, "whole");
+        // 50-row strips: 50 + 50 + 20.
+        let strips = export(&ctx, &doc, size, 160 * 50, "strips");
+        let d = differing(&whole, &strips);
+        assert!(d < 0.005, "{:.2}% of pixels differ", d * 100.0);
+        // Not a blank image.
+        let first = whole.get_pixel(0, 0);
+        assert!(whole.pixels().any(|p| p != first));
+    }
+
+    #[test]
+    fn deep_strips_each_get_a_reference() {
+        let Some(ctx) = gpu() else { return };
+        let mut doc = Document::default();
+        doc.view.center = ff_core::Complex::new(-0.743_643_887_037_151, 0.131_825_904_205_33);
+        doc.view.mag = 1e10;
+        doc.sync_precise_center();
+        let size = [96, 72];
+        let whole = export(&ctx, &doc, size, u64::MAX, "deep-whole");
+        let strips = export(&ctx, &doc, size, 96 * 24, "deep-strips");
+        // Strips away from the centre have their own reference orbits, so
+        // the most chaotic pixels round differently (about 4% here, single
+        // scattered pixels). A strip in the wrong place would change most
+        // pixels of this noisy view.
+        let d = differing(&whole, &strips);
+        assert!(d < 0.08, "{:.2}% of pixels differ", d * 100.0);
+        let first = whole.get_pixel(0, 0);
+        assert!(whole.pixels().any(|p| p != first));
     }
 }
