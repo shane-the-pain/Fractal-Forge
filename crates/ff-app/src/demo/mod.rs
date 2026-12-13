@@ -44,8 +44,6 @@ use crate::navigate::{Tool, ZoomBox};
 use crate::settings::Settings;
 
 pub use overlay::Stage;
-#[cfg(test)]
-pub use overlay::ANCHOR_TURN;
 pub use progress::Event;
 use progress::Progress;
 pub use rich::LiveValues;

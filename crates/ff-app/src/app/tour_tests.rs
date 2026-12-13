@@ -615,24 +615,76 @@ fn every_tour_anchor_is_visible_at_both_window_sizes() {
                     );
                 }
             }
-            // The card is on screen, and never covers what it points at
-            // (each of a list in turn), except the canvas it sits inside.
-            for (k, a) in step.anchor.iter().enumerate() {
-                if k > 0 {
-                    h.seconds(crate::demo::ANCHOR_TURN);
-                }
-                let card = h.anchor("demo:card").expect("the coach mark is drawn");
+            // The card is on screen, in the corner of the canvas, and never
+            // covers what the step points at (bar the canvas it sits in).
+            let card = h.anchor("demo:card").expect("the coach mark is drawn");
+            assert!(
+                screen.contains_rect(card),
+                "{size:?} step {i}: the card {card:?} is off screen"
+            );
+            let canvas = h.anchor("canvas").unwrap();
+            assert!(
+                canvas.contains_rect(card),
+                "{size:?} step {i}: the card {card:?} is not in the canvas {canvas:?}"
+            );
+            for name in names.iter().filter(|n| *n != "canvas") {
+                let r = h.anchor(name).unwrap();
                 assert!(
-                    screen.contains_rect(card),
-                    "{size:?} step {i}: the card {card:?} is off screen"
+                    !card.intersects(r),
+                    "{size:?} step {i}: the card {card:?} covers `{name}` {r:?}"
                 );
-                if a.name != "canvas" {
-                    let r = h.anchor(&a.name).unwrap();
-                    assert!(
-                        !card.intersects(r),
-                        "{size:?} step {i}: the card {card:?} covers `{}` {r:?}",
-                        a.name
-                    );
+            }
+            h.app.end_demo(Exit::Restore, Then::Nothing);
+        }
+    }
+}
+
+/// The coach mark stays where it is while a step plays, whatever the step
+/// points at in turn or Show me highlights: it sits in the canvas's
+/// bottom-right corner (a card that hopped between anchors was hard to
+/// read).
+#[test]
+fn the_coach_mark_stays_in_the_canvas_corner() {
+    let (demo, _, _) = format::open(TOUR).unwrap();
+    for size in SIZES {
+        let mut h = Harness::new(size);
+        for (i, step) in demo.steps.iter().enumerate() {
+            h.start_tour(i);
+            h.frames(2);
+            let card = h.anchor("demo:card").expect("the coach mark is drawn");
+            let canvas = h.anchor("canvas").unwrap();
+            assert!(
+                (canvas.right() - card.right() - 16.0).abs() < 1.0
+                    && (canvas.bottom() - card.bottom() - 16.0).abs() < 1.0,
+                "{size:?} step {i}: the card {card:?} is not in the corner of {canvas:?}"
+            );
+            // It may grow (a "Done" line) but its corner stays put: ten
+            // seconds on, and while Show me plays and points at things.
+            let stays = |h: &Harness, when: &str| {
+                let now = h.anchor("demo:card").unwrap();
+                assert!(
+                    (now.right() - card.right()).abs() < 0.5
+                        && (now.bottom() - card.bottom()).abs() < 0.5,
+                    "{size:?} step {i} ({}): the card moved {when}: {card:?} to {now:?}",
+                    step.name
+                );
+            };
+            let same_step = |h: &Harness| h.app.player.as_ref().map(Player::step_index) == Some(i);
+            for _ in 0..4 {
+                h.seconds(2.5);
+                if !same_step(&h) {
+                    break;
+                }
+                stays(&h, "as the step played");
+            }
+            if same_step(&h) && h.app.player.as_ref().is_some_and(Player::can_show_me) {
+                h.command(Command::ShowMe);
+                for _ in 0..8 {
+                    h.seconds(0.5);
+                    if !same_step(&h) {
+                        break;
+                    }
+                    stays(&h, "during Show me");
                 }
             }
             h.app.end_demo(Exit::Restore, Then::Nothing);
