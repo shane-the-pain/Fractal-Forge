@@ -11,16 +11,20 @@
 //!   the color pass reads (SPEC.md, "Per-pixel record").
 //! * [`PrecisionMode`]: which arithmetic a view needs.
 //! * [`reference`]: CPU reference implementations used as test oracles.
-//!
-//! The fractal IR described in SPEC.md arrives with milestone M1.
+//! * [`ir`]: the fractal IR that every fractal type compiles to (SPEC.md,
+//!   "Formula compilation"), run by the GPU code generator and the CPU interpreter.
+//! * [`random`]: the per-pixel random numbers behind the formula variable `rand`.
 
 pub mod complex;
+pub mod ir;
 pub mod precision;
+pub mod random;
 pub mod record;
 pub mod reference;
 pub mod view;
 
 pub use complex::Complex;
+pub use ir::{BailoutTest, Func, Predef, Program, ProgramParams, Symmetry};
 pub use precision::PrecisionMode;
 pub use record::{PixelRecord, RecordFlags};
-pub use view::{View, Viewport, DEFAULT_MAX_ITER};
+pub use view::{Location, PixelMap, View, Viewport, DEFAULT_MAX_ITER};

@@ -15,13 +15,17 @@
 //! with one created by eframe; [`device_descriptor`] makes both ask for the same
 //! features and limits.
 
+mod codegen;
 mod context;
+mod formula;
 mod mandelbrot;
 mod readback;
 mod target;
 mod timer;
 
+pub use codegen::{f32_literal, generate, validate, CodegenError, ShaderOptions, PRELUDE};
 pub use context::{adapter_summary, device_descriptor, BackendChoice, GpuContext, GpuError};
+pub use formula::{shader_options, FormulaParams, FormulaPass, FormulaShader};
 pub use mandelbrot::{MandelbrotParams, MandelbrotPass};
 pub use readback::{read_output_rgba, read_records};
 pub use target::{RenderTarget, OUTPUT_FORMAT};

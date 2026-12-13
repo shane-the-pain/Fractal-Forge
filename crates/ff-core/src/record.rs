@@ -77,6 +77,11 @@ impl PixelRecord {
         }
     }
 
+    /// The whole iteration count, stored above the flag bits.
+    pub fn count(&self) -> u32 {
+        self.flags >> crate::ir::COUNT_SHIFT
+    }
+
     /// `arg(z)` at escape.
     pub fn final_angle(&self) -> f32 {
         unpack2(self.angle_de).0
