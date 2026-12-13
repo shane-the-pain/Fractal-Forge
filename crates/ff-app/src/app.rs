@@ -578,10 +578,8 @@ impl ForgeApp {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("Fractal Forge").strong());
             ui.separator();
-            for (action, icon) in [(Action::Open, "📂 Open")] {
-                if self.tool_button(ui, action, icon) {
-                    chosen = Some(action);
-                }
+            if self.tool_button(ui, Action::Open, "📂 Open") {
+                chosen = Some(Action::Open);
             }
             ui.menu_button("💾 Save", |ui| {
                 for a in [Action::SavePar, Action::SaveImage] {

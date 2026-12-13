@@ -137,7 +137,7 @@ impl<W: std::io::Write + 'static> RowWriter<W> {
     /// Appends whole rows of RGBA pixels.
     pub fn write_rows(&mut self, rgba: &[u8]) -> Result<(), String> {
         use std::io::Write;
-        if rgba.len() % self.row_bytes != 0 {
+        if !rgba.len().is_multiple_of(self.row_bytes) {
             return Err("partial row".into());
         }
         self.stream.write_all(rgba).map_err(|e| e.to_string())

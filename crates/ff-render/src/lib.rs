@@ -37,7 +37,7 @@ pub use perturb::{
 pub use progressive::{preview_size, BatchSizer, FRAME_BUDGET_MS};
 pub use readback::{read_output_rgba, read_records};
 pub use target::{RenderTarget, OUTPUT_FORMAT};
-pub use thumb::{thumbnail_size, ThumbnailJob, Thumbnailer};
+pub use thumb::{thumbnail_size, Thumbnail, ThumbnailJob, Thumbnailer};
 pub use timer::{GpuTimer, TimerWrites};
 
 /// Re-exported so dependants use the exact same wgpu version.

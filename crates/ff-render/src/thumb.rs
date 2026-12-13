@@ -67,6 +67,9 @@ pub fn thumbnail_size(size: [u32; 2], max_dim: u32) -> [u32; 2] {
     ]
 }
 
+/// A thumbnail: width, height and 8-bit sRGB RGBA pixels.
+pub type Thumbnail = (u32, u32, Vec<u8>);
+
 /// The downscaling pass.
 #[derive(Debug)]
 pub struct Thumbnailer {
@@ -229,7 +232,7 @@ impl ThumbnailJob {
     /// The thumbnail as width, height and 8-bit sRGB RGBA pixels once it has
     /// arrived; `None` while it is still on its way. Polls the device without
     /// blocking. `Some(Err)` if the copy failed.
-    pub fn try_take(&self, device: &wgpu::Device) -> Option<Result<(u32, u32, Vec<u8>), String>> {
+    pub fn try_take(&self, device: &wgpu::Device) -> Option<Result<Thumbnail, String>> {
         if !self.mapped.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire) {
             let _ = device.poll(wgpu::PollType::Poll);
         }
@@ -247,7 +250,7 @@ impl ThumbnailJob {
     }
 
     /// Waits for the thumbnail (tests and batch use).
-    pub fn wait(&self, device: &wgpu::Device) -> Result<(u32, u32, Vec<u8>), String> {
+    pub fn wait(&self, device: &wgpu::Device) -> Result<Thumbnail, String> {
         loop {
             if let Some(r) = self.try_take(device) {
                 return r;
