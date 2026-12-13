@@ -58,8 +58,8 @@ pub fn read_output_rgba(
     width: u32,
     height: u32,
 ) -> Vec<[f32; 4]> {
-    const BYTES_PER_PIXEL: u32 = 8; // Rgba16Float
-    let unpadded = width * BYTES_PER_PIXEL;
+    const BYTES_PER_PIXEL: usize = 8; // Rgba16Float
+    let unpadded = width * BYTES_PER_PIXEL as u32;
     let padded =
         unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -96,10 +96,12 @@ pub fn read_output_rgba(
     let bytes = map_and_copy(device, &staging);
     let mut out = Vec::with_capacity(width as usize * height as usize);
     for row in bytes.chunks_exact(padded as usize) {
-        for px in row[..unpadded as usize].chunks_exact(BYTES_PER_PIXEL as usize) {
+        let (pixels, _) = row[..unpadded as usize].as_chunks::<BYTES_PER_PIXEL>();
+        for px in pixels {
+            let (halves, _) = px.as_chunks::<2>();
             let mut rgba = [0.0f32; 4];
-            for (channel, half_bits) in rgba.iter_mut().zip(px.chunks_exact(2)) {
-                *channel = half::f16::from_le_bytes([half_bits[0], half_bits[1]]).to_f32();
+            for (channel, half_bits) in rgba.iter_mut().zip(halves) {
+                *channel = half::f16::from_le_bytes(*half_bits).to_f32();
             }
             out.push(rgba);
         }

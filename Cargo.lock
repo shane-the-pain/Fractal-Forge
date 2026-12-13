@@ -1230,15 +1230,12 @@ dependencies = [
 name = "ff-app"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "eframe",
  "egui_dock",
  "env_logger",
  "ff-color",
  "ff-core",
- "ff-formats",
- "ff-formula",
  "ff-render",
  "log",
 ]
@@ -1252,7 +1249,6 @@ dependencies = [
  "env_logger",
  "ff-color",
  "ff-core",
- "ff-formats",
  "ff-render",
  "image",
  "log",
@@ -1264,7 +1260,6 @@ name = "ff-color"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "ff-core",
  "wgpu",
 ]
 

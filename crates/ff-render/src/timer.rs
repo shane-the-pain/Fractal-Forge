@@ -152,9 +152,10 @@ impl GpuTimer {
             MAP_READY => {
                 let ticks: [u64; 2] = {
                     let view = self.readback.get_mapped_range(..).ok()?;
+                    let (words, _) = view.as_chunks::<8>();
                     let mut t = [0u64; 2];
-                    for (dst, src) in t.iter_mut().zip(view.chunks_exact(8)) {
-                        *dst = u64::from_le_bytes(src.try_into().ok()?);
+                    for (dst, src) in t.iter_mut().zip(words) {
+                        *dst = u64::from_le_bytes(*src);
                     }
                     t
                 };

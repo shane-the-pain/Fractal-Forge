@@ -19,10 +19,10 @@ repository = "https://github.com/shane-the-pain/fractal-forge"
 publish = false
 
 [workspace.dependencies]
-# Internal crates
+# Internal crates. Edges from SPEC.md's crate table are added as each crate starts
+# using another (cargo warns about unused dependencies).
 ff-core = { path = "crates/ff-core" }
 ff-formula = { path = "crates/ff-formula" }
-ff-formats = { path = "crates/ff-formats" }
 ff-render = { path = "crates/ff-render" }
 ff-color = { path = "crates/ff-color" }
 

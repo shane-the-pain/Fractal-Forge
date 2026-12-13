@@ -15,10 +15,7 @@ path = "src/main.rs"
 [dependencies]
 ff-color.workspace = true
 ff-core.workspace = true
-ff-formats.workspace = true
-ff-formula.workspace = true
 ff-render.workspace = true
-anyhow.workspace = true
 clap.workspace = true
 eframe.workspace = true
 egui_dock.workspace = true
