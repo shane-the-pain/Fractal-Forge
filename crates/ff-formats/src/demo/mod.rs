@@ -471,11 +471,11 @@ impl Target {
             _ => {
                 if let Some(n) = name.strip_prefix("params.p") {
                     let k: usize = n.parse().ok()?;
-                    return (1..=5).contains(&k).then_some(Target::Param(k - 1));
+                    return k.checked_sub(1).filter(|&i| i < 5).map(Target::Param);
                 }
                 if let Some(n) = name.strip_prefix("fn") {
                     let k: usize = n.parse().ok()?;
-                    return (1..=4).contains(&k).then_some(Target::Function(k - 1));
+                    return k.checked_sub(1).filter(|&i| i < 4).map(Target::Function);
                 }
                 return None;
             }

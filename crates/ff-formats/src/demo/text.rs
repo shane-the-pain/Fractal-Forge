@@ -85,7 +85,7 @@ impl Live {
             "julia_c" => Live::JuliaC,
             _ => {
                 let n: u8 = token.strip_prefix("param:p")?.parse().ok()?;
-                return (1..=5).contains(&n).then_some(Live::Param(n - 1));
+                return n.checked_sub(1).filter(|&i| i < 5).map(Live::Param);
             }
         })
     }

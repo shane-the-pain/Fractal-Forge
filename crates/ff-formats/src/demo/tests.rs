@@ -197,6 +197,72 @@ fn mistakes_are_located() {
 }
 
 #[test]
+fn numbered_names_out_of_range_are_mistakes() {
+    // `fn0`, `params.p0` and `{param:p0}` once panicked (found by the fuzzer).
+    for (line, want) in [
+        (
+            "animate = [{ target = \"fn0\", to = [\"sin\"] }]",
+            "unknown target",
+        ),
+        (
+            "animate = [{ target = \"fn5\", to = [\"sin\"] }]",
+            "unknown target",
+        ),
+        (
+            "animate = [{ target = \"params.p0\", to = 1 }]",
+            "unknown target",
+        ),
+        (
+            "animate = [{ target = \"params.p6\", to = 1 }]",
+            "unknown target",
+        ),
+        (
+            "animate = [{ target = \"params.p99999999999999999999999\", to = 1 }]",
+            "unknown target",
+        ),
+        (
+            "caption = { text = \"{param:p0}\" }",
+            "unknown `{param:p0}`",
+        ),
+        (
+            "caption = { text = \"{param:p6}\" }",
+            "unknown `{param:p6}`",
+        ),
+        (
+            "caption = { text = \"{param:p256}\" }",
+            "unknown `{param:p256}`",
+        ),
+        // Look numbers are kept as f32s; these once read but wrote back as 0.
+        ("look = { density = 1e-320 }", "`density` is too small"),
+        ("look = { density = 1e308 }", "`density` is too large"),
+        ("look = { offset = 1e308 }", "`offset` is too large"),
+    ] {
+        let e = errors(&format!(
+            "{HEAD}[[step]]\nname = \"a\"\nduration = 2\n{line}\n"
+        ));
+        assert!(e.iter().any(|e| e.message.contains(want)), "{line}: {e:?}");
+    }
+    for (name, target) in [
+        ("fn1", Target::Function(0)),
+        ("fn4", Target::Function(3)),
+        ("params.p1", Target::Param(0)),
+        ("params.p5", Target::Param(4)),
+    ] {
+        assert_eq!(target.name(), name);
+        assert_eq!(Target::from_name(name), Some(target));
+    }
+    // ...and they are written as short as they read back.
+    let text = format!(
+        "{HEAD}[[step]]\nname = \"a\"\nduration = 2\nlook = {{ density = 2.37, offset = 0.1 }}\n"
+    );
+    let written = parse(None, &text).ok().unwrap().to_toml();
+    assert!(
+        written.contains("density = 2.37, offset = 0.1 }"),
+        "{written}"
+    );
+}
+
+#[test]
 fn newer_formats_warn_instead() {
     let text = "[demo]\nid = \"t\"\ntitle = \"T\"\nkind = \"showcase\"\nformat = 9\nsparkle = true\n\
                 [[step]]\nname = \"a\"\nduration = 1\nconfetti = 3\nlook = { palette = \"Aurora\" }\n";
