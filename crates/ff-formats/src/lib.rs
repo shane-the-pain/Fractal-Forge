@@ -18,6 +18,7 @@
 
 pub mod colors;
 pub mod disk;
+pub mod image_out;
 pub mod map;
 pub mod par;
 pub mod png_meta;

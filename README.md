@@ -6,11 +6,11 @@ A modern, GPU-powered fractal explorer inspired by Fractint, for macOS first, pl
 - Opens classic Fractint `.frm`, `.par`, `.map`, `.l` and `.ifs` files
 - Instant palette cycling and a modern docked interface
 
-![Fractal Forge M4: a minibrot 1e-100 deep, rendered by perturbation with 100,000 iterations](docs/screenshots/m4-deep-minibrot.png)
+![Fractal Forge: Seahorse Valley with the live Julia preview and the History](docs/screenshots/m5-julia-preview-history.png)
 
 ## Status
 
-Milestone **M4 (deep zoom)**: zoom as deep as 1e300. Past what `f32` can show, Fractal Forge switches by itself to perturbation: one reference orbit at full precision on the CPU, every pixel as a small difference from it on the GPU, with bilinear approximation to skip iterations, rebasing, and glitch correction. A minibrot 1e-100 deep at 1920×1080 with 100,000 iterations renders in seconds, and GPU results match full-precision math on 99.9% of pixels. M3 made images save as Fractint `.par` entries that load back exactly (PNG files carry their parameters, and the Library indexes your old Fractint folder), M2 made color its own GPU pass (instant recoloring and cycling, Fractint's classic colors, `.map` palettes, a palette editor), M1 added Fractint's formula language (54 classic types built in), M0 the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
+Milestone **M5 (GUI polish, v1.0)**: every command is in the menus, the toolbar and on the keyboard, with Fractint's classic keys too (Help > Keyboard, F1, lists them all). Images render progressively, a quarter-size preview first, in batches sized to keep the window at 60 frames per second. Undo and redo walk a History with thumbnails, Bookmarks keep favourite views, a live Julia preview follows the cursor (J), and Export renders any view at up to 16K as PNG, 16-bit TIFF or OpenEXR. Zoom with a box (drag), by clicking, or with Fractint's keyboard zoom box (PgUp/PgDn). M4 added deep zoom to 1e300 by perturbation, M3 `.par` saving, PNG files that carry their parameters and a Library of your old Fractint folder, M2 color as its own GPU pass (instant recoloring and cycling, Fractint's classic colors, `.map` palettes, a palette editor), M1 Fractint's formula language (54 classic types built in), M0 the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
 
 ## Build and run
 
@@ -21,6 +21,8 @@ cargo run -p ff-app --release
 ```
 
 On macOS this uses Metal; on Windows DX12; on Linux Vulkan. Force a backend with `cargo run -p ff-app --release -- --backend vulkan` (or `metal`, `dx12`, `gl`).
+
+To make a Mac app, run `packaging/macos/build-dmg.sh` on a Mac: it builds `dist/Fractal Forge.app` for Apple Silicon and Intel and packs it into a `.dmg` (CI builds the same `.dmg` as an artifact). It is not signed by a developer certificate yet, so the first time you open it, right-click it and choose Open. The script's header lists the settings for signing and notarizing once a Developer ID is set up.
 
 Open Fractint files with the toolbar's "Open…" button (Ctrl/Cmd+O), by dropping `.frm`, `.par` or `.map` files on the window, or from the command line: `cargo run -p ff-app --release -- my.par MyEntry`. Their entries appear under "Opened files" in the Library; click one to render it. A `.par` entry finds its formula file next to the `.par` file or among the files already open. A PNG saved by Fractal Forge opens straight into its fractal, and a `.map` file becomes the palette.
 
@@ -36,21 +38,34 @@ Keep zooming: once `f32` runs out of digits (around magnification 1e4), the stat
 
 ### Controls
 
+Everything below is also in the menus; Help > Keyboard (F1 or ?) lists every key. Cmd on macOS is Ctrl elsewhere.
+
 | Action | Mouse | Trackpad | Keyboard |
 | --- | --- | --- | --- |
-| Zoom in or out around the pointer | Scroll wheel | Pinch | PgUp / PgDn (around the center) |
-| Pan | Drag with any button | Two-finger scroll, or drag | Arrow keys |
-| Zoom in 2× at a point | Double-click (right double-click zooms out) | Double-click | |
-| Back to the default view | Toolbar "Reset view" | | Home |
-| Switch between a Mandelbrot type and its Julia type | Toolbar "⇄" button | | Space |
-| Start or stop color cycling | Inspector "▶ Cycle" | | C (Esc also stops) |
-| Cycling direction | Inspector "→" button | | + / - while cycling |
-| Cycling speed | Inspector speed slider | | ↑ / ↓ (or → / ←) while cycling |
-| Random palette | Palette menu | | Enter while cycling (Shift+Enter: banded) |
-| Open a file | Toolbar "Open…", or drop it on the window | | Ctrl/Cmd+O |
-| Save parameters (.par) | Toolbar "Save" → "Parameters" | | Ctrl/Cmd+S |
-| Save the image (PNG with parameters) | Toolbar "Save" → "Image" | | Ctrl/Cmd+Shift+S |
-| Find an entry | Library search box | | |
+| Zoom into a box | Drag (box tool, the default) | Drag | PgUp shrinks Fractint's zoom box, arrows move it, Enter zooms |
+| Zoom around the pointer | Scroll wheel | Pinch | Cmd+= / Cmd+- (around the centre) |
+| Zoom in 2× at a point | Double-click, or click with the click tool (2) | Double-click | |
+| Zoom out | Option/Alt-drag a box, right double-click | | Cmd+Enter in the zoom box |
+| Pan | Right-drag, or drag with the pan tool (3) | Two-finger scroll | Arrow keys |
+| Undo, redo | Toolbar ⟲ ⟳, or click a History entry | | Cmd+Z, Cmd+Shift+Z (Fractint: \\) |
+| Back to the type's default view | Toolbar 🏠 | | Home |
+| Mandelbrot ⇄ Julia at the cursor | Toolbar "⇄ Julia" | | Space |
+| Live Julia preview | Toolbar 🗗 | | J |
+| Orbit of the point under the cursor | Toolbar 〰 | | O |
+| Choose a type | Library | | T |
+| Inspector tabs | Click a tab | | Z parameters, L location, X coloring, E palette |
+| Color cycling | Palette tab "▶ Cycle" | | C; + / - direction, arrows speed, Enter random palette, Esc stops |
+| Half-resolution rendering | Toolbar ½ | | V |
+| Force a precision | Status bar precision menu | | F |
+| Open a file | Toolbar "Open", or drop it on the window | | Cmd+O (Fractint: R) |
+| Save parameters (.par) | Toolbar "Save" → "Parameters" | | Cmd+S (Fractint: B) |
+| Save the image (PNG with parameters) | Toolbar "Save" → "Image" | | Cmd+Shift+S (Fractint: S) |
+| Export at up to 16K (PNG, 16-bit TIFF, OpenEXR) | Toolbar 📤 | | Cmd+Shift+E |
+| Bookmark this view | Toolbar ⭐ | | Cmd+D |
+| Find an entry, type or bookmark | Library search box | | Cmd+F or /, then ↑/↓ and Enter |
+| Settings (theme, quality, mouse tool, folders, history length) | File > Settings | | Cmd+, |
+
+Inspector fields scrub: drag a field's label sideways to change it (Shift for fine steps). Drag a Library entry onto the canvas to open it.
 
 The Inspector edits max iterations, the location (drag a value to scrub it) and the coloring: the color mode, the palette (built-in gradients, Fractint's VGA palette, random palettes, `.map` files), `inside=` and `outside=`, density and offset, edge shading and cycling. "Edit…" opens the palette editor. "Copy as center-mag" copies the location in Fractint `.par` syntax. A `.par` entry opens in Fractint's classic colors with its own palette; switch the mode to smooth any time.
 
@@ -67,6 +82,7 @@ cargo run -p ff-cli --release -- render --color-mode classic --vga --inside bof6
 cargo run -p ff-cli --release -- render --map my.map --color-mode classic -o mapped.png
 cargo run -p ff-cli --release -- render --color-mode distance --edges -o de.png
 cargo run -p ff-cli --release -- bench-cycle --width 3840 --height 2160   # color cycling cost, 4K
+cargo run -p ff-cli --release -- bench-progressive                        # the canvas's per-frame GPU batches
 cargo run -p ff-cli --release -- bench-deep crates/ff-cli/tests/fixtures/m4.par MinibrotE100  # 1e-100, 100k iterations
 cargo run -p ff-cli --release -- find-minibrot 0/1 --radius 1e-20         # a deep minibrot near a point
 cargo run -p ff-cli --release -- render --precision floatexp --center-mag=<x>/<y>/1e50 -o deep.png

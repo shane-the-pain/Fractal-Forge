@@ -592,7 +592,7 @@ impl Document {
                 "inside_color" => {
                     let v: Vec<f32> = value.split_whitespace().filter_map(num).collect();
                     if let [r, g, b] = v[..] {
-                        self.colors.inside_color = [r, g, b];
+                        self.colors.inside_color = [r, g, b].map(|c| c.clamp(0.0, 1.0));
                     }
                 }
                 "edge_shading" => self.colors.edge_shading = value == "true",
@@ -730,6 +730,35 @@ fn same_value(a: &BigComplex, b: &BigComplex) -> bool {
 mod tests {
     use super::*;
     use ff_core::Complex;
+
+    #[test]
+    fn looks_round_trip_and_broken_ones_change_nothing_wild() {
+        let mut d = Document::default();
+        d.colors.mode = ff_color::ColorMode::Distance;
+        d.colors.density = 3.5;
+        d.colors.edge_shading = true;
+        d.base_max_iter = 1234;
+        let mut e = Document::default();
+        e.apply_look(&d.look_text());
+        assert_eq!(e.colors, d.colors);
+        assert_eq!(e.base_max_iter, 1234);
+        let before = e.colors;
+        for junk in [
+            "",
+            "=",
+            "mode",
+            "mode = nonsense\ndensity = NaN\noffset = inf",
+            "inside_color = 1 2\ninside_color = 5 -3 1e30 4\ninside_color = 5 -3 1e30",
+            "base_max_iter = -1\nbase_max_iter = 99999999999",
+            "\u{0}\u{ffff}=\u{1f600}",
+        ] {
+            e.apply_look(junk);
+        }
+        assert_eq!(e.colors.mode, before.mode);
+        assert_eq!(e.colors.density, before.density);
+        assert_eq!(e.colors.inside_color, [1.0, 0.0, 1.0]);
+        assert_eq!(e.base_max_iter, 1234);
+    }
 
     #[test]
     fn syncing_the_precise_centre_is_not_a_change() {

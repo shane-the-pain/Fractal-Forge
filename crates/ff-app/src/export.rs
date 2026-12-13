@@ -14,7 +14,7 @@ use eframe::egui::{self, RichText};
 use eframe::egui_wgpu::wgpu;
 use ff_color::{ColorFrame, ColorPass};
 use ff_core::{FeComplex, PrecisionMode};
-use ff_formats::png_meta;
+use ff_formats::{image_out, png_meta};
 use ff_render::{
     read_output_rgba, Band, BatchSizer, FormulaParams, FormulaPass, PerturbParams, PerturbPass,
     RenderTarget,
@@ -32,6 +32,10 @@ const MAX_CORRECTIONS: u32 = 16;
 /// Most pixels rendered at once (one strip).
 const STRIP_PIXELS: u64 = 8 << 20;
 
+/// Receives each finished strip of sRGB-encoded RGBA pixels (0 to 1), top
+/// to bottom.
+type StripSink<'a> = &'a mut dyn FnMut(&[[f32; 4]]) -> Result<(), String>;
+
 /// Size presets.
 pub const PRESETS: [(&str, [u32; 2]); 5] = [
     ("HD 1920×1080", [1920, 1080]),
@@ -41,6 +45,52 @@ pub const PRESETS: [(&str, [u32; 2]); 5] = [
     ("Square 4096×4096", [4096, 4096]),
 ];
 
+/// File formats for exports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// 8-bit sRGB PNG with the parameters in text chunks.
+    #[default]
+    Png,
+    /// 16-bit sRGB TIFF, parameters in `ImageDescription`.
+    Tiff16,
+    /// OpenEXR, linear light in half floats, parameters in `comments`.
+    Exr,
+}
+
+impl ExportFormat {
+    /// Every format, for the menu.
+    pub const ALL: [Self; 3] = [Self::Png, Self::Tiff16, Self::Exr];
+
+    /// Name in the menu.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG (8-bit)",
+            Self::Tiff16 => "TIFF (16-bit)",
+            Self::Exr => "OpenEXR (linear, half float)",
+        }
+    }
+
+    /// File extension.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Tiff16 => "tif",
+            Self::Exr => "exr",
+        }
+    }
+
+    /// Largest image, in pixels. EXR is written from memory.
+    pub fn max_pixels(self) -> u64 {
+        match self {
+            Self::Exr => MAX_EXR_PIXELS,
+            _ => u64::from(MAX_SIDE) * u64::from(MAX_SIDE),
+        }
+    }
+}
+
+/// Largest EXR export (8192 × 8192), which is held in memory while written.
+const MAX_EXR_PIXELS: u64 = 8192 * 8192;
+
 /// Rows per strip for an image `width` wide.
 pub fn strip_rows(width: u32, height: u32, max_pixels: u64) -> u32 {
     let budget = STRIP_PIXELS.min(max_pixels).max(u64::from(width));
@@ -48,13 +98,15 @@ pub fn strip_rows(width: u32, height: u32, max_pixels: u64) -> u32 {
     rows.min(height).max(1)
 }
 
-/// Renders `doc` at `size` into the PNG file `path`, strip by strip.
-/// `rows_done` counts finished rows; setting `cancel` stops early.
-pub fn export_png(
+/// Renders `doc` at `size` into the file `path` as `format`, strip by
+/// strip. `rows_done` counts finished rows; setting `cancel` stops early.
+#[allow(clippy::too_many_arguments)]
+pub fn export_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     doc: &Document,
     size: [u32; 2],
+    format: ExportFormat,
     path: &std::path::Path,
     rows_done: &AtomicU32,
     cancel: &AtomicBool,
@@ -64,26 +116,109 @@ pub fn export_png(
         queue,
         doc,
         size,
-        path,
+        (format, path),
         (rows_done, cancel),
         STRIP_PIXELS,
     )
 }
 
-/// [`export_png`] with strips of at most `strip_pixels` pixels.
+/// [`export_image`] with strips of at most `strip_pixels` pixels.
 fn render_export(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     doc: &Document,
     size: [u32; 2],
-    path: &std::path::Path,
-    (rows_done, cancel): (&AtomicU32, &AtomicBool),
+    (format, path): (ExportFormat, &std::path::Path),
+    progress: (&AtomicU32, &AtomicBool),
     strip_pixels: u64,
 ) -> Result<(), String> {
     let [w, h] = size;
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return Err(format!("{w}×{h} is outside 1 to {MAX_SIDE} pixels a side"));
     }
+    if u64::from(w) * u64::from(h) > format.max_pixels() {
+        return Err(format!(
+            "{} exports stop at {:.0} megapixels",
+            format.label(),
+            format.max_pixels() as f64 / 1e6
+        ));
+    }
+    let comments = doc
+        .origin
+        .as_ref()
+        .map(|o| o.comments.clone())
+        .unwrap_or_default();
+    let par = doc.par_text(&doc.suggested_name(), &comments);
+    let software = png_meta::software();
+    let tmp = path.with_extension(format!("{}.part", format.extension()));
+    let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let out = std::io::BufWriter::new(file);
+    let strips =
+        |emit: StripSink| render_strips(device, queue, doc, size, progress, strip_pixels, emit);
+    let result = match format {
+        ExportFormat::Png => (|| {
+            let mut chunks = png_meta::par_chunks(&par, doc.palette.resized(256).colors());
+            chunks.push((png_meta::LOOK_KEYWORD, doc.look_text()));
+            let texts: Vec<(&str, &str)> = chunks.iter().map(|(k, t)| (*k, t.as_str())).collect();
+            let mut writer = png_meta::RowWriter::new(out, w, h, &texts)?;
+            strips(&mut |pixels| {
+                // Exports are opaque.
+                let rgba: Vec<u8> = pixels
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2], 1.0].map(ff_color::to_u8))
+                    .collect();
+                writer.write_rows(&rgba)
+            })?;
+            writer.finish()
+        })(),
+        ExportFormat::Tiff16 => image_out::write_tiff16(out, w, h, &par, &software, |sink| {
+            strips(&mut |pixels| {
+                let rgb: Vec<[u16; 3]> = pixels
+                    .iter()
+                    .map(|p| [p[0], p[1], p[2]].map(to_u16))
+                    .collect();
+                sink(&rgb)
+            })
+        }),
+        ExportFormat::Exr => (|| {
+            let mut all = Vec::with_capacity((u64::from(w) * u64::from(h)) as usize);
+            strips(&mut |pixels| {
+                all.extend(
+                    pixels
+                        .iter()
+                        .map(|p| [p[0], p[1], p[2]].map(ff_color::oklab::srgb_to_linear)),
+                );
+                Ok(())
+            })?;
+            image_out::write_exr(out, w, h, &all, &par, &software)
+        })(),
+    };
+    match result {
+        Ok(()) => std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// An sRGB-encoded channel in 0..1 as 16 bits.
+fn to_u16(v: f32) -> u16 {
+    (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+/// Renders `doc` at `size` strip by strip and hands each strip's pixels
+/// (sRGB-encoded RGBA, rows top to bottom) to `emit`.
+fn render_strips(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    doc: &Document,
+    size: [u32; 2],
+    (rows_done, cancel): (&AtomicU32, &AtomicBool),
+    strip_pixels: u64,
+    emit: StripSink,
+) -> Result<(), String> {
+    let [w, h] = size;
     let full = doc.formula_params(size);
     let max_pixels = RenderTarget::max_pixels(&device.limits()).min(strip_pixels);
     let rows_per_strip = strip_rows(w, h, max_pixels);
@@ -112,22 +247,9 @@ fn render_export(
         )
     };
 
-    let comments = doc
-        .origin
-        .as_ref()
-        .map(|o| o.comments.clone())
-        .unwrap_or_default();
-    let par = doc.par_text(&doc.suggested_name(), &comments);
-    let mut chunks = png_meta::par_chunks(&par, doc.palette.resized(256).colors());
-    chunks.push((png_meta::LOOK_KEYWORD, doc.look_text()));
-    let texts: Vec<(&str, &str)> = chunks.iter().map(|(k, t)| (*k, t.as_str())).collect();
-    let tmp = path.with_extension("png.part");
-    let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let mut writer = png_meta::RowWriter::new(std::io::BufWriter::new(file), w, h, &texts)?;
-
     let mut sizer = BatchSizer::default();
     let mut y0 = 0;
-    let result = (|| {
+    {
         while y0 < h {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".to_string());
@@ -205,28 +327,12 @@ fn render_export(
             );
             queue.submit([encoder.finish()]);
             let pixels = read_output_rgba(device, queue, &target, w, sh);
-            // Exports are opaque.
-            let rgba: Vec<u8> = pixels
-                .into_iter()
-                .flat_map(|p| [p[0], p[1], p[2], 1.0].map(ff_color::to_u8))
-                .collect();
-            writer.write_rows(&rgba)?;
+            emit(&pixels)?;
             y0 += sh;
             rows_done.store(y0, Ordering::Relaxed);
         }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            writer.finish()?;
-            std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
-        }
-        Err(e) => {
-            drop(writer);
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
     }
+    Ok(())
 }
 
 struct Job {
@@ -244,6 +350,7 @@ pub struct ExportDialog {
     /// The window is open.
     pub open: bool,
     size: [u32; 2],
+    format: ExportFormat,
     job: Option<Job>,
     message: Option<String>,
 }
@@ -315,8 +422,18 @@ impl ExportDialog {
             .resizable(false)
             .default_width(360.0)
             .show(ctx, |ui| {
-                ui.label("Renders this view again at a new size and saves it as a PNG with its parameters inside.");
+                ui.label("Renders this view again at a new size and saves it with its parameters inside.");
                 ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Format");
+                    egui::ComboBox::from_id_salt("export-format")
+                        .selected_text(self.format.label())
+                        .show_ui(ui, |ui| {
+                            for f in ExportFormat::ALL {
+                                ui.selectable_value(&mut self.format, f, f.label());
+                            }
+                        });
+                });
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(self.size == canvas, format!("Canvas {}×{}", canvas[0], canvas[1]))
@@ -336,7 +453,8 @@ impl ExportDialog {
                     ui.label("×");
                     ui.add(egui::DragValue::new(&mut self.size[1]).range(16..=MAX_SIDE).suffix(" px"));
                 });
-                let mp = f64::from(self.size[0]) * f64::from(self.size[1]) / 1e6;
+                let pixels = u64::from(self.size[0]) * u64::from(self.size[1]);
+                let mp = pixels as f64 / 1e6;
                 ui.label(
                     RichText::new(format!(
                         "{mp:.1} megapixels. The frame keeps its height; a wider image shows more at the sides."
@@ -344,6 +462,17 @@ impl ExportDialog {
                     .weak()
                     .small(),
                 );
+                let fits = pixels <= self.format.max_pixels();
+                if !fits {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "{} exports stop at {:.0} megapixels; choose PNG or TIFF for this size.",
+                            self.format.label(),
+                            self.format.max_pixels() as f64 / 1e6
+                        ),
+                    );
+                }
                 ui.add_space(6.0);
                 match &self.job {
                     Some(job) => {
@@ -355,16 +484,17 @@ impl ExportDialog {
                         }
                     }
                     None => {
-                        let enabled = render_state.is_some();
+                        let enabled = render_state.is_some() && fits;
                         if ui
                             .add_enabled(enabled, egui::Button::new("Export…"))
                             .clicked()
                         {
+                            let ext = self.format.extension();
                             let mut dialog = rfd::FileDialog::new()
-                                .set_title("Export the image as PNG")
-                                .add_filter("PNG image", &["png"])
+                                .set_title("Export the image")
+                                .add_filter(self.format.label(), &[ext])
                                 .set_file_name(format!(
-                                    "{}_{}x{}.png",
+                                    "{}_{}x{}.{ext}",
                                     doc.suggested_name(),
                                     self.size[0],
                                     self.size[1]
@@ -394,12 +524,12 @@ impl ExportDialog {
         let (tx, rx) = mpsc::channel();
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let doc = doc.clone();
-        let size = self.size;
+        let (size, format) = (self.size, self.format);
         let (rd, c, p) = (Arc::clone(&rows_done), Arc::clone(&cancel), path.clone());
         let spawned = std::thread::Builder::new()
             .name("export".into())
             .spawn(move || {
-                let r = export_png(&device, &queue, &doc, size, &p, &rd, &c);
+                let r = export_image(&device, &queue, &doc, size, format, &p, &rd, &c);
                 let _ = tx.send(r);
             });
         match spawned {
@@ -449,7 +579,7 @@ mod tests {
             &ctx.queue,
             doc,
             size,
-            &path,
+            (ExportFormat::Png, &path),
             (&rows, &cancel),
             strip_pixels,
         )
@@ -488,6 +618,80 @@ mod tests {
         // Not a blank image.
         let first = whole.get_pixel(0, 0);
         assert!(whole.pixels().any(|p| p != first));
+    }
+
+    #[test]
+    fn tiff_and_exr_hold_the_same_image_as_png() {
+        let Some(ctx) = gpu() else { return };
+        let doc = Document::default();
+        let size = [64, 48];
+        let png = export(&ctx, &doc, size, 64 * 20, "fmt-png");
+        let dir = std::env::temp_dir();
+        let rows = AtomicU32::new(0);
+        let cancel = AtomicBool::new(false);
+        let mut files = Vec::new();
+        for format in [ExportFormat::Tiff16, ExportFormat::Exr] {
+            let path = dir.join(format!(
+                "ff-export-test-{}.{}",
+                std::process::id(),
+                format.extension()
+            ));
+            render_export(
+                &ctx.device,
+                &ctx.queue,
+                &doc,
+                size,
+                (format, &path),
+                (&rows, &cancel),
+                64 * 20,
+            )
+            .unwrap();
+            files.push(path);
+        }
+        // TIFF: 16 bits a channel, the parameters in ImageDescription.
+        let bytes = std::fs::read(&files[0]).unwrap();
+        let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(decoder.dimensions().unwrap(), (64, 48));
+        let description = decoder
+            .get_tag_ascii_string(tiff::tags::Tag::ImageDescription)
+            .unwrap();
+        assert!(description.contains("type=mandel"), "{description}");
+        let tiff::decoder::DecodingResult::U16(tiff16) = decoder.read_image().unwrap() else {
+            panic!("16-bit samples expected");
+        };
+        for (i, p) in png.pixels().enumerate() {
+            for c in 0..3 {
+                let wide = f32::from(tiff16[i * 3 + c]) / 257.0;
+                assert!((wide - f32::from(p[c])).abs() <= 1.0, "pixel {i}");
+            }
+        }
+        // EXR: linear light; back in sRGB it is the PNG's image.
+        let image = exr::prelude::read_first_rgba_layer_from_file(
+            &files[1],
+            |size, _| vec![[0f32; 4]; size.0 * size.1],
+            |buf, pos, (r, g, b, a): (f32, f32, f32, f32)| buf[pos.1 * 64 + pos.0] = [r, g, b, a],
+        )
+        .unwrap();
+        let exr_pixels = &image.layer_data.channel_data.pixels;
+        for (i, p) in png.pixels().enumerate() {
+            for c in 0..3 {
+                let srgb = ff_color::oklab::linear_to_srgb(exr_pixels[i][c]) * 255.0;
+                assert!((srgb - f32::from(p[c])).abs() <= 2.0, "pixel {i}");
+            }
+        }
+        for f in files {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+
+    #[test]
+    fn exr_exports_have_a_size_limit() {
+        assert!(ExportFormat::Exr.max_pixels() < 15360 * 8640);
+        assert!(ExportFormat::Tiff16.max_pixels() >= 15360 * 8640);
+        assert_eq!(
+            ExportFormat::ALL.map(ExportFormat::extension),
+            ["png", "tif", "exr"]
+        );
     }
 
     #[test]

@@ -54,14 +54,39 @@ pub struct History {
 
 /// A short description of a document for the History list.
 pub fn label(doc: &Document) -> String {
-    let name = match &doc.origin {
+    format!("{} · 10^{:.1}", name(doc), doc.view.mag_exponent())
+}
+
+/// The entry, type or formula a document shows.
+fn name(doc: &Document) -> String {
+    match &doc.origin {
         Some(o) => o.name.clone(),
         None => match doc.builtin() {
             Some(t) => t.name.to_string(),
             None => doc.title(),
         },
-    };
-    format!("{name} · 10^{:.1}", doc.view.mag_exponent())
+    }
+}
+
+/// The label of `doc` after `prev`: where only its colors changed, it says
+/// so, rather than repeat the place.
+fn change_label(prev: &Document, doc: &Document) -> String {
+    let mut same_place = prev.clone();
+    same_place.colors = doc.colors;
+    same_place.palette = doc.palette.clone();
+    same_place.base_max_iter = doc.base_max_iter;
+    same_place.auto_max_iter = doc.auto_max_iter;
+    if same_place.differs_from(doc) {
+        label(doc)
+    } else if prev.palette != doc.palette {
+        format!("{} · palette {}", name(doc), doc.palette_name)
+    } else if prev.colors.mode != doc.colors.mode {
+        format!("{} · {}", name(doc), doc.colors.mode.label())
+    } else if prev.colors != doc.colors {
+        format!("{} · coloring", name(doc))
+    } else {
+        format!("{} · iterations", name(doc))
+    }
 }
 
 impl History {
@@ -118,11 +143,12 @@ impl History {
         if !doc.differs_from(&self.entries[self.index].doc) {
             return;
         }
+        let label = change_label(&self.entries[self.index].doc, doc);
         self.entries.truncate(self.index + 1);
         self.entries.push(Entry {
             id: self.next_id,
             doc: doc.clone(),
-            label: label(doc),
+            label,
             thumbnail: None,
         });
         self.next_id += 1;
@@ -239,6 +265,22 @@ mod tests {
         d.view.center.re = re;
         d.sync_precise_center();
         d
+    }
+
+    #[test]
+    fn labels_say_what_changed() {
+        let start = Document::default();
+        let moved = moved(&start, -0.3);
+        assert_eq!(change_label(&start, &moved), label(&moved));
+        let mut recolored = start.clone();
+        recolored.colors.mode = ff_color::ColorMode::Distance;
+        assert_eq!(
+            change_label(&start, &recolored),
+            "mandel · Distance estimate"
+        );
+        let mut repainted = start.clone();
+        repainted.set_palette("VGA", ff_color::Palette::vga());
+        assert_eq!(change_label(&start, &repainted), "mandel · palette VGA");
     }
 
     #[test]
