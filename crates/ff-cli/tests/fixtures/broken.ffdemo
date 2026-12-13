@@ -1,0 +1,11 @@
+# A demo with mistakes, for `ff-cli demo --check` (M7a).
+[demo]
+id = "broken"
+title = "Broken on purpose"
+kind = "tour"
+par = "broken.par"
+
+[[step]]
+name = "Points nowhere"
+text = "Press {key:Fly} now."
+anchor = "tab:Colours"

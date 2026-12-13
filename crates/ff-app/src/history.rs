@@ -19,6 +19,7 @@ pub const SETTLE: Duration = Duration::from_millis(400);
 pub const THUMB_SIZE: u32 = 112;
 
 /// One state of the document.
+#[derive(Clone)]
 pub struct Entry {
     /// Unique within the session (for thumbnails arriving later).
     pub id: u64,
@@ -39,8 +40,9 @@ impl std::fmt::Debug for Entry {
     }
 }
 
-/// The undo history.
-#[derive(Debug)]
+/// The undo history. It clones whole (thumbnails are shared handles), so
+/// a demo can put it back exactly as it was.
+#[derive(Clone, Debug)]
 pub struct History {
     entries: Vec<Entry>,
     /// The entry the document is at (or was last at).
@@ -110,6 +112,24 @@ impl History {
     #[cfg(test)]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// Everything that makes this history what it is, as text, so tests
+    /// can tell whether two histories are the same.
+    #[cfg(test)]
+    pub fn fingerprint(&self) -> String {
+        let entries: Vec<String> = self
+            .entries
+            .iter()
+            .map(|e| format!("{}:{}:{:?}", e.id, e.label, e.doc))
+            .collect();
+        format!(
+            "{entries:?} at {} pending {:?} next {} limit {}",
+            self.index,
+            self.pending.as_ref().map(|(d, t)| (format!("{d:?}"), *t)),
+            self.next_id,
+            self.limit
+        )
     }
 
     /// Notes the document as it is at `now`; a change that has stayed for

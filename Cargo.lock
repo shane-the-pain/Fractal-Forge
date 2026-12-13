@@ -1330,6 +1330,7 @@ dependencies = [
  "ff-formula",
  "png",
  "tiff",
+ "toml",
 ]
 
 [[package]]

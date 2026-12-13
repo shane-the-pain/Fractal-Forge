@@ -9,6 +9,7 @@ mod app;
 mod bookmarks;
 mod canvas;
 mod colors;
+mod demo;
 mod document;
 mod evolve;
 mod export;
@@ -46,6 +47,9 @@ struct Args {
     /// GPU backend: auto, vulkan, metal, dx12 or gl. `auto` also honours WGPU_BACKEND.
     #[arg(long, default_value = "auto")]
     backend: BackendChoice,
+    /// Play a demo at start: a bundled one by id (`sample`), or a .ffdemo file.
+    #[arg(long, value_name = "ID|FILE")]
+    demo: Option<String>,
 }
 
 fn main() -> eframe::Result {
@@ -76,6 +80,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Fractal Forge",
         options,
-        Box::new(move |cc| Ok(Box::new(app::ForgeApp::new(cc, args.file, args.entry)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::ForgeApp::new(
+                cc, args.file, args.entry, args.demo,
+            )))
+        }),
     )
 }

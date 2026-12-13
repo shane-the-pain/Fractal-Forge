@@ -15,8 +15,10 @@
 //! * [`png_meta`]: parameters stored in PNG text chunks.
 //! * [`lsys`]: `.l` L-systems; [`ifs`]: `.ifs` iterated function systems.
 //! * [`video`]: movie files, encoded by the system's `ffmpeg`.
+//! * [`demo`]: `.ffdemo` demo files (the Tour, the Showcase, recordings).
 
 pub mod colors;
+pub mod demo;
 pub mod disk;
 pub mod ifs;
 pub mod image_out;
