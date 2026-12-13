@@ -13,8 +13,26 @@ pub mod cpu;
 mod headless;
 
 pub use headless::{
-    BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, RenderRequest, Stats,
+    BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, ParOrigin, RenderRequest, Stats,
 };
+
+/// Writes `img` as a PNG at `path`. With `par` (the `.par` text and the
+/// palette), the parameters go into text chunks (see [`ff_formats::png_meta`]).
+pub fn write_png(
+    img: &image::RgbaImage,
+    path: &std::path::Path,
+    par: Option<(&str, &ff_color::Palette)>,
+) -> Result<(), String> {
+    let chunks = match par {
+        Some((text, palette)) => {
+            ff_formats::png_meta::par_chunks(text, palette.resized(256).colors())
+        }
+        None => vec![("Software", ff_formats::png_meta::software())],
+    };
+    let texts: Vec<(&str, &str)> = chunks.iter().map(|(k, t)| (*k, t.as_str())).collect();
+    let bytes = ff_formats::png_meta::encode_png(img.width(), img.height(), img.as_raw(), &texts)?;
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
 
 /// Parses Fractint's `center-mag` value `x/y/mag[/xmag[/rotation[/skew]]]`.
 pub fn parse_center_mag(s: &str) -> Result<ff_core::Location, String> {

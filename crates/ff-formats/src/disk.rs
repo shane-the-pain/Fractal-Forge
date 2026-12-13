@@ -14,11 +14,42 @@ use crate::{resolve, ParFile, Resolved};
 /// Reads a text file the way Fractint-era files need: bytes that are not UTF-8
 /// are taken as Latin-1, so old files with accented comments still load.
 pub fn read_text(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(match String::from_utf8(bytes) {
+    Ok(decode_text(std::fs::read(path)?))
+}
+
+/// UTF-8 text, or Latin-1 when the bytes are not UTF-8.
+pub fn decode_text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
         Ok(s) => s,
         Err(e) => e.into_bytes().iter().map(|&b| char::from(b)).collect(),
-    })
+    }
+}
+
+/// The 256 colors of a palette.
+pub type Colors = Vec<[u8; 3]>;
+
+/// Reads a `.par` file, or the parameters inside a PNG image saved by
+/// Fractal Forge (with the palette stored next to them, if any).
+pub fn read_par(path: &Path) -> Result<(ParFile, Option<Colors>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let (text, map) = if crate::png_meta::is_png(&bytes) {
+        let text = crate::png_meta::png_par_text(&bytes)
+            .ok_or_else(|| format!("{} has no Fractal Forge parameters", path.display()))?;
+        (text, crate::png_meta::png_map(&bytes))
+    } else {
+        (decode_text(bytes), None)
+    };
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    Ok((ParFile::parse(file_name.as_deref(), &text), map))
+}
+
+/// An entry loaded from a file: what to render, and the entry as written.
+#[derive(Clone, Debug)]
+pub struct LoadedEntry {
+    /// Ready to render.
+    pub resolved: Resolved,
+    /// The entry itself, for saving it back.
+    pub entry: crate::ParEntry,
 }
 
 /// Finds `name` (as a `.par` file gives it, possibly with a DOS path) in the
@@ -58,14 +89,28 @@ pub fn load_par_entry(
     entry: &str,
     formula_dirs: &[PathBuf],
 ) -> Result<Resolved, String> {
-    let text = read_text(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    let par = ParFile::parse(file_name.as_deref(), &text);
-    let Some(e) = par.find(entry) else {
+    load_entry(path, Some(entry), formula_dirs).map(|l| l.resolved)
+}
+
+/// Loads entry `entry` (or the first entry) of the `.par` file or PNG image
+/// at `path`. Formula and map files are looked up in the file's directory,
+/// then in `formula_dirs`.
+pub fn load_entry(
+    path: &Path,
+    entry: Option<&str>,
+    formula_dirs: &[PathBuf],
+) -> Result<LoadedEntry, String> {
+    let (par, stored_map) = read_par(path)?;
+    let found = match entry {
+        Some(name) => par.find(name),
+        None => par.entries.first(),
+    };
+    let Some(e) = found else {
         let names: Vec<&str> = par.entries.iter().map(|e| e.name.as_str()).collect();
         return Err(format!(
-            "{} has no entry `{entry}`; it has: {}",
+            "{} has no entry `{}`; it has: {}",
             path.display(),
+            entry.unwrap_or_default(),
             if names.is_empty() {
                 "none".to_string()
             } else {
@@ -95,16 +140,23 @@ pub fn load_par_entry(
     let mut resolved = resolve(&view, &par.formulas, &mut open).map_err(|e| e.to_string())?;
     warnings.append(&mut resolved.warnings);
     if let Some(name) = resolved.coloring.map_name.clone() {
-        match load_map(&name, &dirs) {
-            Ok((colors, mut w)) => {
-                resolved.coloring.palette = Some(colors);
-                warnings.append(&mut w);
-            }
-            Err(e) => warnings.push(e),
+        match stored_map {
+            // A PNG keeps the palette of the map it names.
+            Some(colors) => resolved.coloring.palette = Some(colors),
+            None => match load_map(&name, &dirs) {
+                Ok((colors, mut w)) => {
+                    resolved.coloring.palette = Some(colors);
+                    warnings.append(&mut w);
+                }
+                Err(e) => warnings.push(e),
+            },
         }
     }
     resolved.warnings = warnings;
-    Ok(resolved)
+    Ok(LoadedEntry {
+        resolved,
+        entry: e.clone(),
+    })
 }
 
 /// Finds and reads the `.map` file `name` in `dirs`: 256 colors (short files
@@ -131,6 +183,116 @@ pub fn read_map(path: &Path) -> Result<(Vec<[u8; 3]>, Vec<String>), String> {
         .map(|w| format!("{file}: {w}"))
         .collect();
     Ok((map.to_256(crate::MapFill::Stretch), warnings))
+}
+
+/// The kinds of file the library lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FileKind {
+    /// `.par`: saved images, with embedded definitions.
+    Par,
+    /// `.frm`: formulas.
+    Frm,
+    /// `.map`: palettes.
+    Map,
+    /// `.l`: L-systems.
+    LSystem,
+    /// `.ifs`: iterated function systems.
+    Ifs,
+}
+
+impl FileKind {
+    /// The kind of `path`, from its extension (any case).
+    pub fn of(path: &Path) -> Option<FileKind> {
+        let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "par" => FileKind::Par,
+            "frm" => FileKind::Frm,
+            "map" => FileKind::Map,
+            "l" => FileKind::LSystem,
+            "ifs" => FileKind::Ifs,
+            _ => return None,
+        })
+    }
+}
+
+/// A classic file found by [`index_folder`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedFile {
+    /// Where it is.
+    pub path: PathBuf,
+    /// Its path below the indexed folder, for display.
+    pub relative: String,
+    /// What it holds.
+    pub kind: FileKind,
+    /// Its entry names in file order; embedded definitions keep their
+    /// `frm:`, `lsys:` or `ifs:` prefix. Empty for `.map` files.
+    pub entries: Vec<String>,
+}
+
+/// Most files [`index_folder`] lists, so a mistaken pick (a whole disk) stays quick.
+pub const INDEX_LIMIT: usize = 20_000;
+
+/// Lists the entries of a classic file's text.
+pub fn entry_names(kind: FileKind, text: &str) -> Vec<String> {
+    match kind {
+        FileKind::Map => Vec::new(),
+        FileKind::Par => {
+            let par = ParFile::parse(None, text);
+            par.entries
+                .iter()
+                .map(|e| e.name.clone())
+                .chain(par.embedded.iter().map(|e| e.to_text_name()))
+                .collect()
+        }
+        _ => ff_formula::source::scan_entries(text)
+            .into_iter()
+            .map(|e| e.name)
+            .collect(),
+    }
+}
+
+/// Finds every `.par`, `.frm`, `.map`, `.l` and `.ifs` file under `root`,
+/// sub-folders included (hidden folders and symbolic links are skipped), and
+/// lists the entries of each. Sorted by path; at most [`INDEX_LIMIT`] files.
+pub fn index_folder(root: &Path) -> Vec<IndexedFile> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if ft.is_dir() && !hidden {
+                stack.push(path);
+            } else if ft.is_file() {
+                if let Some(kind) = FileKind::of(&path) {
+                    let entries = read_text(&path)
+                        .map(|t| entry_names(kind, &t))
+                        .unwrap_or_default();
+                    let relative = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push(IndexedFile {
+                        path,
+                        relative,
+                        kind,
+                        entries,
+                    });
+                    if out.len() >= INDEX_LIMIT {
+                        stack.clear();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|f| f.relative.to_lowercase());
+    out
 }
 
 #[cfg(test)]

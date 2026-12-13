@@ -69,6 +69,8 @@ fn par(entry: &str, w: u32, h: u32) -> RenderRequest {
         title: r.title,
         program: r.program,
         params: r.params,
+        builtin: r.builtin,
+        formula: None,
     };
     req.location = r.location;
     req

@@ -238,6 +238,29 @@ impl CanvasRenderer {
         Some((texture, uv))
     }
 
+    /// The image last rendered, as 8-bit sRGB RGBA: width, height and pixels.
+    /// Blocks until the GPU has finished it.
+    pub fn read_image(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let target = self.target.as_ref()?;
+        self.last_iterate.as_ref()?;
+        let [w, h] = self.rendered_size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let pixels = ff_render::read_output_rgba(
+            &self.render_state.device,
+            &self.render_state.queue,
+            target,
+            w,
+            h,
+        );
+        let rgba = pixels
+            .into_iter()
+            .flat_map(|p| p.map(ff_color::to_u8))
+            .collect();
+        Some((w, h, rgba))
+    }
+
     /// How many iterate passes have run (color-only changes must not add any).
     pub fn iterate_dispatches(&self) -> u64 {
         self.iterate.dispatch_count()

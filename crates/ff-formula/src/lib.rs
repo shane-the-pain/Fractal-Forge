@@ -222,6 +222,16 @@ impl FrmFile {
             .map_err(|e| e.located(self.file_name.as_deref(), &entry.name))
     }
 
+    /// The text of `entry` as written, from its name to the closing `}`,
+    /// without an `frm:` prefix: what a `.frm` file (or an `frm:` entry) holds.
+    pub fn definition(&self, entry: &FormulaEntry) -> &str {
+        let text = self.text.get(entry.source.span.clone()).unwrap_or_default();
+        match entry.source.split_prefix() {
+            (Some(prefix), _) => text.get(prefix.len()..).unwrap_or_default(),
+            (None, _) => text,
+        }
+    }
+
     /// Compiles the formula called `name`.
     pub fn compile_named(&self, name: &str) -> Result<Program, FormulaError> {
         let entry = self.find(name).ok_or_else(|| {

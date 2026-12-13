@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Files the user opened (dropped on the window or named on the command line)
-//! and the Library panel that lists them next to the built-in types.
+//! Files the user opened (dropped on the window, picked with Open, or named on
+//! the command line), folders the Library indexes, and the Library panel that
+//! lists them next to the built-in types.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use eframe::egui::{self, RichText};
-use ff_formats::{disk, resolve, ParFile};
+use ff_color::Palette;
+use ff_formats::disk::{FileKind, IndexedFile};
+use ff_formats::{disk, png_meta, resolve, ParFile};
 use ff_formula::builtins::{BuiltinType, Group, BUILTIN_TYPES};
 use ff_formula::{FormulaError, FrmFile};
 
@@ -31,12 +34,15 @@ pub struct LoadedFile {
     pub name: String,
     /// What is in it.
     pub content: FileContent,
+    /// For a PNG: the palette stored with its parameters, used for the map
+    /// file its entry names.
+    pub stored_map: Option<Vec<[u8; 3]>>,
 }
 
-/// Reads a `.frm` or `.par` file. Other extensions are read as `.par` when
-/// they have entries with `type=`, else as formulas.
+/// Reads a `.frm` or `.par` file, or the parameters a PNG image carries.
+/// Other extensions are read as `.par` when they have entries with `type=`,
+/// else as formulas.
 pub fn load(path: &Path) -> Result<LoadedFile, String> {
-    let text = disk::read_text(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -45,6 +51,18 @@ pub fn load(path: &Path) -> Result<LoadedFile, String> {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    if ext == "png" {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = png_meta::png_par_text(&bytes)
+            .ok_or_else(|| format!("{name} has no Fractal Forge parameters"))?;
+        return Ok(LoadedFile {
+            path: path.to_path_buf(),
+            name: name.clone(),
+            content: FileContent::Par(ParFile::parse(Some(&name), &text)),
+            stored_map: png_meta::png_map(&bytes),
+        });
+    }
+    let text = disk::read_text(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let content = match ext.as_str() {
         "frm" => FileContent::Frm(FrmFile::parse(Some(&name), &text)),
         "par" => FileContent::Par(ParFile::parse(Some(&name), &text)),
@@ -68,6 +86,7 @@ pub fn load(path: &Path) -> Result<LoadedFile, String> {
         path: path.to_path_buf(),
         name,
         content,
+        stored_map: None,
     })
 }
 
@@ -105,24 +124,151 @@ impl Message {
 }
 
 /// What the user picked in the Library.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Pick {
     Builtin(&'static BuiltinType),
     Formula(usize, usize),
     Embedded(usize, usize),
     ParEntry(usize, usize),
+    /// A file in an indexed folder, and the entry name (none for a `.map`).
+    Indexed(PathBuf, FileKind, Option<String>),
 }
 
-/// Opened files and what was last picked.
+/// A folder the Library indexes, with what was found in it.
+#[derive(Debug)]
+pub struct Folder {
+    /// The folder.
+    pub root: PathBuf,
+    /// Its classic files, once indexed.
+    pub files: Vec<IndexedFile>,
+    /// Still indexing in the background.
+    pending: Option<mpsc::Receiver<Vec<IndexedFile>>>,
+}
+
+impl Folder {
+    /// Starts indexing `root` in the background.
+    pub fn index(root: PathBuf) -> Folder {
+        let (tx, rx) = mpsc::channel();
+        let dir = root.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(disk::index_folder(&dir));
+        });
+        Folder {
+            root,
+            files: Vec::new(),
+            pending: Some(rx),
+        }
+    }
+
+    /// Whether indexing is still running.
+    pub fn indexing(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Picks up the result of indexing; returns true when it just arrived.
+    fn poll(&mut self) -> bool {
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(files) => {
+                self.files = files;
+                self.pending = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                true
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        self.root.file_name().map_or_else(
+            || self.root.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    }
+}
+
+/// Opened files, indexed folders and what was last picked.
 #[derive(Debug, Default)]
 pub struct Library {
     /// Opened files, newest last.
     pub files: Vec<LoadedFile>,
+    /// Indexed folders.
+    pub folders: Vec<Folder>,
+    /// The search box.
+    pub search: String,
     /// The latest message for the inspector.
     pub message: Option<Message>,
 }
 
+/// Most search results listed at once.
+const MAX_RESULTS: usize = 300;
+
 impl Library {
+    /// Starts indexing `root`, unless it is already indexed.
+    pub fn add_folder(&mut self, root: PathBuf) {
+        if !self.folders.iter().any(|f| f.root == root) {
+            self.folders.push(Folder::index(root));
+        }
+    }
+
+    /// Picks up finished indexing; returns true while any is still running.
+    pub fn poll(&mut self) -> bool {
+        for f in &mut self.folders {
+            f.poll();
+        }
+        self.folders.iter().any(Folder::indexing)
+    }
+
+    /// Opens a file the user picked or dropped. A `.map` file becomes the
+    /// palette and a PNG image with parameters is shown at once; other files
+    /// are listed in the Library for the user to pick an entry.
+    pub fn open_file(&mut self, path: &Path, doc: &mut Document) {
+        match FileKind::of(path) {
+            Some(FileKind::Map) => self.apply_map(path, doc),
+            Some(FileKind::LSystem | FileKind::Ifs) => {
+                self.message = Some(Message::Info(
+                    "L-system and IFS files render from milestone M6".into(),
+                ))
+            }
+            _ => {
+                let png = path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                if let Some(i) = self.open(path) {
+                    if png {
+                        if let FileContent::Par(p) = &self.files[i].content {
+                            if !p.entries.is_empty() {
+                                self.apply(Pick::ParEntry(i, 0), doc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_map(&mut self, path: &Path, doc: &mut Document) {
+        match disk::read_map(path) {
+            Ok((colors, warnings)) => {
+                let name = path
+                    .file_name()
+                    .map_or_else(|| "palette".into(), |n| n.to_string_lossy().into_owned());
+                doc.set_map_palette(&name, Palette::new(colors));
+                self.message = if warnings.is_empty() {
+                    None
+                } else {
+                    Some(Message::Info(warnings.join("\n")))
+                };
+            }
+            Err(e) => self.message = Some(Message::Error(e)),
+        }
+    }
+
     /// Opens `path`, replacing an already open copy. Returns the file's index.
     pub fn open(&mut self, path: &Path) -> Option<usize> {
         match load(path) {
@@ -177,6 +323,32 @@ impl Library {
         self.message = None;
         match pick {
             Pick::Builtin(t) => doc.set_builtin(t),
+            Pick::Indexed(path, kind, entry) => match kind {
+                FileKind::Map => self.apply_map(&path, doc),
+                FileKind::LSystem | FileKind::Ifs => {
+                    self.message = Some(Message::Info(
+                        "L-systems and IFS render from milestone M6".into(),
+                    ))
+                }
+                FileKind::Par | FileKind::Frm => {
+                    let entry = entry.map(|e| match e.split_once(':') {
+                        Some((prefix, name)) if prefix.eq_ignore_ascii_case("frm") => {
+                            name.to_string()
+                        }
+                        _ => e,
+                    });
+                    if let Some(e) = &entry {
+                        let lower = e.to_ascii_lowercase();
+                        if lower.starts_with("lsys:") || lower.starts_with("ifs:") {
+                            self.message = Some(Message::Info(
+                                "L-systems and IFS render from milestone M6".into(),
+                            ));
+                            return;
+                        }
+                    }
+                    self.open_and_apply(&path, entry.as_deref(), doc);
+                }
+            },
             Pick::Formula(i, j) | Pick::Embedded(i, j) => {
                 let file = &self.files[i];
                 let (frm, text) = match &file.content {
@@ -185,7 +357,9 @@ impl Library {
                 };
                 let entry = &frm.entries[j];
                 match frm.compile(entry) {
-                    Ok(program) => doc.set_formula(Arc::new(program), file.name.clone()),
+                    Ok(program) => {
+                        doc.set_formula(Arc::new(program), file.name.clone(), frm.definition(entry))
+                    }
                     Err(e) => self.message = Some(Message::formula(&e, text)),
                 }
             }
@@ -230,7 +404,14 @@ impl Library {
                 };
                 match resolve(&view, &par.formulas, &mut open) {
                     Ok(mut r) => {
-                        if let Some(name) = r.coloring.map_name.clone() {
+                        if let Some(stored) = &file.stored_map {
+                            if r.coloring.map_name.is_some() {
+                                r.coloring.palette = Some(stored.clone());
+                            }
+                        }
+                        if let (Some(name), None) =
+                            (r.coloring.map_name.clone(), &r.coloring.palette)
+                        {
                             match disk::load_map(&name, &dirs) {
                                 Ok((colors, warnings)) => {
                                     r.coloring.palette = Some(colors);
@@ -240,6 +421,7 @@ impl Library {
                             }
                         }
                         doc.apply_resolved(&r);
+                        doc.loaded_from(&par.entries[j], &view, Some(file.path.clone()));
                         notes.extend(r.warnings);
                         if !r.location.is_plain() {
                             notes.push(
@@ -266,19 +448,41 @@ impl Library {
         }
     }
 
-    /// The Library panel.
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+    /// The Library panel. Returns a folder the user asked to add, if any.
+    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) -> LibraryAction {
         let mut pick = None;
+        let mut action = LibraryAction::None;
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("🔍 Search entries")
+                    .desired_width(ui.available_width() - 28.0),
+            );
+            if !self.search.is_empty() && ui.small_button("✕").on_hover_text("Clear").clicked() {
+                self.search.clear();
+            }
+        });
+        ui.add_space(2.0);
+        if !self.search.trim().is_empty() {
+            self.results_ui(ui, &mut pick);
+            if let Some(pick) = pick {
+                self.apply(pick, doc);
+            }
+            return action;
+        }
         let current = match &doc.source {
             Source::Builtin(t) => Some(t.name),
             Source::Formula { .. } => None,
         };
-        // Opened files come first once there are any: they are what the user
-        // came for.
-        let files_first = !self.files.is_empty();
-        if files_first {
+        // Opened files and library folders come first once there are any:
+        // they are what the user came for.
+        let files_first = !self.files.is_empty() || !self.folders.is_empty();
+        if !self.files.is_empty() {
             self.files_ui(ui, &mut pick);
+        }
+        if !self.folders.is_empty() {
+            self.folders_ui(ui, &mut pick, &mut action);
         }
         for (group, title) in [
             (Group::Classic, "Classic types"),
@@ -302,6 +506,9 @@ impl Library {
         if self.files.is_empty() {
             self.files_ui(ui, &mut pick);
         }
+        if self.folders.is_empty() {
+            self.folders_ui(ui, &mut pick, &mut action);
+        }
         egui::CollapsingHeader::new("L-systems, IFS, attractors")
             .default_open(false)
             .show(ui, |ui| {
@@ -310,6 +517,153 @@ impl Library {
         if let Some(pick) = pick {
             self.apply(pick, doc);
         }
+        action
+    }
+
+    /// Indexed folders, their files and entries.
+    fn folders_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        pick: &mut Option<Pick>,
+        action: &mut LibraryAction,
+    ) {
+        egui::CollapsingHeader::new("Library folders")
+            .default_open(true)
+            .show(ui, |ui| {
+                if self.folders.is_empty() {
+                    ui.label(
+                        RichText::new("Add your Fractint folder to browse its files here.")
+                            .weak()
+                            .italics(),
+                    );
+                }
+                for (i, folder) in self.folders.iter().enumerate() {
+                    let title = if folder.indexing() {
+                        format!("{} (indexing…)", folder.label())
+                    } else {
+                        format!("{} ({} files)", folder.label(), folder.files.len())
+                    };
+                    let header = egui::CollapsingHeader::new(title)
+                        .id_salt(("folder", i))
+                        .default_open(self.folders.len() == 1)
+                        .show(ui, |ui| {
+                            for (j, file) in folder.files.iter().enumerate() {
+                                file_ui(ui, file, (i, j), pick);
+                            }
+                        });
+                    header.header_response.context_menu(|ui| {
+                        if ui.button("Index again").clicked() {
+                            *action = LibraryAction::Reindex(folder.root.clone());
+                            ui.close();
+                        }
+                        if ui.button("Remove from the Library").clicked() {
+                            *action = LibraryAction::RemoveFolder(folder.root.clone());
+                            ui.close();
+                        }
+                    });
+                    header
+                        .header_response
+                        .on_hover_text(format!("{}\nRight-click for options", folder.root.display()));
+                }
+                if ui
+                    .button("➕ Add folder…")
+                    .on_hover_text("Index a folder of .par, .frm, .map, .l and .ifs files, such as your old Fractint folder")
+                    .clicked()
+                {
+                    *action = LibraryAction::AddFolder;
+                }
+            });
+    }
+
+    /// Entries matching the search box, across opened files and indexed folders.
+    fn results_ui(&self, ui: &mut egui::Ui, pick: &mut Option<Pick>) {
+        let needle = self.search.trim().to_lowercase();
+        let hit = |s: &str| s.to_lowercase().contains(&needle);
+        let mut count = 0;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for t in BUILTIN_TYPES.iter() {
+                if hit(t.name) || hit(t.title) {
+                    count += 1;
+                    if ui
+                        .selectable_label(false, format!("{}  ·  built-in", t.name))
+                        .on_hover_text(t.title)
+                        .clicked()
+                    {
+                        *pick = Some(Pick::Builtin(t));
+                    }
+                }
+            }
+            for (i, file) in self.files.iter().enumerate() {
+                let names: Vec<(String, Pick)> =
+                    match &file.content {
+                        FileContent::Frm(f) => f
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .map(|(j, e)| (e.name.clone(), Pick::Formula(i, j)))
+                            .collect(),
+                        FileContent::Par(p) => {
+                            p.entries
+                                .iter()
+                                .enumerate()
+                                .map(|(j, e)| (e.name.clone(), Pick::ParEntry(i, j)))
+                                .chain(p.formulas.entries.iter().enumerate().map(|(j, e)| {
+                                    (format!("frm:{}", e.name), Pick::Embedded(i, j))
+                                }))
+                                .collect()
+                        }
+                    };
+                for (name, p) in names {
+                    if count < MAX_RESULTS && hit(&name) {
+                        count += 1;
+                        if ui
+                            .selectable_label(false, format!("{name}  ·  {}", file.name))
+                            .clicked()
+                        {
+                            *pick = Some(p);
+                        }
+                    }
+                }
+            }
+            for folder in &self.folders {
+                for file in &folder.files {
+                    let file_hit = hit(&file.relative);
+                    if file.kind == FileKind::Map && file_hit && count < MAX_RESULTS {
+                        count += 1;
+                        if ui
+                            .selectable_label(false, format!("🎨 {}", file.relative))
+                            .clicked()
+                        {
+                            *pick = Some(Pick::Indexed(file.path.clone(), file.kind, None));
+                        }
+                    }
+                    for name in &file.entries {
+                        if count < MAX_RESULTS && (hit(name) || file_hit) {
+                            count += 1;
+                            if ui
+                                .selectable_label(false, format!("{name}  ·  {}", file.relative))
+                                .clicked()
+                            {
+                                *pick = Some(Pick::Indexed(
+                                    file.path.clone(),
+                                    file.kind,
+                                    Some(name.clone()),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if count == 0 {
+                ui.label(RichText::new("Nothing matches.").weak().italics());
+            } else if count >= MAX_RESULTS {
+                ui.label(
+                    RichText::new(format!("First {MAX_RESULTS} matches; type more to narrow."))
+                        .weak()
+                        .small(),
+                );
+            }
+        });
     }
 
     /// The opened files and their entries.
@@ -363,6 +717,13 @@ impl Library {
             });
     }
 
+    /// Whether `name` is an entry of the `.par` file at `path` (any case).
+    pub fn file_has_entry(path: &Path, name: &str) -> bool {
+        disk::read_text(path)
+            .map(|t| ParFile::parse(None, &t).find(name).is_some())
+            .unwrap_or(false)
+    }
+
     /// Shows the latest message, if any; returns false once dismissed.
     pub fn message_ui(&mut self, ui: &mut egui::Ui) {
         let Some(message) = &self.message else { return };
@@ -407,6 +768,68 @@ impl Library {
     }
 }
 
+/// What the Library panel asks the app to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryAction {
+    /// Nothing.
+    None,
+    /// Ask for a folder to index.
+    AddFolder,
+    /// Index this folder again.
+    Reindex(PathBuf),
+    /// Stop indexing this folder.
+    RemoveFolder(PathBuf),
+}
+
+/// One indexed file: a header with its entries, or a palette.
+fn file_ui(ui: &mut egui::Ui, file: &IndexedFile, id: (usize, usize), pick: &mut Option<Pick>) {
+    let icon = match file.kind {
+        FileKind::Par => "🖼",
+        FileKind::Frm => "ƒ",
+        FileKind::Map => "🎨",
+        FileKind::LSystem => "🌿",
+        FileKind::Ifs => "🍃",
+    };
+    if file.kind == FileKind::Map {
+        if ui
+            .selectable_label(false, format!("{icon} {}", file.relative))
+            .on_hover_text("Use this palette")
+            .clicked()
+        {
+            *pick = Some(Pick::Indexed(file.path.clone(), file.kind, None));
+        }
+        return;
+    }
+    egui::CollapsingHeader::new(format!("{icon} {} ({})", file.relative, file.entries.len()))
+        .id_salt(("indexed", id))
+        .default_open(false)
+        .show(ui, |ui| {
+            for name in &file.entries {
+                let later = matches!(file.kind, FileKind::LSystem | FileKind::Ifs)
+                    || name.to_ascii_lowercase().starts_with("lsys:")
+                    || name.to_ascii_lowercase().starts_with("ifs:");
+                let label = if later {
+                    RichText::new(name).weak()
+                } else {
+                    RichText::new(name)
+                };
+                let r = ui.selectable_label(false, label);
+                let r = if later {
+                    r.on_hover_text("Renders from milestone M6")
+                } else {
+                    r
+                };
+                if r.clicked() {
+                    *pick = Some(Pick::Indexed(
+                        file.path.clone(),
+                        file.kind,
+                        Some(name.clone()),
+                    ));
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +868,78 @@ mod tests {
         assert!(matches!(lib.message, Some(Message::FormulaError { .. })));
         assert_eq!(lib.files.len(), 2);
         std::fs::remove_dir_all(frm.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn folders_index_in_the_background_and_entries_open() {
+        let dir = std::env::temp_dir().join(format!("ff-app-folder-{}", std::process::id()));
+        let sub = dir.join("pars");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("v.par"),
+            "Seen { type=julia params=0.1/0.2 colors=@blue.map }\nlsys:Tree { Axiom F }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("blue.map"), "0 0 255\n0 0 128\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not indexed").unwrap();
+        let mut lib = Library::default();
+        lib.add_folder(dir.clone());
+        lib.add_folder(dir.clone());
+        assert_eq!(lib.folders.len(), 1);
+        let start = std::time::Instant::now();
+        while lib.poll() {
+            assert!(start.elapsed().as_secs() < 10, "indexing never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let files = lib.folders[0].files.clone();
+        let names: Vec<&str> = files.iter().map(|f| f.relative.as_str()).collect();
+        assert_eq!(names, ["blue.map", "pars/v.par"]);
+        assert_eq!(files[1].entries, ["Seen", "lsys:Tree"]);
+        // Picking the entry loads it. Its map is looked up next to the .par
+        // file, so here it is missing and the entry loads with a note.
+        let mut doc = Document::default();
+        lib.apply(
+            Pick::Indexed(files[1].path.clone(), FileKind::Par, Some("Seen".into())),
+            &mut doc,
+        );
+        assert_eq!(doc.builtin().map(|t| t.name), Some("julia"));
+        assert_eq!(doc.origin.as_ref().map(|o| o.name.as_str()), Some("Seen"));
+        // Picking the map uses it as the palette, and saving names it.
+        let map = files[0].path.clone();
+        lib.apply(Pick::Indexed(map, FileKind::Map, None), &mut doc);
+        assert_eq!(doc.palette.get(0), [0, 0, 255]);
+        assert_eq!(doc.save_state().colors.as_deref(), Some("@blue.map"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn png_images_open_with_their_parameters() {
+        let doc = {
+            let mut d = Document::default();
+            d.view.mag = 3.0;
+            d.base_max_iter = 345;
+            d.auto_max_iter = false;
+            d
+        };
+        let text = doc.par_text("FromPng", &["saved by a test".into()]);
+        let png = ff_formats::png_meta::encode_png(
+            1,
+            1,
+            &[0, 0, 0, 255],
+            &[(ff_formats::png_meta::PAR_KEYWORD, &text)],
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("ff-app-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.png");
+        std::fs::write(&path, png).unwrap();
+        let mut lib = Library::default();
+        let mut opened = Document::default();
+        lib.open_file(&path, &mut opened);
+        assert_eq!(lib.message, None);
+        assert_eq!(opened.max_iter(), 345);
+        assert_eq!(opened.view, doc.view);
+        assert_eq!(opened.origin.as_ref().unwrap().name, "FromPng");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

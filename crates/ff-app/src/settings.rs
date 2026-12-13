@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Settings kept between runs, as TOML in the OS config folder:
+//! `~/Library/Application Support/Fractal Forge` on macOS, `%APPDATA%\Fractal
+//! Forge` on Windows, `$XDG_CONFIG_HOME/fractal-forge` (or
+//! `~/.config/fractal-forge`) elsewhere. `FF_CONFIG_DIR` overrides the folder.
+//! The file holds paths on this computer, so it never leaves it.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// The settings file's name.
+pub const FILE_NAME: &str = "settings.toml";
+
+/// What Fractal Forge remembers between runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Folders the Library indexes, such as an old Fractint folder.
+    pub library_folders: Vec<PathBuf>,
+    /// Whether the first-run question about a Fractint folder was answered.
+    pub asked_for_fractint_folder: bool,
+    /// The `.par` file parameters were last saved to.
+    pub last_par_file: Option<PathBuf>,
+    /// The folder images were last saved to.
+    pub last_image_dir: Option<PathBuf>,
+}
+
+/// The folder settings live in, if the OS tells us one.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("FF_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Application Support/Fractal Forge"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Fractal Forge"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(".config")))
+            .map(|d| d.join("fractal-forge"))
+    }
+}
+
+impl Settings {
+    /// Where the settings file is.
+    pub fn path() -> Option<PathBuf> {
+        config_dir().map(|d| d.join(FILE_NAME))
+    }
+
+    /// Reads the settings; a missing or unreadable file gives the defaults.
+    pub fn load() -> Settings {
+        Self::path().map_or_else(Settings::default, |p| Self::load_from(&p))
+    }
+
+    /// Reads settings from `path`; a missing or unreadable file gives the defaults.
+    pub fn load_from(path: &Path) -> Settings {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+                log::warn!("{}: {e}; using default settings", path.display());
+                Settings::default()
+            }),
+            Err(_) => Settings::default(),
+        }
+    }
+
+    /// Writes the settings file.
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::path().ok_or("no config folder on this system")?;
+        self.save_to(&path)
+    }
+
+    /// Writes settings to `path`, creating its folder. The file is replaced
+    /// in one step, so a crash never leaves half a file.
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_tolerate_bad_files() {
+        let dir = std::env::temp_dir().join(format!("ff-settings-{}", std::process::id()));
+        let path = dir.join("nested").join(FILE_NAME);
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        let s = Settings {
+            library_folders: vec![PathBuf::from("/tmp/fractint")],
+            asked_for_fractint_folder: true,
+            last_par_file: Some(PathBuf::from("/tmp/my.par")),
+            last_image_dir: None,
+        };
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), s);
+        // Unknown keys are ignored and missing ones take defaults.
+        std::fs::write(&path, "asked_for_fractint_folder = true\nfuture_key = 3\n").unwrap();
+        let loaded = Settings::load_from(&path);
+        assert!(loaded.asked_for_fractint_folder);
+        assert!(loaded.library_folders.is_empty());
+        // A broken file gives the defaults.
+        std::fs::write(&path, "library_folders = [").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

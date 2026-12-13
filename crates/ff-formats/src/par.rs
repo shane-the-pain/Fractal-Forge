@@ -16,13 +16,17 @@
 //! argument is `key=value` (`key:=value` also works). Keys are case
 //! insensitive; values are kept as written. Values with several parts separate
 //! them with `/`, and an empty part means 0. This follows Fractint 20's command
-//! reader. `frm:` entries hold formulas; `lsys:` and `ifs:` entries are kept for
-//! later milestones.
+//! reader. `frm:`, `lsys:` and `ifs:` entries are embedded definitions: they are
+//! kept as written, and `frm:` entries are also compiled as formulas.
+//!
+//! Writing ([`ParEntry::to_text`], [`ParFile::to_text`]) follows Fractint's own
+//! layout: the name and first comment on one line, arguments wrapped to
+//! [`LINE_WIDTH`] columns, long values split with a `\` at the end of a line.
 
 use ff_core::coloring::{InsideMode, OutsideMode};
 use ff_core::ir::BailoutTest;
 use ff_core::{Complex, Location};
-use ff_formula::source::{self, Entry};
+use ff_formula::source;
 use ff_formula::{FrmFile, Pos};
 
 /// One `key=value` argument.
@@ -64,6 +68,64 @@ impl std::fmt::Display for ParWarning {
     }
 }
 
+/// What an embedded definition holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EmbeddedKind {
+    /// `frm:Name { ... }`, a formula.
+    Formula,
+    /// `lsys:Name { ... }`, an L-system.
+    LSystem,
+    /// `ifs:Name { ... }`, an iterated function system.
+    Ifs,
+}
+
+impl EmbeddedKind {
+    /// The prefix that marks it in a `.par` file.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            EmbeddedKind::Formula => "frm:",
+            EmbeddedKind::LSystem => "lsys:",
+            EmbeddedKind::Ifs => "ifs:",
+        }
+    }
+
+    fn from_prefix(prefix: &str) -> Option<Self> {
+        match prefix {
+            "frm:" => Some(EmbeddedKind::Formula),
+            "lsys:" => Some(EmbeddedKind::LSystem),
+            "ifs:" => Some(EmbeddedKind::Ifs),
+            _ => None,
+        }
+    }
+}
+
+/// A definition embedded in a `.par` file, kept exactly as written so that
+/// saving the file writes it back unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Embedded {
+    /// What it defines.
+    pub kind: EmbeddedKind,
+    /// The name without the prefix.
+    pub name: String,
+    /// The definition as written, from the name (without the prefix) to the
+    /// closing `}`: the text a `.frm`, `.l` or `.ifs` file would hold.
+    pub text: String,
+    /// Where the prefixed name starts.
+    pub pos: Pos,
+}
+
+impl Embedded {
+    /// The prefixed name, as the file writes it (`frm:Ring`).
+    pub fn to_text_name(&self) -> String {
+        format!("{}{}", self.kind.prefix(), self.name)
+    }
+
+    /// The definition as a `.par` file holds it, prefix included.
+    pub fn to_text(&self) -> String {
+        format!("{}{}", self.kind.prefix(), self.text)
+    }
+}
+
 /// A `.par` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParFile {
@@ -71,10 +133,10 @@ pub struct ParFile {
     pub file_name: Option<String>,
     /// Parameter entries in file order.
     pub entries: Vec<ParEntry>,
-    /// Embedded `frm:` formulas, named without the prefix.
+    /// Embedded `frm:` formulas, named without the prefix, ready to compile.
     pub formulas: FrmFile,
-    /// Other embedded entries (`lsys:`, `ifs:`), not used yet.
-    pub other: Vec<Entry>,
+    /// Every embedded definition (`frm:`, `lsys:`, `ifs:`) in file order, as written.
+    pub embedded: Vec<Embedded>,
 }
 
 impl ParFile {
@@ -82,10 +144,9 @@ impl ParFile {
     /// warnings when an entry's settings are read with [`ParEntry::view`].
     pub fn parse(file_name: Option<&str>, text: &str) -> Self {
         let mut entries = Vec::new();
-        let mut other = Vec::new();
+        let mut embedded = Vec::new();
         for e in source::scan_entries(text) {
             match e.split_prefix() {
-                (Some("frm:"), _) => {}
                 (None | Some("par:"), name) => entries.push(
                     ParEntry {
                         name: name.to_string(),
@@ -95,14 +156,23 @@ impl ParFile {
                     }
                     .with_body(&text[e.body.clone()], e.body_pos),
                 ),
-                _ => other.push(e),
+                (Some(prefix), name) => {
+                    if let Some(kind) = EmbeddedKind::from_prefix(prefix) {
+                        embedded.push(Embedded {
+                            kind,
+                            name: name.to_string(),
+                            text: text[e.span.start + prefix.len()..e.span.end].to_string(),
+                            pos: e.pos,
+                        });
+                    }
+                }
             }
         }
         Self {
             file_name: file_name.map(str::to_string),
             entries,
             formulas: FrmFile::parse_embedded(file_name, text),
-            other,
+            embedded,
         }
     }
 
@@ -112,6 +182,72 @@ impl ParFile {
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
     }
+
+    /// Finds an embedded definition by kind and name, ignoring case.
+    pub fn find_embedded(&self, kind: EmbeddedKind, name: &str) -> Option<&Embedded> {
+        self.embedded
+            .iter()
+            .find(|e| e.kind == kind && e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The whole file in `.par` syntax: every parameter entry, then every
+    /// embedded definition as written, separated by blank lines.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for e in &self.entries {
+            out.push_str(&e.to_text());
+            out.push('\n');
+        }
+        for e in &self.embedded {
+            out.push_str(&e.to_text());
+            out.push_str("\n\n");
+        }
+        out
+    }
+}
+
+/// Lines written by [`ParEntry::to_text`] are at most this many characters.
+pub const LINE_WIDTH: usize = 72;
+
+/// Fractint pads entry names to this width so the braces line up.
+const NAME_WIDTH: usize = 18;
+
+/// Makes `name` usable as an entry name: control characters, white space
+/// and `([{;` would end the name early, so they become `_`. Names read from a
+/// file never contain them, so those come back unchanged.
+pub fn clean_entry_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c <= ' ' || "([{;".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("comment") {
+        "Untitled".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Makes `value` safe to write as an argument key or value: control
+/// characters, white space, `;`, `{` and `}` would end it early, so they
+/// become `_`. Values read from a file never contain them.
+pub fn clean_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c <= ' ' || ";{}".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 impl ParEntry {
@@ -185,6 +321,55 @@ impl ParEntry {
         self
     }
 
+    /// The entry in Fractint's layout. Comments become `;` lines, the
+    /// arguments are wrapped to [`LINE_WIDTH`] columns, and a value too long
+    /// for one line continues on the next after a `\`. Reading the text back
+    /// gives the same name, comments and arguments.
+    pub fn to_text(&self) -> String {
+        let mut name = clean_entry_name(&self.name);
+        // A name that starts like `frm:` would read as an embedded definition;
+        // `par:` in front keeps it a parameter entry (the reader drops it).
+        let prefixed = ["frm:", "par:", "ifs:", "lsys:"].iter().any(|p| {
+            name.get(..p.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        });
+        if prefixed {
+            name.insert_str(0, "par:");
+        }
+        let mut out = format!("{name:<NAME_WIDTH$} {{");
+        // Later comment lines line up with the first one's `;`.
+        let indent = " ".repeat(out.chars().count());
+        for (i, c) in self.comments.iter().enumerate() {
+            let c: String = c.chars().filter(|&c| c != '\n').collect();
+            if i > 0 {
+                out.push('\n');
+                out.push_str(&indent);
+            }
+            out.push_str(" ; ");
+            out.push_str(c.trim());
+        }
+        out.push('\n');
+        let args: Vec<String> = self
+            .args
+            .iter()
+            .map(|a| {
+                let key = clean_value(&a.key);
+                let value = clean_value(&a.value);
+                if key.is_empty() || (key.ends_with(':') && !value.is_empty()) {
+                    // `key:=value` reads back as `key` and `value` exactly.
+                    format!("{key}:={value}")
+                } else if value.is_empty() {
+                    key
+                } else {
+                    format!("{key}={value}")
+                }
+            })
+            .collect();
+        out.push_str(&wrap_args(&args));
+        out.push_str("  }\n");
+        out
+    }
+
     /// The last value given for `key` (case insensitive), as later arguments
     /// override earlier ones.
     pub fn get(&self, key: &str) -> Option<&ParArg> {
@@ -203,6 +388,57 @@ impl ParEntry {
         }
         v
     }
+}
+
+/// Lays out arguments two spaces in, filling lines up to [`LINE_WIDTH`]. An
+/// argument that does not fit on a line of its own is split with `\` at the
+/// end of each line; the reader joins the pieces and skips the indent.
+fn wrap_args(args: &[String]) -> String {
+    const INDENT: &str = "  ";
+    let room = LINE_WIDTH - INDENT.len();
+    let mut out = String::new();
+    let mut line = String::new();
+    let flush = |line: &mut String, out: &mut String| {
+        if !line.is_empty() {
+            out.push_str(INDENT);
+            // A value ending in `\` would read as a continuation: keep a space after it.
+            out.push_str(line);
+            if line.ends_with('\\') {
+                out.push(' ');
+            }
+            out.push('\n');
+            line.clear();
+        }
+    };
+    for arg in args {
+        let len = arg.chars().count();
+        let sep = usize::from(!line.is_empty());
+        if line.chars().count() + sep + len <= room {
+            if sep == 1 {
+                line.push(' ');
+            }
+            line.push_str(arg);
+            continue;
+        }
+        flush(&mut line, &mut out);
+        if len <= room {
+            line.push_str(arg);
+            continue;
+        }
+        // Too long for any line: split it, one `\` per line.
+        let chars: Vec<char> = arg.chars().collect();
+        let mut rest = &chars[..];
+        while rest.len() > room {
+            let (head, tail) = rest.split_at(room - 1);
+            out.push_str(INDENT);
+            out.extend(head.iter());
+            out.push_str("\\\n");
+            rest = tail;
+        }
+        line.extend(rest.iter());
+    }
+    flush(&mut line, &mut out);
+    out
 }
 
 fn split_arg(text: &str, pos: Pos) -> ParArg {
@@ -279,9 +515,36 @@ pub struct ParView {
     pub proximity: Option<f64>,
     /// `cyclerange=lo/hi`.
     pub cycle_range: Option<[u32; 2]>,
+    /// Arguments Fractal Forge does not use (yet), in file order. Saving
+    /// writes them back unchanged.
+    pub kept: Vec<ParArg>,
+    /// For each setting above, the last argument that set it, as written.
+    /// Saving writes a setting that has not changed exactly as it was, extra
+    /// digits and all.
+    pub raw: Vec<ParArg>,
     /// Values that could not be read.
     pub warnings: Vec<ParWarning>,
 }
+
+/// The keys [`ParView`] reads into its own fields; every other key is kept.
+pub const MODELED_KEYS: [&str; 16] = [
+    "reset",
+    "type",
+    "center-mag",
+    "corners",
+    "params",
+    "function",
+    "formulafile",
+    "formulaname",
+    "maxiter",
+    "bailout",
+    "bailoutest",
+    "inside",
+    "outside",
+    "colors",
+    "proximity",
+    "cyclerange",
+];
 
 impl ParView {
     fn warn(&mut self, arg: &ParArg, message: impl Into<String>) {
@@ -292,6 +555,19 @@ impl ParView {
     }
 
     fn apply(&mut self, arg: &ParArg) {
+        if !MODELED_KEYS.contains(&arg.key.as_str()) {
+            self.kept.push(arg.clone());
+            return;
+        }
+        let warnings = self.warnings.len();
+        self.read(arg);
+        if self.warnings.len() == warnings {
+            self.raw.retain(|r| r.key != arg.key);
+            self.raw.push(arg.clone());
+        }
+    }
+
+    fn read(&mut self, arg: &ParArg) {
         let value = arg.value.as_str();
         match arg.key.as_str() {
             "reset" => self.reset = Some(value.to_string()),
@@ -375,10 +651,189 @@ impl ParView {
                 }
                 _ => self.warn(arg, "needs lo/hi, each 0 to 255"),
             },
-            // Everything else stays in ParEntry::args for later milestones.
             _ => {}
         }
     }
+
+    /// The raw argument for `key` if reading it alone gives the same value
+    /// this view holds for that setting.
+    fn unchanged_raw(&self, key: &str) -> Option<&ParArg> {
+        let raw = self.raw.iter().find(|r| r.key == key)?;
+        let mut probe = ParView::default();
+        probe.read(raw);
+        let same = match key {
+            "reset" => probe.reset == self.reset,
+            "type" => probe.fractal_type == self.fractal_type,
+            "center-mag" | "corners" => probe.location == self.location,
+            "params" => probe.params == self.params,
+            "function" => probe.functions == self.functions,
+            "formulafile" => probe.formula_file == self.formula_file,
+            "formulaname" => probe.formula_name == self.formula_name,
+            "maxiter" => probe.max_iter == self.max_iter,
+            "bailout" => probe.bailout == self.bailout,
+            "bailoutest" => probe.bailout_test == self.bailout_test,
+            "inside" => probe.inside == self.inside,
+            "outside" => probe.outside == self.outside,
+            "colors" => probe.colors == self.colors,
+            "proximity" => probe.proximity == self.proximity,
+            "cyclerange" => probe.cycle_range == self.cycle_range,
+            _ => false,
+        };
+        same.then_some(raw)
+    }
+
+    /// The arguments that write this view, in the order Fractint writes them:
+    /// reset and type, the formula, location, parameters, limits, coloring,
+    /// the kept arguments, and the colors last. A setting that still has the
+    /// value its raw argument gives is written exactly as it was read.
+    pub fn to_args(&self) -> Vec<ParArg> {
+        let mut out = Vec::new();
+        let mut push = |key: &str, value: String| {
+            out.push(ParArg {
+                key: key.to_string(),
+                value,
+                pos: Pos::default(),
+            })
+        };
+        let pick = |key: &str, fresh: String| -> String {
+            match self.unchanged_raw(key) {
+                Some(raw) => raw.value.clone(),
+                None => fresh,
+            }
+        };
+        if let Some(r) = &self.reset {
+            push("reset", pick("reset", r.clone()));
+        }
+        if let Some(t) = &self.fractal_type {
+            push("type", pick("type", t.clone()));
+        }
+        if let Some(f) = &self.formula_file {
+            push("formulafile", pick("formulafile", f.clone()));
+        }
+        if let Some(n) = &self.formula_name {
+            push("formulaname", pick("formulaname", n.clone()));
+        }
+        if !self.functions.is_empty() {
+            push("function", pick("function", self.functions.join("/")));
+        }
+        match &self.location {
+            Some(loc @ Location::CenterMag { .. }) => {
+                push("center-mag", pick("center-mag", location_value(loc)))
+            }
+            Some(loc @ Location::Corners { .. }) => {
+                push("corners", pick("corners", location_value(loc)))
+            }
+            None => {}
+        }
+        if let Some(p) = &self.params {
+            push("params", pick("params", params_value(p)));
+        }
+        if let Some(m) = self.max_iter {
+            push("maxiter", pick("maxiter", m.to_string()));
+        }
+        if let Some(b) = self.bailout {
+            push("bailout", pick("bailout", number_text(b)));
+        }
+        if let Some(t) = self.bailout_test {
+            push("bailoutest", pick("bailoutest", t.name().to_string()));
+        }
+        if let Some(i) = self.inside {
+            push("inside", pick("inside", i.par_value()));
+        }
+        if let Some(o) = self.outside {
+            push("outside", pick("outside", o.par_value()));
+        }
+        if let Some(p) = self.proximity {
+            push("proximity", pick("proximity", number_text(p)));
+        }
+        for k in &self.kept {
+            push(&k.key, k.value.clone());
+        }
+        if let Some([lo, hi]) = self.cycle_range {
+            push("cyclerange", pick("cyclerange", format!("{lo}/{hi}")));
+        }
+        if let Some(c) = &self.colors {
+            push("colors", pick("colors", c.clone()));
+        }
+        out
+    }
+
+    /// The settings alone: no warnings, no raw text, no positions. Two views
+    /// that set the same things compare equal once normalized.
+    pub fn normalized(&self) -> ParView {
+        let mut v = self.clone();
+        v.warnings.clear();
+        v.raw.clear();
+        for k in &mut v.kept {
+            k.pos = Pos::default();
+        }
+        v
+    }
+}
+
+/// A number as `.par` files write it: the shortest text that reads back as
+/// exactly the same `f64`, in plain notation for everyday magnitudes and with
+/// an exponent for tiny and huge ones (Fractint reads both).
+pub fn number_text(v: f64) -> String {
+    let a = v.abs();
+    if a == 0.0 {
+        "0".to_string()
+    } else if (1e-5..1e16).contains(&a) {
+        format!("{v}")
+    } else {
+        format!("{v:e}")
+    }
+}
+
+/// `x/y/mag[/xmag[/rotation[/skew]]]` or `xmin/xmax/ymin/ymax[/x3/y3]`.
+pub fn location_value(loc: &Location) -> String {
+    let parts: Vec<f64> = match *loc {
+        Location::CenterMag {
+            center,
+            mag,
+            xmag,
+            rotation,
+            skew,
+        } => {
+            let mut p = vec![center.re, center.im, mag, xmag, rotation, skew];
+            let keep = if skew != 0.0 {
+                6
+            } else if rotation != 0.0 {
+                5
+            } else if xmag != 1.0 {
+                4
+            } else {
+                3
+            };
+            p.truncate(keep);
+            p
+        }
+        Location::Corners { corners, third } => {
+            let mut p = corners.to_vec();
+            if let Some(t) = third {
+                p.extend(t);
+            }
+            p
+        }
+    };
+    parts
+        .iter()
+        .map(|&v| number_text(v))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `params=` values: trailing pairs of zeros dropped, at least one pair kept.
+pub fn params_value(p: &[f64; 10]) -> String {
+    let mut n = 10;
+    while n > 2 && p[n - 1] == 0.0 && p[n - 2] == 0.0 {
+        n -= 2;
+    }
+    p[..n]
+        .iter()
+        .map(|&v| number_text(v))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]
@@ -468,6 +923,15 @@ Rotated {
         assert_eq!(v.max_iter, None);
         assert_eq!(v.location, None);
         assert!(v.warnings[0].to_string().starts_with("1:7: `maxiter`"));
+    }
+
+    #[test]
+    fn names_that_look_like_prefixes_stay_entries() {
+        let f = ParFile::parse(None, "par:frm:Odd { type=mandel }");
+        assert_eq!(f.entries[0].name, "frm:Odd");
+        let text = f.entries[0].to_text();
+        assert!(text.starts_with("par:frm:Odd"), "{text}");
+        assert_eq!(ParFile::parse(None, &text).entries[0].name, "frm:Odd");
     }
 
     #[test]

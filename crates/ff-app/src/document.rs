@@ -2,11 +2,14 @@
 
 //! The document: everything that defines the image, independent of the GUI.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ff_color::{ColorSettings, Gradient, Palette};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
 use ff_core::{Location, View, Viewport, DEFAULT_MAX_ITER};
+use ff_formats::save::{self, SaveState};
+use ff_formats::{ParEntry, ParView};
 use ff_formula::builtins::{self, BuiltinType};
 use ff_render::FormulaParams;
 
@@ -21,6 +24,8 @@ pub enum Source {
         program: Arc<Program>,
         /// The file it came from, for display.
         file: String,
+        /// Its definition as written, saved next to `.par` entries that use it.
+        definition: Arc<str>,
     },
 }
 
@@ -32,10 +37,12 @@ impl PartialEq for Source {
                 Source::Formula {
                     program: a,
                     file: fa,
+                    ..
                 },
                 Source::Formula {
                     program: b,
                     file: fb,
+                    ..
                 },
             ) => Arc::ptr_eq(a, b) && fa == fb,
             _ => false,
@@ -65,6 +72,29 @@ pub struct Document {
     pub source: Source,
     /// Parameters as the user set them (the type's rules apply on top).
     pub params: ProgramParams,
+    /// The `.map` file the palette came from and the colors it gave, while
+    /// the palette is that file's (saving then writes `colors=@name`).
+    pub palette_map: Option<(String, Palette)>,
+    /// A loaded `center-mag`'s x magnification factor, rotation and skew.
+    /// The canvas does not show them yet, but saving keeps them.
+    pub frame_terms: [f64; 3],
+    /// The `.par` entry the image was loaded from, so saving updates it.
+    pub origin: Option<Origin>,
+}
+
+/// The `.par` entry an image was loaded from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    /// The entry name.
+    pub name: String,
+    /// Its comments.
+    pub comments: Vec<String>,
+    /// The file it is in.
+    pub file: Option<PathBuf>,
+    /// Its settings as read (with the arguments Fractal Forge does not use).
+    pub view: ParView,
+    /// The image as loaded, to tell which settings changed since.
+    pub loaded: SaveState,
 }
 
 /// Entries a gradient is baked into by default.
@@ -83,9 +113,15 @@ impl Default for Document {
             gradient: Some(Gradient::forge()),
             source: Source::Builtin(mandel),
             params: mandel.default_params(),
+            palette_map: None,
+            frame_terms: PLAIN_TERMS,
+            origin: None,
         }
     }
 }
+
+/// `frame_terms` of a plain view: no stretch, rotation or skew.
+pub const PLAIN_TERMS: [f64; 3] = [1.0, 0.0, 0.0];
 
 impl Document {
     /// The iteration limit actually used.
@@ -109,7 +145,7 @@ impl Document {
     pub fn title(&self) -> String {
         match &self.source {
             Source::Builtin(t) => t.title.to_string(),
-            Source::Formula { program, file } => format!("{} ({file})", program.name),
+            Source::Formula { program, file, .. } => format!("{} ({file})", program.name),
         }
     }
 
@@ -145,13 +181,122 @@ impl Document {
         self.palette = Palette::from_gradient(&gradient, entries);
         self.gradient = Some(gradient);
         self.palette_name = name.to_string();
+        self.palette_map = None;
     }
 
-    /// Uses a fixed list of colors (a `.map` file, an edited palette) as the palette.
+    /// Uses a fixed list of colors (an edited or generated palette) as the palette.
     pub fn set_palette(&mut self, name: &str, palette: Palette) {
         self.palette = palette;
         self.gradient = None;
         self.palette_name = name.to_string();
+        self.palette_map = None;
+    }
+
+    /// Uses the colors of the `.map` file `name` as the palette.
+    pub fn set_map_palette(&mut self, name: &str, palette: Palette) {
+        self.set_palette(name, palette.clone());
+        self.palette_map = Some((name.to_string(), palette));
+    }
+
+    /// The location, with the stretch, rotation and skew of a loaded entry.
+    pub fn location(&self) -> Location {
+        let [xmag, rotation, skew] = self.frame_terms;
+        Location::CenterMag {
+            center: self.view.center,
+            mag: self.view.mag,
+            xmag,
+            rotation,
+            skew,
+        }
+    }
+
+    /// The image in the terms a `.par` entry can say.
+    pub fn save_state(&self) -> SaveState {
+        let (fractal_type, formula_name, formula_file) = match &self.source {
+            Source::Builtin(t) => (t.name.to_string(), None, None),
+            Source::Formula { program, file, .. } => (
+                "formula".to_string(),
+                Some(program.name.clone()),
+                file.to_ascii_lowercase()
+                    .ends_with(".frm")
+                    .then(|| file.clone()),
+            ),
+        };
+        let colors = match &self.palette_map {
+            Some((name, p)) if *p == self.palette => format!("@{name}"),
+            // Fractint palettes hold 256 colors.
+            _ => ff_formats::colors::encode_inline(self.palette.resized(256).colors()),
+        };
+        SaveState {
+            fractal_type,
+            formula_name,
+            formula_file,
+            functions: save::function_names(&self.params, self.fn_count()),
+            params: save::params_array(&self.params),
+            location: self.location(),
+            max_iter: self.max_iter(),
+            bailout: self.params.bailout,
+            bailout_test: self.params.bailout_test,
+            inside: self.colors.inside,
+            outside: self.colors.outside,
+            // The shortest decimal that gives the same f32, so 0.01 stays 0.01.
+            proximity: self
+                .colors
+                .proximity
+                .to_string()
+                .parse()
+                .unwrap_or(save::DEFAULT_PROXIMITY),
+            cycle_range: self.colors.cycle_range,
+            colors: Some(colors),
+        }
+    }
+
+    /// The `.par` entry for this image, named `name`, and the formula it uses
+    /// (name and definition) to save next to it. An image loaded from an
+    /// entry keeps that entry's unchanged settings and extra arguments.
+    pub fn par_entry(
+        &self,
+        name: &str,
+        comments: &[String],
+    ) -> (ParEntry, Option<(String, String)>) {
+        let now = self.save_state();
+        let view = match &self.origin {
+            Some(o) => o.view.updated(&o.loaded, &now),
+            None => now.to_view(),
+        };
+        let entry = save::entry_for(name, comments, &view);
+        let formula = match &self.source {
+            Source::Formula {
+                program,
+                definition,
+                ..
+            } if !definition.trim().is_empty() => {
+                Some((program.name.clone(), definition.to_string()))
+            }
+            _ => None,
+        };
+        (entry, formula)
+    }
+
+    /// The `.par` text for this image: the entry, then its formula as an
+    /// embedded `frm:` definition. PNG files carry this text.
+    pub fn par_text(&self, name: &str, comments: &[String]) -> String {
+        let (entry, formula) = self.par_entry(name, comments);
+        save::entry_text(&entry, formula.as_ref().map(|(_, d)| d.as_str()))
+    }
+
+    /// A name for saving: the entry it came from, or one made from the type.
+    pub fn suggested_name(&self) -> String {
+        match &self.origin {
+            Some(o) => o.name.clone(),
+            None => {
+                let base = match &self.source {
+                    Source::Builtin(t) => t.name.to_string(),
+                    Source::Formula { program, .. } => program.name.clone(),
+                };
+                ff_formats::par::clean_entry_name(&format!("{base}_view"))
+            }
+        }
     }
 
     /// Everything the iterate pass needs for a canvas of `size` pixels.
@@ -173,6 +318,8 @@ impl Document {
 
     /// Switches to a built-in type with its default parameters and view.
     pub fn set_builtin(&mut self, t: &'static BuiltinType) {
+        self.origin = None;
+        self.frame_terms = PLAIN_TERMS;
         self.source = Source::Builtin(t);
         self.params = t.default_params();
         self.params.max_iter = self.base_max_iter;
@@ -184,8 +331,14 @@ impl Document {
     }
 
     /// Switches to a formula with default parameters at Fractint's formula view.
-    pub fn set_formula(&mut self, program: Arc<Program>, file: String) {
-        self.source = Source::Formula { program, file };
+    pub fn set_formula(&mut self, program: Arc<Program>, file: String, definition: &str) {
+        self.origin = None;
+        self.frame_terms = PLAIN_TERMS;
+        self.source = Source::Formula {
+            program,
+            file,
+            definition: definition.into(),
+        };
         self.params = ProgramParams::default();
         self.view = Location::Corners {
             corners: ff_formats::resolve::FORMULA_CORNERS,
@@ -194,17 +347,29 @@ impl Document {
         .view();
     }
 
-    /// Applies a resolved `.par` entry.
+    /// Applies a resolved `.par` entry. The caller records where it came
+    /// from in [`Self::origin`] (see [`Self::loaded_from`]).
     pub fn apply_resolved(&mut self, r: &ff_formats::Resolved) {
+        self.origin = None;
         self.source = match r.builtin {
             Some(t) => Source::Builtin(t),
             None => Source::Formula {
                 program: Arc::clone(&r.program),
                 file: r.formula_file.clone().unwrap_or_default(),
+                definition: r.formula_source.as_deref().unwrap_or_default().into(),
             },
         };
         self.params = r.params.clone();
         self.view = r.location.view();
+        self.frame_terms = match r.location {
+            Location::CenterMag {
+                xmag,
+                rotation,
+                skew,
+                ..
+            } => [xmag, rotation, skew],
+            Location::Corners { .. } => PLAIN_TERMS,
+        };
         self.base_max_iter = r.params.max_iter;
         self.auto_max_iter = false;
         // A .par entry looks as it did in Fractint: classic coloring, its
@@ -221,10 +386,22 @@ impl Document {
         colors.inside_color = self.colors.inside_color;
         self.colors = colors;
         match (&c.palette, &c.map_name) {
-            (Some(p), Some(name)) => self.set_palette(name, Palette::new(p.clone())),
+            (Some(p), Some(name)) => self.set_map_palette(name, Palette::new(p.clone())),
             (Some(p), None) => self.set_palette("inline colors", Palette::new(p.clone())),
             (None, _) => self.set_palette("Fractint VGA", Palette::vga()),
         }
+    }
+
+    /// Records that the image now shown was loaded from `entry` of `file`
+    /// (after [`Self::apply_resolved`]), so saving updates that entry.
+    pub fn loaded_from(&mut self, entry: &ParEntry, view: &ParView, file: Option<PathBuf>) {
+        self.origin = Some(Origin {
+            name: entry.name.clone(),
+            comments: entry.comments.clone(),
+            file,
+            view: view.clone(),
+            loaded: self.save_state(),
+        });
     }
 
     /// The type to switch to with the Mandelbrot/Julia toggle, if any.
@@ -245,6 +422,7 @@ impl Document {
         };
         let fns = self.params.fns;
         let point = self.view.center;
+        self.frame_terms = PLAIN_TERMS;
         if current.mandel_form {
             let mut params = other.default_params();
             params.p[0] = point;
@@ -458,6 +636,34 @@ mod tests {
         d.apply_resolved(&b);
         assert_eq!(d.palette, Palette::vga());
         assert_eq!(d.palette_name, "Fractint VGA");
+    }
+
+    #[test]
+    fn saving_keeps_rotation_when_the_view_moves() {
+        let par = ff_formats::ParFile::parse(
+            Some("t.par"),
+            "R { type=mandel center-mag=-0.5/0.1/2/1.25/30/-5 maxiter=99 }",
+        );
+        let e = par.find("R").unwrap();
+        let view = e.view();
+        let r = ff_formats::resolve(&view, &par.formulas, &mut |_| Err("none".into())).unwrap();
+        let mut d = Document::default();
+        d.apply_resolved(&r);
+        d.loaded_from(e, &view, None);
+        // Unchanged: written as it was read.
+        let (entry, _) = d.par_entry("R", &[]);
+        assert_eq!(
+            entry.get("center-mag").unwrap().value,
+            "-0.5/0.1/2/1.25/30/-5"
+        );
+        // Zoomed: the new centre and magnification, the same frame terms.
+        d.view.mag = 4.0;
+        let (entry, _) = d.par_entry("R", &[]);
+        assert_eq!(
+            entry.get("center-mag").unwrap().value,
+            "-0.5/0.1/4/1.25/30/-5"
+        );
+        assert_eq!(entry.get("maxiter").unwrap().value, "99");
     }
 
     #[test]

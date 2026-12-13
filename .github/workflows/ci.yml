@@ -104,6 +104,15 @@ jobs:
             ./target/release/ff-cli render crates/ff-cli/tests/fixtures/m2.par "$entry" \
               --backend ${{ matrix.backend }} --width 960 --height 720 -o "out/$entry-${{ matrix.backend }}.png"
           done
+      - name: PNG parameters round trip (M3)
+        run: |
+          ./target/release/ff-cli render crates/ff-cli/tests/fixtures/m3.par RotatedJulia \
+            --backend ${{ matrix.backend }} --width 480 --height 360 -o out/png-params.png
+          ./target/release/ff-cli par-from-png out/png-params.png
+          ./target/release/ff-cli render out/png-params.png \
+            --backend ${{ matrix.backend }} --width 480 --height 360 -o out/png-params-again.png
+          ./target/release/ff-cli compare out/png-params.png out/png-params-again.png --min-ssim 0.9999
+          ./target/release/ff-cli check-par crates/ff-cli/tests/fixtures/*.par
       - name: Benchmark 1920x1080 default view
         run: |
           {
@@ -131,24 +140,25 @@ jobs:
           if-no-files-found: error
 
   frm-corpus:
-    name: .frm corpus (M1, 500+ public formulas)
+    name: Fractint corpus (M1 .frm, M3 .par)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # The formula files belong to their authors, so they are fetched here and
-      # never committed: Ubuntu's xfractint package ships Fractint's formula
-      # collection (apt checks the archive signature).
-      - name: Fetch the formula files from Ubuntu's xfractint package
+      # The formula and parameter files belong to their authors, so they are
+      # fetched here and never committed: Ubuntu's xfractint package ships
+      # Fractint's collections (apt checks the archive signature).
+      - name: Fetch the Fractint files from Ubuntu's xfractint package
         run: |
           mkdir -p "$RUNNER_TEMP/corpus"
           cd "$RUNNER_TEMP/corpus"
           sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
           apt-get download xfractint
           sha256sum xfractint_*.deb
           dpkg-deb -x xfractint_*.deb pkg
-          ls pkg/usr/share/xfractint/formulas
+          ls pkg/usr/share/xfractint/formulas pkg/usr/share/xfractint/pars
       - name: Parse and compile every formula
         env:
           FF_FRM_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/formulas
@@ -160,6 +170,39 @@ jobs:
             echo
             grep -E "entries, .* compiled" corpus.log
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Round-trip every .par entry (M3)
+        env:
+          FF_PAR_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/pars
+          FF_FRM_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/formulas
+          FF_REQUIRE_CORPUS: "1"
+        run: |
+          cargo test -p ff-formats --test round_trip -- --nocapture 2>&1 | tee par.log
+          {
+            echo "### .par corpus round trip"
+            echo
+            grep -E "par files: " par.log
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Render 50 .par entries and check them against the CPU reference (M3)
+        env:
+          FF_PAR_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/pars
+          FF_FRM_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/formulas
+          FF_CORPUS_OUT: corpus-renders
+          FF_REQUIRE_CORPUS: "1"
+          FF_REQUIRE_GPU: "1"
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo test --release -p ff-cli --test corpus_render -- --nocapture 2>&1 | tee render.log
+          {
+            echo "### .par corpus renders"
+            echo
+            grep -E "^corpus: " render.log
+          } >> "$GITHUB_STEP_SUMMARY"
+      # For comparing with Iterated Dynamics by hand; each PNG holds its parameters.
+      - uses: actions/upload-artifact@v6
+        with:
+          name: corpus-renders
+          path: corpus-renders/
+          if-no-files-found: error
 
   fuzz:
     name: Fuzz the file readers (3 x 60 s)

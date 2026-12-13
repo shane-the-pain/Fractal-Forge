@@ -6,19 +6,25 @@
 //! L-systems, `.ifs` IFS definitions, the Fractint GIF info block, and Fractal
 //! Forge's PNG metadata. Readers are lenient (warn and continue), writers strict.
 //!
-//! * [`par`]: the `.par` reader, and [`resolve`]: from a `.par` entry to
-//!   something the renderer can run; [`disk`] loads both from disk.
+//! * [`par`]: `.par` files, read and written, with their embedded `frm:`,
+//!   `lsys:` and `ifs:` definitions; [`resolve`]: from a `.par` entry to
+//!   something the renderer can run; [`save`]: from an image back to a `.par`
+//!   entry; [`disk`] loads files and indexes folders.
 //! * [`map`]: `.map` palettes, read and written.
 //! * [`colors`]: Fractint's inline `colors=` encoding.
+//! * [`png_meta`]: parameters stored in PNG text chunks.
 //!
-//! `.par` writing and the other formats follow in later milestones (see SPEC.md).
+//! The `.l` and `.ifs` readers and the GIF info block follow in M6 (see SPEC.md).
 
 pub mod colors;
 pub mod disk;
 pub mod map;
 pub mod par;
+pub mod png_meta;
 pub mod resolve;
+pub mod save;
 
 pub use map::{MapFile, MapFill, MapWarning};
-pub use par::{ParArg, ParEntry, ParFile, ParView, ParWarning};
+pub use par::{Embedded, EmbeddedKind, ParArg, ParEntry, ParFile, ParView, ParWarning};
 pub use resolve::{resolve, resolve_builtin, ParColoring, ResolveError, Resolved};
+pub use save::SaveState;

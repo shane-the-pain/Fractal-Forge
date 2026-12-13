@@ -810,7 +810,7 @@ fn load_map(doc: &mut Document) -> Option<String> {
             let name = path
                 .file_name()
                 .map_or_else(|| "palette".into(), |n| n.to_string_lossy().into_owned());
-            doc.set_palette(&name, Palette::new(colors));
+            doc.set_map_palette(&name, Palette::new(colors));
             Some(if warnings.is_empty() {
                 format!("Loaded {name}")
             } else {

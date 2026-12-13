@@ -9,6 +9,8 @@ mod canvas;
 mod colors;
 mod document;
 mod library;
+mod saving;
+mod settings;
 mod theme;
 
 use std::path::PathBuf;
@@ -26,7 +28,7 @@ use ff_render::BackendChoice;
     about = "A GPU fractal explorer inspired by Fractint"
 )]
 struct Args {
-    /// A .par or .frm file to open.
+    /// A .par, .frm or .map file, or a PNG saved by Fractal Forge, to open.
     file: Option<PathBuf>,
     /// The entry in that file to show.
     entry: Option<String>,
