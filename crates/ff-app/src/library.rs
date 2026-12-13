@@ -1107,9 +1107,15 @@ fn file_ui(ui: &mut egui::Ui, file: &IndexedFile, id: (usize, usize), pick: &mut
 mod tests {
     use super::*;
 
-    fn temp(name: &str, text: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ff-app-lib-{}", std::process::id()));
+    /// A folder of the test's own: tests run in parallel, and each removes
+    /// its folder when it is done.
+    fn temp_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ff-app-lib-{}-{test}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn temp(dir: &Path, name: &str, text: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, text).unwrap();
         path
@@ -1117,15 +1123,19 @@ mod tests {
 
     #[test]
     fn l_and_ifs_files_open_and_their_entries_draw() {
+        let dir = temp_dir("drawn");
         let l = temp(
+            &dir,
             "plants.l",
             "Stick {\n Angle 4\n Axiom F\n F=F+F-F\n}\nBroken {\n Angle 4\n}\n",
         );
         let ifs = temp(
+            &dir,
             "shapes.ifs",
             "half {\n .5 0 0 .5 0 0 .5\n .5 0 0 .5 .5 .5 .5\n}\n",
         );
         let par = temp(
+            &dir,
             "drawn.par",
             "Plant { type=lsystem lfile=plants.l lname=stick params=3 }\n\
              Own { type=lsystem lname=Mine }\n\
@@ -1162,12 +1172,15 @@ mod tests {
         let t = ff_core::attractor::find("henon").unwrap();
         lib.apply(Pick::Attractor(t), &mut doc);
         assert_eq!(doc.drawn().map(Drawn::type_name), Some("henon"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn par_entries_find_formula_files_next_to_them() {
-        let frm = temp("mine.frm", "Good { z = pixel: z = z * z + p1, |z| <= 4 }\nBad { z = pixel: z = z +* 2, |z| < 4 }\n");
+        let dir = temp_dir("formulas");
+        let frm = temp(&dir, "mine.frm", "Good { z = pixel: z = z * z + p1, |z| <= 4 }\nBad { z = pixel: z = z +* 2, |z| < 4 }\n");
         let par = temp(
+            &dir,
             "views.par",
             "View { type=formula formulafile=mine.frm formulaname=Good params=0.3/0.5 maxiter=77 }\n\
              Broken { type=formula formulafile=mine.frm formulaname=Bad }\n",
@@ -1189,7 +1202,7 @@ mod tests {
         lib.open_and_apply(&frm, Some("bad"), &mut doc);
         assert!(matches!(lib.message, Some(Message::FormulaError { .. })));
         assert_eq!(lib.files.len(), 2);
-        std::fs::remove_dir_all(frm.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
