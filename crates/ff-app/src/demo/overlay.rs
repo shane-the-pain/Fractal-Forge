@@ -31,9 +31,6 @@ pub struct Stage<'a> {
 /// Width of a coach mark's text.
 const CARD_WIDTH: f32 = 320.0;
 
-/// Seconds each anchor of a list is pointed at, in turn.
-pub const ANCHOR_TURN: f64 = 3.5;
-
 fn layer(name: &str) -> LayerId {
     LayerId::new(Order::Foreground, Id::unique(("ff-demo", name)))
 }
@@ -330,157 +327,66 @@ fn captions(player: &Player, ctx: &egui::Context, canvas: Rect, values: &LiveVal
     }
 }
 
-/// Where a card of `size` goes beside `anchor` on `screen`, and the point
-/// its arrow touches. An anchor that fills much of the window (the canvas)
-/// gets the card inside it.
-/// Otherwise the card goes on the side facing the middle of the window, so
-/// it covers the canvas rather than the panel the user is asked to use:
-/// below the toolbar, above the status bar, beside the side panels.
-pub fn place(anchor: Option<Rect>, size: Vec2, screen: Rect) -> (Pos2, Option<Pos2>) {
-    const MARGIN: f32 = 12.0;
-    const GAP: f32 = 16.0;
-    let Some(a) = anchor else {
-        return (screen.center() - size / 2.0, None);
-    };
-    let clamp_x = |x: f32| {
-        x.clamp(
-            screen.left() + MARGIN,
-            (screen.right() - MARGIN - size.x).max(screen.left() + MARGIN),
-        )
-    };
-    let clamp_y = |y: f32| {
-        y.clamp(
-            screen.top() + MARGIN,
-            (screen.bottom() - MARGIN - size.y).max(screen.top() + MARGIN),
-        )
-    };
-    let large = a.width() > (size.x + 4.0 * GAP).max(screen.width() * 0.4)
-        && a.height() > (size.y + 4.0 * GAP).max(screen.height() * 0.4);
-    if large {
-        // Inside (the canvas), in the top-right corner.
-        let pos = Pos2::new(a.right() - size.x - 2.0 * GAP, a.top() + 2.0 * GAP);
-        return (Pos2::new(clamp_x(pos.x), clamp_y(pos.y)), None);
-    }
-    #[derive(Clone, Copy)]
-    enum Side {
-        Below,
-        Above,
-        Right,
-        Left,
-    }
-    use Side::*;
-    let order = if a.bottom() <= screen.top() + screen.height() * 0.12 {
-        [Below, Above, Right, Left]
-    } else if a.top() >= screen.bottom() - screen.height() * 0.08 {
-        [Above, Below, Right, Left]
-    } else if a.center().x > screen.left() + screen.width() * 2.0 / 3.0 {
-        [Left, Right, Below, Above]
-    } else if a.center().x < screen.left() + screen.width() / 3.0 {
-        [Right, Left, Below, Above]
-    } else {
-        [Below, Above, Right, Left]
-    };
-    for side in order {
-        match side {
-            Below if a.bottom() + GAP + size.y <= screen.bottom() - MARGIN => {
-                let pos = Pos2::new(clamp_x(a.center().x - size.x / 2.0), a.bottom() + GAP);
-                return (pos, Some(Pos2::new(a.center().x, a.bottom() + 2.0)));
-            }
-            Above if a.top() - GAP - size.y >= screen.top() + MARGIN => {
-                let pos = Pos2::new(clamp_x(a.center().x - size.x / 2.0), a.top() - GAP - size.y);
-                return (pos, Some(Pos2::new(a.center().x, a.top() - 2.0)));
-            }
-            Right if a.right() + GAP + size.x <= screen.right() - MARGIN => {
-                let pos = Pos2::new(a.right() + GAP, clamp_y(a.center().y - size.y / 2.0));
-                return (pos, Some(Pos2::new(a.right() + 2.0, a.center().y)));
-            }
-            Left if a.left() - GAP - size.x >= screen.left() + MARGIN => {
-                let pos = Pos2::new(
-                    a.left() - GAP - size.x,
-                    clamp_y(a.center().y - size.y / 2.0),
-                );
-                return (pos, Some(Pos2::new(a.left() - 2.0, a.center().y)));
-            }
-            _ => {}
-        }
-    }
-    (screen.center() - size / 2.0, None)
+/// Where a coach mark's card goes: in the bottom-right corner of the
+/// canvas (of the window when the canvas is too small for it), whatever the
+/// step points at, so the card stays in one place while the user reads it.
+/// Returns the corner the card's bottom-right corner sits at.
+pub fn corner(canvas: Option<Rect>, size: Vec2, screen: Rect) -> Pos2 {
+    const MARGIN: f32 = 16.0;
+    let fits = |r: &Rect| r.width() >= size.x + 2.0 * MARGIN && r.height() >= size.y + 2.0 * MARGIN;
+    let area = canvas.filter(fits).unwrap_or(screen);
+    let p = area.right_bottom() - Vec2::splat(MARGIN);
+    // On screen whatever happens.
+    Pos2::new(
+        p.x.clamp(screen.left() + size.x.min(screen.width()), screen.right()),
+        p.y.clamp(screen.top() + size.y.min(screen.height()), screen.bottom()),
+    )
 }
 
-/// The triangle from a card's edge to `tip`.
-fn arrow(card: Rect, tip: Pos2) -> [Pos2; 3] {
-    const HALF: f32 = 9.0;
-    if tip.y <= card.top() {
-        let x = tip.x.clamp(card.left() + 18.0, card.right() - 18.0);
-        [
-            Pos2::new(x - HALF, card.top() + 1.0),
-            Pos2::new(x + HALF, card.top() + 1.0),
-            tip,
-        ]
-    } else if tip.y >= card.bottom() {
-        let x = tip.x.clamp(card.left() + 18.0, card.right() - 18.0);
-        [
-            Pos2::new(x - HALF, card.bottom() - 1.0),
-            Pos2::new(x + HALF, card.bottom() - 1.0),
-            tip,
-        ]
-    } else if tip.x <= card.left() {
-        let y = tip.y.clamp(card.top() + 18.0, card.bottom() - 18.0);
-        [
-            Pos2::new(card.left() + 1.0, y - HALF),
-            Pos2::new(card.left() + 1.0, y + HALF),
-            tip,
-        ]
-    } else {
-        let y = tip.y.clamp(card.top() + 18.0, card.bottom() - 18.0);
-        [
-            Pos2::new(card.right() - 1.0, y - HALF),
-            Pos2::new(card.right() - 1.0, y + HALF),
-            tip,
-        ]
-    }
+/// What a step points at now, ringed on screen: what Show me highlights,
+/// or else every anchor of the step's list.
+fn pointed_at(player: &Player, ctx: &egui::Context) -> Vec<Rect> {
+    let names: Vec<String> = match player.highlight() {
+        Some(h) => vec![h.to_string()],
+        None => player
+            .current()
+            .anchor
+            .iter()
+            .map(|a| a.name.clone())
+            .collect(),
+    };
+    names
+        .iter()
+        .filter_map(|name| {
+            if name == "canvas" {
+                anchors::get(ctx, "canvas")
+            } else {
+                anchors::find(ctx, name)
+            }
+        })
+        .collect()
 }
 
-/// The anchor a step points at now: what Show me highlights, or else each
-/// of the step's list in turn.
-fn current_anchor(player: &Player, ctx: &egui::Context) -> Option<(String, Option<Rect>)> {
-    let list = &player.current().anchor;
-    let name = if let Some(h) = player.highlight() {
-        h.to_string()
-    } else if list.is_empty() {
-        return None;
-    } else {
-        let turn = (player.t / ANCHOR_TURN).floor().max(0.0) as usize % list.len();
-        list[turn].name.clone()
-    };
-    let rect = if name == "canvas" {
-        anchors::get(ctx, "canvas")
-    } else {
-        anchors::find(ctx, &name)
-    };
-    Some((name, rect))
-}
-
-/// A coach mark: a card with an arrow and a soft ring around its anchor.
+/// A coach mark: a card in the corner of the canvas, and a soft pulsing
+/// ring around each thing the step points at.
 fn coach_mark(player: &Player, ctx: &egui::Context, values: &LiveValues, out: &mut Vec<Command>) {
     let step = player.current();
     if step.title.is_none() && step.text.is_none() {
         return;
     }
     let screen = ctx.content_rect();
-    let anchor = current_anchor(player, ctx).and_then(|(_, r)| r);
     let id = Id::unique(("ff-coach", player.step));
     let size = ctx
         .memory(|m| m.area_rect(id))
         .map_or(Vec2::new(CARD_WIDTH + 28.0, 140.0), |r| r.size());
-    let (pos, tip) = place(anchor, size, screen);
+    let at = corner(anchors::get(ctx, "canvas"), size, screen);
     let tour = !player.is_showcase();
     let last = player.step + 1 == player.demo.steps.len();
 
-    if let Some(a) = anchor {
-        let pulse = (player.clock * 2.5).sin() as f32 * 0.5 + 0.5;
-        let painter = ctx.layer_painter(layer("spotlight"));
-        let accent = theme::colors::ACCENT;
+    let pulse = (player.clock * 2.5).sin() as f32 * 0.5 + 0.5;
+    let painter = ctx.layer_painter(layer("spotlight"));
+    let accent = theme::colors::ACCENT;
+    for a in pointed_at(player, ctx) {
         painter.rect_stroke(
             a.expand(3.0),
             6.0,
@@ -497,7 +403,8 @@ fn coach_mark(player: &Player, ctx: &egui::Context, values: &LiveValues, out: &m
 
     let shown = egui::Area::new(id)
         .order(Order::Foreground)
-        .fixed_pos(pos)
+        .pivot(Align2::RIGHT_BOTTOM)
+        .fixed_pos(at)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style())
                 .inner_margin(14)
@@ -603,18 +510,6 @@ fn coach_mark(player: &Player, ctx: &egui::Context, values: &LiveValues, out: &m
                 });
         });
     anchors::record(ctx, "demo:card", shown.response.rect);
-    if let Some(tip) = tip {
-        let card = shown.response.rect;
-        let fill = ctx.global_style().visuals.window_fill;
-        let stroke = ctx.global_style().visuals.window_stroke;
-        let points = arrow(card, tip);
-        ctx.layer_painter(shown.response.layer_id)
-            .add(Shape::convex_polygon(points.to_vec(), fill, Stroke::NONE));
-        ctx.layer_painter(shown.response.layer_id)
-            .line_segment([points[0], points[2]], stroke);
-        ctx.layer_painter(shown.response.layer_id)
-            .line_segment([points[1], points[2]], stroke);
-    }
 }
 
 fn clock_text(seconds: f64) -> String {
@@ -778,48 +673,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cards_go_beside_small_anchors_and_inside_large_ones() {
+    fn cards_sit_in_the_canvas_corner() {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
-        let size = Vec2::new(340.0, 160.0);
-        // A toolbar button: the card hangs below it, arrow up.
-        let button = Rect::from_min_size(Pos2::new(600.0, 30.0), Vec2::new(28.0, 24.0));
-        let (pos, tip) = place(Some(button), size, screen);
-        assert!(pos.y > button.bottom());
-        assert!(tip.unwrap().y <= pos.y);
-        // A status-bar field: above.
-        let status = Rect::from_min_size(Pos2::new(300.0, 776.0), Vec2::new(80.0, 20.0));
-        let (pos, tip) = place(Some(status), size, screen);
-        assert!(pos.y + size.y < status.top());
-        assert!(tip.unwrap().y >= pos.y + size.y);
-        // The Library panel, tall and narrow on the left: to its right.
-        let library = Rect::from_min_size(Pos2::new(0.0, 60.0), Vec2::new(220.0, 710.0));
-        let (pos, _) = place(Some(library), size, screen);
-        assert!(pos.x > library.right());
-        // An Inspector field on the right: to its left, over the canvas,
-        // leaving the field free to use.
-        let field = Rect::from_min_size(Pos2::new(1000.0, 300.0), Vec2::new(240.0, 22.0));
-        let (pos, tip) = place(Some(field), size, screen);
-        assert!(pos.x + size.x < field.left());
-        assert!(tip.unwrap().x < field.left());
-        // The canvas: inside, no arrow.
+        let size = Vec2::new(348.0, 180.0);
+        // The bottom-right corner of the canvas, inside it.
         let canvas = Rect::from_min_size(Pos2::new(220.0, 60.0), Vec2::new(800.0, 700.0));
-        let (pos, tip) = place(Some(canvas), size, screen);
-        assert!(canvas.contains(pos) && tip.is_none());
-        // Nothing found: centred, no arrow.
-        let (pos, tip) = place(None, size, screen);
-        assert_eq!(pos, screen.center() - size / 2.0);
-        assert!(tip.is_none());
-        // Every card stays on screen.
-        for x in [0.0, 640.0, 1270.0] {
-            for y in [0.0, 400.0, 790.0] {
-                let a = Rect::from_min_size(Pos2::new(x, y), Vec2::new(10.0, 10.0));
-                let (pos, _) = place(Some(a), size, screen);
-                assert!(
-                    screen.contains_rect(Rect::from_min_size(pos, size)),
-                    "{a:?}"
-                );
-            }
-        }
+        let at = corner(Some(canvas), size, screen);
+        let card = Rect::from_min_max(at - size, at);
+        assert!(canvas.contains_rect(card), "{card:?}");
+        assert!((canvas.right() - card.right() - 16.0).abs() < 1e-3);
+        assert!((canvas.bottom() - card.bottom() - 16.0).abs() < 1e-3);
+        // A canvas too small for the card: the window's corner.
+        let small = Rect::from_min_size(Pos2::new(220.0, 60.0), Vec2::new(300.0, 150.0));
+        assert_eq!(corner(Some(small), size, screen), Pos2::new(1264.0, 784.0));
+        assert_eq!(corner(None, size, screen), Pos2::new(1264.0, 784.0));
+        // Always on screen, however small the window.
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 120.0));
+        let at = corner(None, size, tiny);
+        assert!(at.x <= tiny.right() && at.y <= tiny.bottom());
     }
 
     #[test]
