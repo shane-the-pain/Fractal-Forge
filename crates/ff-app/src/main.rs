@@ -47,9 +47,31 @@ struct Args {
     /// GPU backend: auto, vulkan, metal, dx12 or gl. `auto` also honours WGPU_BACKEND.
     #[arg(long, default_value = "auto")]
     backend: BackendChoice,
-    /// Play a demo at start: a bundled one by id (`sample`), or a .ffdemo file.
+    /// Play a demo at start: a bundled one by id (`tour`, `sample`), or a
+    /// .ffdemo file.
     #[arg(long, value_name = "ID|FILE")]
     demo: Option<String>,
+    /// With --demo: start at this step, counting from 1 (for demo authors).
+    #[arg(long, value_name = "N", requires = "demo", value_parser = clap::value_parser!(u32).range(1..))]
+    demo_step: Option<u32>,
+    /// The window's size in points at start, such as 1280x800.
+    #[arg(long, value_name = "WxH", value_parser = parse_size)]
+    window: Option<[f32; 2]>,
+}
+
+/// Reads a size such as `1280x800`.
+fn parse_size(text: &str) -> Result<[f32; 2], String> {
+    let (w, h) = text
+        .split_once(['x', 'X'])
+        .ok_or("write the size as WIDTHxHEIGHT, such as 1280x800")?;
+    let read = |s: &str| {
+        s.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| (320.0..=16384.0).contains(v))
+            .ok_or(format!("`{s}` is not a size from 320 to 16384"))
+    };
+    Ok([read(w)?, read(h)?])
 }
 
 fn main() -> eframe::Result {
@@ -68,7 +90,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Fractal Forge")
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size(args.window.unwrap_or([1440.0, 900.0]))
             .with_min_inner_size([720.0, 480.0]),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: WgpuConfiguration {
@@ -81,8 +103,10 @@ fn main() -> eframe::Result {
         "Fractal Forge",
         options,
         Box::new(move |cc| {
+            let step = args.demo_step.map_or(0, |n| n as usize - 1);
+            let demo = args.demo.map(|d| (d, step));
             Ok(Box::new(app::ForgeApp::new(
-                cc, args.file, args.entry, args.demo,
+                cc, args.file, args.entry, demo,
             )))
         }),
     )

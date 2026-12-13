@@ -32,7 +32,7 @@ pub struct Stage<'a> {
 const CARD_WIDTH: f32 = 320.0;
 
 /// Seconds each anchor of a list is pointed at, in turn.
-const ANCHOR_TURN: f64 = 3.5;
+pub const ANCHOR_TURN: f64 = 3.5;
 
 fn layer(name: &str) -> LayerId {
     LayerId::new(Order::Foreground, Id::unique(("ff-demo", name)))
@@ -58,6 +58,9 @@ pub fn draw(
         if player.is_showcase() {
             readouts(player, ctx, canvas, values);
             captions(player, ctx, canvas, values);
+        } else {
+            show_me_box(player, ctx, stage);
+            show_me_pointer(player, ctx, stage);
         }
         coach_mark(player, ctx, values, &mut out);
     }
@@ -145,6 +148,67 @@ fn mark(player: &Player, ctx: &egui::Context, stage: &Stage) {
         26.0 + 10.0 * pulse,
         Stroke::new(2.0, accent.gamma_multiply(0.45 * (1.0 - pulse))),
     );
+}
+
+/// The zoom box Show me is drawing.
+fn show_me_box(player: &Player, ctx: &egui::Context, stage: &Stage) {
+    let (Some([l, t, r, b]), Some(canvas)) = (player.shown_zoom_box(), stage.canvas) else {
+        return;
+    };
+    let at = |u: f64, v: f64| {
+        Pos2::new(
+            canvas.min.x + u as f32 * canvas.width(),
+            canvas.min.y + v as f32 * canvas.height(),
+        )
+    };
+    let rect = Rect::from_two_pos(at(l, t), at(r, b));
+    let painter = ctx.layer_painter(layer("show-me"));
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(2.0, Color32::from_black_alpha(160)),
+        StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, Color32::WHITE),
+        StrokeKind::Middle,
+    );
+    hand(&painter, rect.max);
+}
+
+/// Where Show me points: a hand-drawn pointer at that point of the plane.
+fn show_me_pointer(player: &Player, ctx: &egui::Context, stage: &Stage) {
+    if player.shown_zoom_box().is_some() {
+        return;
+    }
+    let Some(p) = player.pointer().and_then(|z| screen_point(stage, z)) else {
+        return;
+    };
+    let painter = ctx.layer_painter(layer("show-me"));
+    painter.circle_stroke(p, 9.0, Stroke::new(2.0, theme::colors::ACCENT2));
+    hand(&painter, p);
+}
+
+/// A mouse pointer whose tip is at `tip`.
+fn hand(painter: &egui::Painter, tip: Pos2) {
+    let shape = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(0.0, 17.0),
+        Vec2::new(4.5, 13.0),
+        Vec2::new(8.0, 20.0),
+        Vec2::new(11.0, 18.5),
+        Vec2::new(7.5, 12.0),
+        Vec2::new(13.0, 12.0),
+    ];
+    let points: Vec<Pos2> = shape.iter().map(|v| tip + *v).collect();
+    painter.add(Shape::Path(egui::epaint::PathShape {
+        points,
+        closed: true,
+        fill: Color32::WHITE,
+        stroke: egui::epaint::PathStroke::new(1.2, Color32::BLACK),
+    }));
 }
 
 /// Live values in the canvas's top-left corner.
@@ -267,7 +331,11 @@ fn captions(player: &Player, ctx: &egui::Context, canvas: Rect, values: &LiveVal
 }
 
 /// Where a card of `size` goes beside `anchor` on `screen`, and the point
-/// its arrow touches. Large anchors (the canvas) get the card inside.
+/// its arrow touches. An anchor that fills much of the window (the canvas)
+/// gets the card inside it.
+/// Otherwise the card goes on the side facing the middle of the window, so
+/// it covers the canvas rather than the panel the user is asked to use:
+/// below the toolbar, above the status bar, beside the side panels.
 pub fn place(anchor: Option<Rect>, size: Vec2, screen: Rect) -> (Pos2, Option<Pos2>) {
     const MARGIN: f32 = 12.0;
     const GAP: f32 = 16.0;
@@ -286,33 +354,57 @@ pub fn place(anchor: Option<Rect>, size: Vec2, screen: Rect) -> (Pos2, Option<Po
             (screen.bottom() - MARGIN - size.y).max(screen.top() + MARGIN),
         )
     };
-    if a.width() > size.x + 4.0 * GAP && a.height() > size.y + 4.0 * GAP {
-        // Inside, in the top-right corner.
+    let large = a.width() > (size.x + 4.0 * GAP).max(screen.width() * 0.4)
+        && a.height() > (size.y + 4.0 * GAP).max(screen.height() * 0.4);
+    if large {
+        // Inside (the canvas), in the top-right corner.
         let pos = Pos2::new(a.right() - size.x - 2.0 * GAP, a.top() + 2.0 * GAP);
         return (Pos2::new(clamp_x(pos.x), clamp_y(pos.y)), None);
     }
-    let below = a.bottom() + GAP + size.y <= screen.bottom() - MARGIN;
-    let above = a.top() - GAP - size.y >= screen.top() + MARGIN;
-    let right = a.right() + GAP + size.x <= screen.right() - MARGIN;
-    let left = a.left() - GAP - size.x >= screen.left() + MARGIN;
-    if below {
-        let pos = Pos2::new(clamp_x(a.center().x - size.x / 2.0), a.bottom() + GAP);
-        (pos, Some(Pos2::new(a.center().x, a.bottom() + 2.0)))
-    } else if above {
-        let pos = Pos2::new(clamp_x(a.center().x - size.x / 2.0), a.top() - GAP - size.y);
-        (pos, Some(Pos2::new(a.center().x, a.top() - 2.0)))
-    } else if right {
-        let pos = Pos2::new(a.right() + GAP, clamp_y(a.center().y - size.y / 2.0));
-        (pos, Some(Pos2::new(a.right() + 2.0, a.center().y)))
-    } else if left {
-        let pos = Pos2::new(
-            a.left() - GAP - size.x,
-            clamp_y(a.center().y - size.y / 2.0),
-        );
-        (pos, Some(Pos2::new(a.left() - 2.0, a.center().y)))
-    } else {
-        (screen.center() - size / 2.0, None)
+    #[derive(Clone, Copy)]
+    enum Side {
+        Below,
+        Above,
+        Right,
+        Left,
     }
+    use Side::*;
+    let order = if a.bottom() <= screen.top() + screen.height() * 0.12 {
+        [Below, Above, Right, Left]
+    } else if a.top() >= screen.bottom() - screen.height() * 0.08 {
+        [Above, Below, Right, Left]
+    } else if a.center().x > screen.left() + screen.width() * 2.0 / 3.0 {
+        [Left, Right, Below, Above]
+    } else if a.center().x < screen.left() + screen.width() / 3.0 {
+        [Right, Left, Below, Above]
+    } else {
+        [Below, Above, Right, Left]
+    };
+    for side in order {
+        match side {
+            Below if a.bottom() + GAP + size.y <= screen.bottom() - MARGIN => {
+                let pos = Pos2::new(clamp_x(a.center().x - size.x / 2.0), a.bottom() + GAP);
+                return (pos, Some(Pos2::new(a.center().x, a.bottom() + 2.0)));
+            }
+            Above if a.top() - GAP - size.y >= screen.top() + MARGIN => {
+                let pos = Pos2::new(clamp_x(a.center().x - size.x / 2.0), a.top() - GAP - size.y);
+                return (pos, Some(Pos2::new(a.center().x, a.top() - 2.0)));
+            }
+            Right if a.right() + GAP + size.x <= screen.right() - MARGIN => {
+                let pos = Pos2::new(a.right() + GAP, clamp_y(a.center().y - size.y / 2.0));
+                return (pos, Some(Pos2::new(a.right() + 2.0, a.center().y)));
+            }
+            Left if a.left() - GAP - size.x >= screen.left() + MARGIN => {
+                let pos = Pos2::new(
+                    a.left() - GAP - size.x,
+                    clamp_y(a.center().y - size.y / 2.0),
+                );
+                return (pos, Some(Pos2::new(a.left() - 2.0, a.center().y)));
+            }
+            _ => {}
+        }
+    }
+    (screen.center() - size / 2.0, None)
 }
 
 /// The triangle from a card's edge to `tip`.
@@ -349,14 +441,18 @@ fn arrow(card: Rect, tip: Pos2) -> [Pos2; 3] {
     }
 }
 
-/// The anchor a step points at now: each of a list in turn.
+/// The anchor a step points at now: what Show me highlights, or else each
+/// of the step's list in turn.
 fn current_anchor(player: &Player, ctx: &egui::Context) -> Option<(String, Option<Rect>)> {
     let list = &player.current().anchor;
-    if list.is_empty() {
+    let name = if let Some(h) = player.highlight() {
+        h.to_string()
+    } else if list.is_empty() {
         return None;
-    }
-    let turn = (player.t / ANCHOR_TURN).floor().max(0.0) as usize % list.len();
-    let name = list[turn].name.clone();
+    } else {
+        let turn = (player.t / ANCHOR_TURN).floor().max(0.0) as usize % list.len();
+        list[turn].name.clone()
+    };
     let rect = if name == "canvas" {
         anchors::get(ctx, "canvas")
     } else {
@@ -419,7 +515,40 @@ fn coach_mark(player: &Player, ctx: &egui::Context, values: &LiveValues, out: &m
                     if !tour {
                         return;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
+                    let done = player.step_done();
+                    if done {
+                        ui.label(
+                            RichText::new("✔ Done")
+                                .strong()
+                                .color(theme::colors::ACCENT),
+                        );
+                    } else if player.showing() {
+                        ui.label(RichText::new("Showing you…").italics().weak());
+                    } else if player.can_show_me() {
+                        let r = ui
+                            .button("▶ Show me")
+                            .on_hover_text("Do this step for me, slowly enough to follow");
+                        if r.clicked() {
+                            out.push(Command::ShowMe);
+                        }
+                    }
+                    if let Some(name) = player.made_bookmark() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Show me bookmarked this view as “{name}”."))
+                                    .small(),
+                            );
+                            if ui
+                                .small_button("Remove it")
+                                .on_hover_text("Delete the bookmark Show me made")
+                                .clicked()
+                            {
+                                out.push(Command::RemoveBookmark);
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
                     if last {
                         let buttons: Vec<String> = if step.buttons.is_empty() {
                             vec!["keep".into(), "back".into()]
@@ -454,7 +583,7 @@ fn coach_mark(player: &Player, ctx: &egui::Context, values: &LiveValues, out: &m
                             out.push(Command::Leave(Exit::Restore));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Next").clicked() {
+                            if ui.add(egui::Button::new("Next").selected(done)).clicked() {
                                 out.push(Command::Next);
                             }
                             if player.step > 0 && ui.button("Back").clicked() {
@@ -473,6 +602,7 @@ fn coach_mark(player: &Player, ctx: &egui::Context, values: &LiveValues, out: &m
                     });
                 });
         });
+    anchors::record(ctx, "demo:card", shown.response.rect);
     if let Some(tip) = tip {
         let card = shown.response.rect;
         let fill = ctx.global_style().visuals.window_fill;
@@ -665,6 +795,12 @@ mod tests {
         let library = Rect::from_min_size(Pos2::new(0.0, 60.0), Vec2::new(220.0, 710.0));
         let (pos, _) = place(Some(library), size, screen);
         assert!(pos.x > library.right());
+        // An Inspector field on the right: to its left, over the canvas,
+        // leaving the field free to use.
+        let field = Rect::from_min_size(Pos2::new(1000.0, 300.0), Vec2::new(240.0, 22.0));
+        let (pos, tip) = place(Some(field), size, screen);
+        assert!(pos.x + size.x < field.left());
+        assert!(tip.unwrap().x < field.left());
         // The canvas: inside, no arrow.
         let canvas = Rect::from_min_size(Pos2::new(220.0, 60.0), Vec2::new(800.0, 700.0));
         let (pos, tip) = place(Some(canvas), size, screen);
