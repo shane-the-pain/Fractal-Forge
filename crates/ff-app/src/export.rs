@@ -390,6 +390,20 @@ impl Renderer {
         }
     }
 
+    /// Splits renders into batches of about `target_ms` on the GPU, deep
+    /// ones included, for a renderer working in the background on a GPU
+    /// that also draws a window: one long dispatch would hold the window's
+    /// frames back until it ended.
+    pub fn share_gpu(&mut self, target_ms: f64) {
+        self.sizer = BatchSizer::new(target_ms);
+        self.perturb.share_gpu(target_ms);
+    }
+
+    /// Compiles the deep-zoom shaders now rather than on first use.
+    pub fn prepare_deep(&mut self, device: &wgpu::Device) -> Result<(), String> {
+        self.perturb.prepare(device).map_err(|e| e.to_string())
+    }
+
     /// Iterate passes (and drawings started) so far: what a demo's
     /// "re-renders" readout counts.
     pub fn passes(&self) -> u64 {
@@ -1277,5 +1291,38 @@ mod tests {
         assert!(d < 0.08, "{:.2}% of pixels differ", d * 100.0);
         let first = whole.get_pixel(0, 0);
         assert!(whole.pixels().any(|p| p != first));
+    }
+
+    #[test]
+    fn a_shared_gpu_gets_the_same_deep_image_in_shorter_bands() {
+        let Some(ctx) = gpu() else { return };
+        let mut doc = Document::default();
+        doc.view.center = ff_core::Complex::new(-0.743_643_887_037_151, 0.131_825_904_205_33);
+        doc.view.mag = 1e10;
+        doc.sync_precise_center();
+        let size = [512, 96];
+        let palette = ff_color::Palette::default();
+        let records = |renderer: &mut Renderer| {
+            renderer
+                .render_stage(&ctx.device, &ctx.queue, &doc, size, 1.0)
+                .unwrap();
+            let target = renderer.output().expect("an image");
+            ff_render::read_records(&ctx.device, &ctx.queue, target, size[0], size[1])
+        };
+        let mut own = Renderer::new(&ctx.device, &ctx.queue, &palette);
+        let mut shared = Renderer::new(&ctx.device, &ctx.queue, &palette);
+        shared.share_gpu(ff_render::FRAME_BUDGET_MS);
+        shared.prepare_deep(&ctx.device).unwrap();
+        let whole = records(&mut own);
+        let banded = records(&mut shared);
+        // Bands share the image's reference orbit, so every pixel is the
+        // same however the rows are split.
+        assert!(whole == banded, "short bands changed the image");
+        assert!(whole.iter().any(|r| *r != whole[0]), "a flat image");
+        let (a, b) = (
+            own.perturb.dispatch_count(),
+            shared.perturb.dispatch_count(),
+        );
+        assert!(b > a, "{b} shared bands, {a} whole ones");
     }
 }

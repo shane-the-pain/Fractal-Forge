@@ -836,7 +836,8 @@ fn check_timing(
     let pass = verdict.is_empty();
     println!(
         "{demo}: played {:.1} s (demo {:.1} s ± {tolerance:.0}), {} frames, longest gap {:.0} ms \
-         at {:.1} s (limit {max_gap_ms:.0}), deepest 10^{:.1}, slowest stage {:.1} ms: {}",
+         at {:.1} s (limit {max_gap_ms:.0}), deepest 10^{:.1}, slowest stage {:.1} ms, \
+         warm-up {:.2} s ({} frames): {}",
         summary.played,
         expected,
         summary.frames,
@@ -844,22 +845,56 @@ fn check_timing(
         summary.max_gap_at,
         summary.max_mag.log10(),
         summary.max_stage_ms,
+        summary.warm_up,
+        summary.warm_frames,
         if pass { "pass" } else { "FAIL" }
     );
+    // Where the longest gaps were, and what their frames did: the first
+    // thing to look at when a run fails.
+    let gaps = &summary.gaps[..summary.gaps.len().min(5)];
+    if !markdown {
+        for gap in gaps {
+            println!("  gap {gap}");
+        }
+    }
     if markdown {
         println!();
-        println!("| Played | Demo | Frames | Longest gap | Deepest | Result |");
-        println!("| --- | --- | --- | --- | --- | --- |");
+        println!("| Played | Demo | Frames | Longest gap | Deepest | Warm-up | Result |");
+        println!("| --- | --- | --- | --- | --- | --- | --- |");
         println!(
-            "| {:.1} s | {:.1} s ± {tolerance:.0} | {} | {:.0} ms at {:.1} s | 10^{:.1} | {} |",
+            "| {:.1} s | {:.1} s ± {tolerance:.0} | {} | {:.0} ms at {:.1} s | 10^{:.1} | {:.2} s | {} |",
             summary.played,
             expected,
             summary.frames,
             summary.max_gap_ms,
             summary.max_gap_at,
             summary.max_mag.log10(),
+            summary.warm_up,
             if pass { "pass" } else { "FAIL" }
         );
+        if !gaps.is_empty() {
+            println!();
+            println!("| Gap | Clock | Show (step) | Stage | Ladder | Next step's shaders | Held |");
+            println!("| --- | --- | --- | --- | --- | --- | --- |");
+            let ms = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.1} ms"));
+            for g in gaps {
+                println!(
+                    "| {:.0} ms | {:.1} s | {} | {:.1} ms | {} | {} | {} |",
+                    g.ms,
+                    g.at,
+                    g.show
+                        .map_or("–".to_string(), |(s, i)| format!("{s:.1} s ({i})")),
+                    g.stage_ms,
+                    ms(g.ladder_ms),
+                    ms(g.warm_ms),
+                    match g.held {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "–",
+                    }
+                );
+            }
+        }
     }
     if !pass {
         bail!("{}", verdict.join("; "));

@@ -318,41 +318,99 @@ fn changes(series: &[f32]) -> Vec<usize> {
 /// `ff_app::demo::live`): one row per presented frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameLog {
-    /// Frames logged.
+    /// Frames logged while the show played.
     pub frames: u64,
-    /// Seconds on the clock from the first frame to the first finished
-    /// one (the end card), or to the last frame.
+    /// Seconds on the clock from the first frame of the show to the first
+    /// finished one (the end card), or to the last frame.
     pub played: f64,
     /// Whether the show reached its end.
     pub finished: bool,
     /// The longest time between two presented frames while the show
-    /// played, in milliseconds, and when it began (seconds on the clock).
+    /// played, in milliseconds.
     pub max_gap_ms: f64,
-    /// When that gap began.
+    /// When that gap began, in seconds on the clock since the show started.
     pub max_gap_at: f64,
     /// The deepest magnification shown.
     pub max_mag: f64,
     /// The slowest stage render, in milliseconds.
     pub max_stage_ms: f64,
+    /// Seconds the show waited at its start for the stage to warm up (its
+    /// clock held, the screen black), and the frames shown meanwhile.
+    pub warm_up: f64,
+    /// Frames shown while the stage warmed up.
+    pub warm_frames: u64,
+    /// The longest gaps between frames while the show played, longest
+    /// first: at most [`FrameLog::GAPS`].
+    pub gaps: Vec<Gap>,
+}
+
+/// A gap between two presented frames, and what the frame that ended it
+/// spent its time on (where the log says).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gap {
+    /// Milliseconds between the two frames.
+    pub ms: f64,
+    /// When it began, in seconds on the clock since the show started.
+    pub at: f64,
+    /// Where it began in the show: seconds into it, and the step.
+    pub show: Option<(f64, u64)>,
+    /// The later frame's stage, in milliseconds.
+    pub stage_ms: f64,
+    /// The zoom ladder's share of that stage, in milliseconds.
+    pub ladder_ms: Option<f64>,
+    /// Compiling the next step's shaders' share, in milliseconds.
+    pub warm_ms: Option<f64>,
+    /// Whether the zoom ladder was holding the camera back.
+    pub held: Option<bool>,
+}
+
+impl std::fmt::Display for Gap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.0} ms at {:.1} s", self.ms, self.at)?;
+        if let Some((show, step)) = self.show {
+            write!(f, " (show {show:.1} s, step {step})")?;
+        }
+        write!(f, ": stage {:.1} ms", self.stage_ms)?;
+        if let Some(ms) = self.ladder_ms {
+            write!(f, ", ladder {ms:.1} ms")?;
+        }
+        if let Some(ms) = self.warm_ms {
+            write!(f, ", next step's shaders {ms:.1} ms")?;
+        }
+        if self.held == Some(true) {
+            write!(f, ", held by the ladder")?;
+        }
+        Ok(())
+    }
 }
 
 impl FrameLog {
-    /// Reads a frame log: `wall_s,show_s,step,mag,stage_ms,held,state`.
+    /// Gaps kept in [`FrameLog::gaps`].
+    pub const GAPS: usize = 8;
+
+    /// Reads a frame log: `wall_s,show_s,step,mag,stage_ms,ladder_ms,
+    /// warm_ms,held,state` (only `wall_s`, `mag`, `stage_ms` and `state`
+    /// are required). Rows whose state is `warming` came before the show's
+    /// clock started; they count towards the warm-up, not the show.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut lines = text.lines();
         let header = lines.next().ok_or("the frame log is empty")?;
         let columns: Vec<&str> = header.split(',').map(str::trim).collect();
-        let col = |name: &str| {
-            columns
-                .iter()
-                .position(|c| *c == name)
-                .ok_or(format!("the frame log has no `{name}` column"))
-        };
+        let find = |name: &str| columns.iter().position(|c| *c == name);
+        let col = |name: &str| find(name).ok_or(format!("the frame log has no `{name}` column"));
         let (wall, mag, stage, state) =
             (col("wall_s")?, col("mag")?, col("stage_ms")?, col("state")?);
+        let (show, step, ladder, warm, held) = (
+            find("show_s"),
+            find("step"),
+            find("ladder_ms"),
+            find("warm_ms"),
+            find("held"),
+        );
         let mut log = FrameLog::default();
+        let mut warming_since: Option<f64> = None;
         let mut first: Option<f64> = None;
-        let mut last: Option<f64> = None;
+        let mut last: Option<(f64, Option<(f64, u64)>)> = None;
         for (n, line) in lines.enumerate() {
             let fields: Vec<&str> = line.split(',').map(str::trim).collect();
             if fields.len() < columns.len() {
@@ -364,19 +422,45 @@ impl FrameLog {
                     .parse::<f64>()
                     .map_err(|e| format!("line {}: `{}`: {e}", n + 2, fields[i]))
             };
+            let optional = |i: Option<usize>| i.map(num).transpose();
             let t = num(wall)?;
             if log.finished {
                 break;
             }
-            let start = *first.get_or_insert(t);
-            if let Some(prev) = last {
-                let gap = (t - prev) * 1e3;
-                if gap > log.max_gap_ms {
-                    log.max_gap_ms = gap;
-                    log.max_gap_at = prev - start;
-                }
+            if fields[state] == "warming" {
+                let since = *warming_since.get_or_insert(t);
+                log.warm_up = t - since;
+                log.warm_frames += 1;
+                continue;
             }
-            last = Some(t);
+            let start = *first.get_or_insert_with(|| {
+                // The warm-up lasted until the show's first frame.
+                if let Some(since) = warming_since {
+                    log.warm_up = t - since;
+                }
+                t
+            });
+            let place = match (optional(show)?, optional(step)?) {
+                (Some(s), Some(i)) => Some((s, i as u64)),
+                _ => None,
+            };
+            if let Some((prev, prev_place)) = last {
+                let gap = Gap {
+                    ms: (t - prev) * 1e3,
+                    at: prev - start,
+                    show: prev_place,
+                    stage_ms: num(stage)?,
+                    ladder_ms: optional(ladder)?,
+                    warm_ms: optional(warm)?,
+                    held: optional(held)?.map(|h| h != 0.0),
+                };
+                if gap.ms > log.max_gap_ms {
+                    log.max_gap_ms = gap.ms;
+                    log.max_gap_at = gap.at;
+                }
+                log.keep_gap(gap);
+            }
+            last = Some((t, place));
             log.frames += 1;
             log.max_mag = log.max_mag.max(num(mag)?);
             log.max_stage_ms = log.max_stage_ms.max(num(stage)?);
@@ -384,9 +468,19 @@ impl FrameLog {
             log.finished = fields[state] == "finished";
         }
         if log.frames == 0 {
-            return Err("the frame log has no frames".into());
+            return Err("the frame log has no frames of the show".into());
         }
         Ok(log)
+    }
+
+    /// Keeps `gap` if it is among the [`FrameLog::GAPS`] longest.
+    fn keep_gap(&mut self, gap: Gap) {
+        if self.gaps.len() == Self::GAPS && self.gaps.last().is_some_and(|g| g.ms >= gap.ms) {
+            return;
+        }
+        let at = self.gaps.partition_point(|g| g.ms >= gap.ms);
+        self.gaps.insert(at, gap);
+        self.gaps.truncate(Self::GAPS);
     }
 
     /// What is wrong with this run of a show `expected` seconds long:
@@ -412,9 +506,18 @@ impl FrameLog {
             ));
         }
         if self.max_gap_ms > max_gap_ms {
+            let over = self.gaps.iter().filter(|g| g.ms > max_gap_ms).count();
+            let more = if over == self.gaps.len() && over == Self::GAPS {
+                " or more"
+            } else {
+                ""
+            };
             out.push(format!(
-                "a {:.0} ms gap between frames at {:.1} s (limit {max_gap_ms:.0} ms)",
-                self.max_gap_ms, self.max_gap_at
+                "{over}{more} gaps between frames over {max_gap_ms:.0} ms, the longest {}",
+                self.gaps.first().map_or_else(
+                    || format!("{:.0} ms at {:.1} s", self.max_gap_ms, self.max_gap_at),
+                    ToString::to_string
+                )
             ));
         }
         if let Some(m) = min_mag {
@@ -502,34 +605,109 @@ mod tests {
         }
         assert_eq!(m.report(0.0).max_per_second, 0.0);
     }
-    const LOG: &str = "wall_s,show_s,step,mag,stage_ms,held,state\n\
-        0.0000,0.0000,0,7.5e-1,12.00,0,playing\n\
-        0.0170,0.0170,0,7.5e-1,3.00,0,playing\n\
-        0.2170,0.2170,1,2.1e2,40.00,0,playing\n\
-        0.2330,0.2330,2,3.0e40,5.00,1,playing\n\
-        0.2500,0.2500,2,3.0e40,5.00,0,finished\n\
-        0.2670,0.2500,2,3.0e40,5.00,0,finished\n\
-        0.28";
+    const LOG: &str = "wall_s,show_s,step,mag,stage_ms,ladder_ms,warm_ms,held,state\n\
+        0.0000,0.0000,0,7.5e-1,300.00,2.00,40.00,0,warming\n\
+        0.3650,0.0000,0,7.5e-1,4.00,0.10,0.00,0,warming\n\
+        0.3810,0.0000,0,7.5e-1,4.00,0.10,0.00,0,warming\n\
+        0.3970,0.0000,0,7.5e-1,12.00,0.10,0.00,0,playing\n\
+        0.4140,0.0170,0,7.5e-1,3.00,0.10,0.00,0,playing\n\
+        0.6140,0.2170,1,2.1e2,40.00,0.50,30.00,0,playing\n\
+        0.6300,0.2330,2,3.0e40,5.00,0.20,0.00,1,playing\n\
+        0.6470,0.2500,2,3.0e40,5.00,0.20,0.00,0,finished\n\
+        0.6640,0.2500,2,3.0e40,5.00,0.20,0.00,0,finished\n\
+        0.68";
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
 
     #[test]
     fn a_frame_log_gives_length_gaps_and_depth() {
         let log = FrameLog::parse(LOG).unwrap();
-        assert_eq!(log.frames, 5, "up to the first finished frame");
+        assert_eq!(
+            log.frames, 5,
+            "the show's frames, up to the first finished one"
+        );
         assert!(log.finished);
-        assert!((log.played - 0.25).abs() < 1e-9);
-        assert!((log.max_gap_ms - 200.0).abs() < 1e-6);
-        assert!((log.max_gap_at - 0.017).abs() < 1e-9);
+        assert!(close(log.played, 0.25), "{}", log.played);
+        assert!(close(log.max_gap_ms, 200.0), "{}", log.max_gap_ms);
+        assert!(close(log.max_gap_at, 0.017), "{}", log.max_gap_at);
         assert_eq!(log.max_mag, 3.0e40);
-        assert_eq!(log.max_stage_ms, 40.0);
+        assert_eq!(log.max_stage_ms, 40.0, "the warm-up's frames do not count");
         assert!(log.verdict(0.25, 0.1, 250.0, Some(1e40)).is_empty());
         let bad = log.verdict(10.0, 1.0, 100.0, Some(1e50));
         assert_eq!(bad.len(), 3, "{bad:?}");
+        assert!(
+            bad[1].starts_with("1 gaps between frames over 100 ms, the longest 200 ms at 0.0 s"),
+            "{}",
+            bad[1]
+        );
         // Cut short: not finished.
-        let cut: String = LOG.lines().take(4).collect::<Vec<_>>().join("\n");
+        let cut: String = LOG.lines().take(7).collect::<Vec<_>>().join("\n");
         let short = FrameLog::parse(&cut).unwrap();
         assert!(!short.finished);
         assert!(short.verdict(0.25, 1.0, 250.0, None)[0].contains("did not reach"));
         assert!(FrameLog::parse("").is_err());
         assert!(FrameLog::parse("wall_s,mag\n").is_err());
+        let only_warming: String = LOG.lines().take(3).collect::<Vec<_>>().join("\n");
+        assert!(
+            FrameLog::parse(&only_warming).is_err(),
+            "no frames of the show"
+        );
+    }
+
+    #[test]
+    fn the_warm_up_is_reported_apart_from_the_show() {
+        let log = FrameLog::parse(LOG).unwrap();
+        assert_eq!(log.warm_frames, 3);
+        assert!(close(log.warm_up, 0.397), "{}", log.warm_up);
+        // Its 365 ms gap is not the show's.
+        assert!(log.max_gap_ms < 365.0);
+    }
+
+    #[test]
+    fn the_longest_gaps_say_where_they_were_and_what_the_frame_did() {
+        let log = FrameLog::parse(LOG).unwrap();
+        assert_eq!(log.gaps.len(), 4, "one between each two frames of the show");
+        let g = &log.gaps[0];
+        assert!(close(g.ms, 200.0) && close(g.at, 0.017));
+        assert_eq!(g.show, Some((0.017, 0)));
+        assert_eq!(
+            (g.stage_ms, g.ladder_ms, g.warm_ms),
+            (40.0, Some(0.5), Some(30.0))
+        );
+        assert_eq!(g.held, Some(false));
+        assert!(
+            log.gaps.windows(2).all(|w| w[0].ms >= w[1].ms),
+            "longest first"
+        );
+        assert_eq!(
+            g.to_string(),
+            "200 ms at 0.0 s (show 0.0 s, step 0): stage 40.0 ms, ladder 0.5 ms, \
+             next step's shaders 30.0 ms"
+        );
+        let held: Vec<String> = log
+            .gaps
+            .iter()
+            .filter(|g| g.held == Some(true))
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].ends_with(", held by the ladder"), "{}", held[0]);
+
+        // Many gaps: the longest few are kept, longest first.
+        let mut text = String::from("wall_s,mag,stage_ms,state\n");
+        let mut t = 0.0;
+        for i in 0..40 {
+            t += 0.010 + f64::from(i % 13) * 0.003;
+            text.push_str(&format!("{t:.4},1.0,1.0,playing\n"));
+        }
+        let log = FrameLog::parse(&text).unwrap();
+        assert_eq!(log.gaps.len(), FrameLog::GAPS);
+        assert!(close(log.gaps[0].ms, 46.0), "{:?}", log.gaps[0]);
+        assert!(log.gaps.windows(2).all(|w| w[0].ms >= w[1].ms));
+        assert_eq!(log.gaps[0].show, None, "an older log has no show column");
+        assert_eq!(log.gaps[0].ladder_ms, None);
+        assert_eq!(log.warm_frames, 0);
     }
 }

@@ -461,6 +461,12 @@ impl ForgeApp {
                         .renderer
                         .as_ref()
                         .map(|r| LiveStage::new(r.render_state()));
+                    if self.live.is_some() {
+                        // The clock waits at the start until the stage has
+                        // warmed up; from then on the stage sets the limit
+                        // every frame.
+                        player.set_limit(Some(0.0));
+                    }
                 }
                 self.player = Some(player);
                 self.player_source = Some(source);

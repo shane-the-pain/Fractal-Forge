@@ -51,6 +51,13 @@ const RUNG_BUDGET_BYTES: u64 = 256 << 20;
 /// Jobs handed to the worker at a time: one rendering, one waiting.
 const IN_FLIGHT: usize = 2;
 
+/// GPU time the worker's batches aim for, in milliseconds: the longest it
+/// holds the window's frames back, about a frame and a half at 60 Hz.
+/// Shorter batches would let the window in sooner but cost the ladder
+/// speed (it renders a hundred rungs in under a minute), since every
+/// batch waits for its slowest pixels.
+const BATCH_MS: f64 = 25.0;
+
 /// Whether `doc` at `px` needs more than `f32` arithmetic: an image the
 /// stage cannot render within a frame.
 pub fn is_deep(doc: &Document, px: [u32; 2]) -> bool {
@@ -140,6 +147,9 @@ enum Job {
 
 /// Work done, on the CPU (the worker's device is not the window's).
 enum Done {
+    /// The worker has its passes and shaders and is taking jobs (an
+    /// error if its deep-zoom shaders would not compile).
+    Ready(Option<String>),
     Rung {
         dive: usize,
         index: usize,
@@ -169,6 +179,8 @@ pub struct Ladder {
     showing: usize,
     /// Rungs ahead of the one showing that may be kept.
     ahead: usize,
+    /// The worker has compiled its shaders (see [`Ladder::ready`]).
+    ready: bool,
     /// The first error, for the log.
     pub error: Option<String>,
     /// Rungs and whole views rendered so far.
@@ -276,6 +288,7 @@ impl Ladder {
             step: 0,
             showing: 0,
             ahead,
+            ready: false,
             error: None,
             rendered: 0,
         };
@@ -288,9 +301,17 @@ impl Ladder {
     pub fn pump(&mut self, step: usize, t: f64) {
         self.step = step;
         while let Ok(done) = self.done.try_recv() {
+            if let Done::Ready(error) = done {
+                self.ready = true;
+                if let Some(e) = error {
+                    self.error.get_or_insert(e);
+                }
+                continue;
+            }
             self.in_flight = self.in_flight.saturating_sub(1);
             self.rendered += 1;
             match done {
+                Done::Ready(_) => {}
                 Done::Rung { dive, index, image } => {
                     let rung = &mut self.dives[dive].rungs[index];
                     rung.state = match image {
@@ -402,6 +423,13 @@ impl Ladder {
             |r: &Rung| !r.needed || matches!(r.state, RungState::Ready { .. } | RungState::Failed);
         let gap = dive.rungs.iter().skip(from).position(|r| !covered(r))?;
         Some(dive.rungs[from + gap].at)
+    }
+
+    /// Whether the worker has compiled its shaders and taken its share of
+    /// the GPU: until then, starting the show could cost it frames (the
+    /// live stage waits for this, see [`super::live`]).
+    pub fn ready(&self) -> bool {
+        self.ready
     }
 
     /// Whether every rung and whole view is rendered (for tests and logs).
@@ -566,10 +594,17 @@ pub fn rung_uv(
     [u0 as f32, v0 as f32, u1 as f32, v1 as f32]
 }
 
-/// The worker: renders each job it is given, in order, until the ladder
-/// is dropped.
+/// The worker: compiles its shaders, says it is ready, then renders each
+/// job it is given, in order, until the ladder is dropped. Its GPU also
+/// draws the window, so it renders in short batches (see
+/// [`Renderer::share_gpu`]).
 fn work(device: &wgpu::Device, queue: &wgpu::Queue, jobs: &Receiver<Job>, done: &Sender<Done>) {
     let mut renderer = Renderer::new(device, queue, &ff_color::Palette::default());
+    renderer.share_gpu(BATCH_MS);
+    let prepared = renderer.prepare_deep(device).err();
+    if done.send(Done::Ready(prepared)).is_err() {
+        return;
+    }
     while let Ok(job) = jobs.recv() {
         let result = match job {
             Job::Rung {
@@ -722,6 +757,7 @@ Bottom {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(ladder.error.is_none(), "{:?}", ladder.error);
+        assert!(ladder.ready(), "the worker said it was ready first");
         assert_eq!(ladder.limit(1), None, "every rung is ready");
         assert!(ladder.rendered >= 10, "{} rendered", ladder.rendered);
         // Half way down the dive is deep, and the rungs stand in for it.
