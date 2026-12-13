@@ -22,10 +22,15 @@ clap.workspace = true
 eframe.workspace = true
 egui_dock.workspace = true
 env_logger.workspace = true
+image.workspace = true
 log.workspace = true
 rfd.workspace = true
 serde.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+exr.workspace = true
+tiff.workspace = true
 
 [lints]
 workspace = true

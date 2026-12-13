@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ff_color::{ColorSettings, Gradient, Palette};
 use ff_core::bigfix::{frac_limbs_for, frac_limbs_for_text};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
-use ff_core::{BigComplex, Complex, FeComplex, Location, View, Viewport, DEFAULT_MAX_ITER};
+use ff_core::{BigComplex, Complex, FeComplex, Location, PrecisionMode, View, DEFAULT_MAX_ITER};
 use ff_formats::save::{self, SaveState};
 use ff_formats::{ParEntry, ParView};
 use ff_formula::builtins::{self, BuiltinType};
@@ -76,14 +76,17 @@ pub struct Document {
     /// The `.map` file the palette came from and the colors it gave, while
     /// the palette is that file's (saving then writes `colors=@name`).
     pub palette_map: Option<(String, Palette)>,
-    /// A loaded `center-mag`'s x magnification factor, rotation and skew.
-    /// The canvas does not show them yet, but saving keeps them.
+    /// The x magnification factor, rotation and skew (degrees) of the
+    /// frame, as in `center-mag`.
     pub frame_terms: [f64; 3],
     /// The `.par` entry the image was loaded from, so saving updates it.
     pub origin: Option<Origin>,
     /// The centre at full precision; `view.center` is its nearest `f64`.
     /// Deep zooms move this one (see [`Document::move_view`]).
     pub precise_center: BigComplex,
+    /// The precision mode the user forced from the status bar; `None`
+    /// picks one by depth.
+    pub precision: Option<PrecisionMode>,
 }
 
 /// The `.par` entry an image was loaded from.
@@ -121,6 +124,7 @@ impl Default for Document {
             frame_terms: PLAIN_TERMS,
             origin: None,
             precise_center: BigComplex::from_complex(View::MANDELBROT_DEFAULT.center, 1),
+            precision: None,
         }
     }
 }
@@ -365,19 +369,38 @@ impl Document {
 
     /// Everything the iterate pass needs for a canvas of `size` pixels.
     pub fn formula_params(&self, size: [u32; 2]) -> FormulaParams {
-        let viewport = Viewport::new(self.view, size[0], size[1]);
-        let map = viewport.pixel_map();
+        let location = self.location();
+        let map = location.pixel_map(size);
+        let (magxmag, rotskew) = location.mag_terms();
         FormulaParams {
             program: self.effective_params(),
             frame: FrameConsts {
                 size,
                 center: self.view.center,
-                magxmag: [self.view.mag, 1.0],
-                rotskew: [0.0, 0.0],
+                magxmag,
+                rotskew,
                 pixel_step: map.pixel_step(),
             },
             map,
         }
+    }
+
+    /// Whether `other` shows a different image (for the undo history):
+    /// anything but the color-cycling position and the precision override.
+    pub fn differs_from(&self, other: &Document) -> bool {
+        let mut a = self.colors;
+        let mut b = other.colors;
+        a.cycle = 0.0;
+        b.cycle = 0.0;
+        a != b
+            || self.view != other.view
+            || !same_value(&self.precise_center, &other.precise_center)
+            || self.frame_terms != other.frame_terms
+            || self.source != other.source
+            || self.params != other.params
+            || self.base_max_iter != other.base_max_iter
+            || self.auto_max_iter != other.auto_max_iter
+            || self.palette != other.palette
     }
 
     /// Switches to a built-in type with its default parameters and view.
@@ -487,9 +510,9 @@ impl Document {
     }
 
     /// Fractint's Mandelbrot/Julia toggle: from a Mandelbrot-form type, the
-    /// Julia set for the point at the centre of the view; back again, the
-    /// Mandelbrot form with that point in view.
-    pub fn toggle_julia(&mut self) {
+    /// Julia set for the point `at` (the cursor; the centre of the view if
+    /// `None`); back again, the Mandelbrot form with that point in view.
+    pub fn toggle_julia(&mut self, at: Option<Complex>) {
         let Some(other) = self.counterpart() else {
             return;
         };
@@ -497,7 +520,7 @@ impl Document {
             return;
         };
         let fns = self.params.fns;
-        let point = self.view.center;
+        let point = at.unwrap_or(self.view.center);
         self.frame_terms = PLAIN_TERMS;
         if current.mandel_form {
             let mut params = other.default_params();
@@ -530,6 +553,57 @@ impl Document {
             view.center = julia_point;
             view.mag *= 4.0;
             self.view = view;
+        }
+    }
+
+    /// Fractal Forge's coloring settings that a `.par` entry cannot hold,
+    /// as `key = value` lines (stored in PNG files and bookmarks).
+    pub fn look_text(&self) -> String {
+        let c = &self.colors;
+        let [r, g, b] = c.inside_color;
+        format!(
+            "mode = {}\ndensity = {}\noffset = {}\ninside_color = {r} {g} {b}\nedge_shading = {}\nauto_max_iter = {}\nbase_max_iter = {}\n",
+            c.mode.key(),
+            c.density,
+            c.offset,
+            c.edge_shading,
+            self.auto_max_iter,
+            self.base_max_iter,
+        )
+    }
+
+    /// Applies settings written by [`Self::look_text`]; unknown or broken
+    /// lines are skipped.
+    pub fn apply_look(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            let num = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
+            match key.trim() {
+                "mode" => {
+                    if let Some(m) = ff_color::ColorMode::from_key(value) {
+                        self.colors.mode = m;
+                    }
+                }
+                "density" => self.colors.density = num(value).unwrap_or(self.colors.density),
+                "offset" => self.colors.offset = num(value).unwrap_or(self.colors.offset),
+                "inside_color" => {
+                    let v: Vec<f32> = value.split_whitespace().filter_map(num).collect();
+                    if let [r, g, b] = v[..] {
+                        self.colors.inside_color = [r, g, b].map(|c| c.clamp(0.0, 1.0));
+                    }
+                }
+                "edge_shading" => self.colors.edge_shading = value == "true",
+                "auto_max_iter" => self.auto_max_iter = value == "true",
+                "base_max_iter" => {
+                    if let Ok(n) = value.parse::<u32>() {
+                        self.base_max_iter = n.clamp(2, 10_000_000);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -646,21 +720,67 @@ pub fn scroll_action(
     }
 }
 
+/// Whether two centres are the same number, however many limbs each keeps.
+fn same_value(a: &BigComplex, b: &BigComplex) -> bool {
+    let limbs = a.frac_limbs().max(b.frac_limbs());
+    a.with_frac(limbs) == b.with_frac(limbs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ff_core::Complex;
 
     #[test]
+    fn looks_round_trip_and_broken_ones_change_nothing_wild() {
+        let mut d = Document::default();
+        d.colors.mode = ff_color::ColorMode::Distance;
+        d.colors.density = 3.5;
+        d.colors.edge_shading = true;
+        d.base_max_iter = 1234;
+        let mut e = Document::default();
+        e.apply_look(&d.look_text());
+        assert_eq!(e.colors, d.colors);
+        assert_eq!(e.base_max_iter, 1234);
+        let before = e.colors;
+        for junk in [
+            "",
+            "=",
+            "mode",
+            "mode = nonsense\ndensity = NaN\noffset = inf",
+            "inside_color = 1 2\ninside_color = 5 -3 1e30 4\ninside_color = 5 -3 1e30",
+            "base_max_iter = -1\nbase_max_iter = 99999999999",
+            "\u{0}\u{ffff}=\u{1f600}",
+        ] {
+            e.apply_look(junk);
+        }
+        assert_eq!(e.colors.mode, before.mode);
+        assert_eq!(e.colors.density, before.density);
+        assert_eq!(e.colors.inside_color, [1.0, 0.0, 1.0]);
+        assert_eq!(e.base_max_iter, 1234);
+    }
+
+    #[test]
+    fn syncing_the_precise_centre_is_not_a_change() {
+        let start = Document::default();
+        let mut d = start.clone();
+        d.sync_precise_center();
+        assert!(!d.differs_from(&start));
+        d.view.center.re += 1e-3;
+        d.sync_precise_center();
+        assert!(d.differs_from(&start));
+    }
+
+    #[test]
     fn types_switch_and_julia_toggles() {
         let mut d = Document::default();
         assert_eq!(d.title(), "Mandelbrot");
         d.view.center = Complex::new(-0.75, 0.1);
-        d.toggle_julia();
+        d.toggle_julia(None);
         assert_eq!(d.builtin().map(|t| t.name), Some("julia"));
         assert_eq!(d.params.p[0], Complex::new(-0.75, 0.1));
         assert!(!d.effective_params().ismand);
-        d.toggle_julia();
+        d.toggle_julia(None);
         assert_eq!(d.builtin().map(|t| t.name), Some("mandel"));
         assert_eq!(d.view.center, Complex::new(-0.75, 0.1));
         let newton = builtins::find("newton").unwrap();

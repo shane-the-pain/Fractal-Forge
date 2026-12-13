@@ -4,13 +4,22 @@
 
 //! Fractal Forge desktop application.
 
+mod actions;
 mod app;
+mod bookmarks;
 mod canvas;
 mod colors;
 mod document;
+mod export;
+mod history;
 mod library;
+mod navigate;
+mod preview;
 mod saving;
+mod scrub;
 mod settings;
+#[cfg(test)]
+mod test_gpu;
 mod theme;
 
 use std::path::PathBuf;

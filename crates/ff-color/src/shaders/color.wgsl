@@ -24,8 +24,8 @@ struct ColorParams {
     range_hi: u32,
     cycle_shift: u32,       // classic cycling position, in entries, within the range
     options: u32,           // OPT_*
-    _pad0: u32,
-    _pad1: u32,
+    row_offset: u32,        // first row this dispatch colors (gid.y counts from it)
+    row_end: u32,           // end of its rows (whole workgroups overshoot)
 }
 
 struct Record {
@@ -188,12 +188,13 @@ fn gradient_color(t: f32) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.size.x || gid.y >= params.size.y) {
+    let row = gid.y + params.row_offset;
+    if (gid.x >= params.size.x || row >= params.size.y || row >= params.row_end) {
         return;
     }
     let x = i32(gid.x);
-    let y = i32(gid.y);
-    let rec = records[gid.y * params.size.x + gid.x];
+    let y = i32(row);
+    let rec = records[row * params.size.x + gid.x];
     let escaped = (rec.flags & FLAG_ESCAPED) != 0u;
     let d = vec2<f32>(rec.data0, rec.data1);
     var color: vec3<f32>;
@@ -226,5 +227,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             color = color * (0.15 + 0.85 * smoothstep(0.0, 1.0, distance_px(x, y)));
         }
     }
-    textureStore(output, vec2<i32>(gid.xy), vec4<f32>(color, 1.0));
+    textureStore(output, vec2<i32>(x, y), vec4<f32>(color, 1.0));
 }

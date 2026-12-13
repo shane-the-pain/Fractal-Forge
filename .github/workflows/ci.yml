@@ -133,6 +133,20 @@ jobs:
             ./target/release/ff-cli bench-cycle --backend ${{ matrix.backend }} \
               --width 3840 --height 2160 --frames 120 --markdown $limit
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Progressive rendering (M5 target UI frames under 16 ms while rendering)
+        run: |
+          # The canvas gives the GPU one batch of rows per frame; this times
+          # those batches. Only the macOS runner has a real GPU, so the limit
+          # is enforced there alone.
+          limit=""
+          if [ "${{ matrix.backend }}" = "metal" ]; then limit="--max-p95-ms 16"; fi
+          {
+            echo
+            ./target/release/ff-cli bench-progressive --backend ${{ matrix.backend }} --markdown $limit
+            echo
+            ./target/release/ff-cli bench-progressive --backend ${{ matrix.backend }} --markdown $limit \
+              --center-mag=-0.74364/0.13182/800 --max-iter 20000
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Deep zoom (M4 targets 1e-100 at 1080p with 100k iterations under 10 s, 1e-300 without glitches)
         run: |
           # Only the macOS runner has a real GPU; elsewhere one run without a time limit is enough.
@@ -154,6 +168,37 @@ jobs:
         with:
           name: render-${{ matrix.backend }}
           path: out/
+          if-no-files-found: error
+
+  macos-package:
+    name: macOS package (universal .dmg)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # Unsigned (ad-hoc) until a Developer ID certificate and a notarytool
+      # profile are set up as secrets; see packaging/macos/build-dmg.sh.
+      - name: Build Fractal Forge.app and the .dmg
+        run: packaging/macos/build-dmg.sh
+      - name: Check the bundle
+        run: |
+          app="dist/Fractal Forge.app"
+          lipo -archs "$app/Contents/MacOS/fractal-forge" | tee archs.txt
+          grep -q arm64 archs.txt && grep -q x86_64 archs.txt
+          plutil -p "$app/Contents/Info.plist"
+          ls -la "$app/Contents/Resources" dist/
+          {
+            echo "### macOS package"
+            echo
+            echo "$(ls dist/*.dmg | xargs -n1 basename): $(du -h dist/*.dmg | cut -f1), architectures $(cat archs.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
           if-no-files-found: error
 
   frm-corpus:
@@ -223,7 +268,7 @@ jobs:
           if-no-files-found: error
 
   fuzz:
-    name: Fuzz the file readers (3 x 60 s)
+    name: Fuzz the file readers (4 x 60 s)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -239,9 +284,13 @@ jobs:
           cp crates/ff-formula/src/builtins.frm fuzz/corpus/frm/
           cp crates/ff-cli/tests/fixtures/*.par fuzz/corpus/par/
           cp crates/ff-cli/tests/fixtures/*.map fuzz/corpus/map/
+          mkdir -p fuzz/corpus/png
+          cp fuzz/seeds/*.png fuzz/corpus/png/
       - name: Fuzz the .frm reader, compiler and interpreter
         run: cargo fuzz run frm -- -max_total_time=60
       - name: Fuzz the .par reader
         run: cargo fuzz run par -- -max_total_time=60
       - name: Fuzz the .map reader and inline colors
         run: cargo fuzz run map -- -max_total_time=60
+      - name: Fuzz the PNG metadata readers
+        run: cargo fuzz run png -- -max_total_time=60

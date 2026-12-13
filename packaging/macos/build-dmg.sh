@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Builds "Fractal Forge.app" as a universal (Apple Silicon + Intel) binary
+# and packs it into a .dmg. Run on macOS from the repository root:
+#
+#   packaging/macos/build-dmg.sh            # -> dist/FractalForge-<version>.dmg
+#
+# Without signing settings the app is ad-hoc signed: it runs on this Mac,
+# and elsewhere after right-click > Open (Gatekeeper asks once). Signing and
+# notarization turn on when these environment variables are set; their
+# values belong in the keychain or in CI secrets, never in this repository:
+#
+#   FF_SIGN_IDENTITY        "Developer ID Application: ..." certificate name
+#                           in the keychain; signs with the hardened runtime
+#   FF_NOTARY_PROFILE       a notarytool keychain profile (made once with
+#                           `xcrun notarytool store-credentials`); submits
+#                           the .dmg for notarization and staples the ticket
+#   FF_BUNDLE_ID            bundle identifier (default app.fractalforge.FractalForge)
+#   FF_ARCHS                "universal" (default), "arm64" or "x86_64"
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+root=$(pwd)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+bundle_id=${FF_BUNDLE_ID:-app.fractalforge.FractalForge}
+archs=${FF_ARCHS:-universal}
+dist="$root/dist"
+app="$dist/Fractal Forge.app"
+dmg="$dist/FractalForge-$version.dmg"
+
+if [ "$(uname)" != "Darwin" ]; then
+  echo "build-dmg.sh runs on macOS only" >&2
+  exit 1
+fi
+
+case "$archs" in
+  universal) targets="aarch64-apple-darwin x86_64-apple-darwin" ;;
+  arm64) targets="aarch64-apple-darwin" ;;
+  x86_64) targets="x86_64-apple-darwin" ;;
+  *) echo "FF_ARCHS must be universal, arm64 or x86_64" >&2; exit 1 ;;
+esac
+
+# The app supports macOS 11 and later (Info.plist says the same).
+export MACOSX_DEPLOYMENT_TARGET=11.0
+binaries=()
+for t in $targets; do
+  rustup target add "$t" >/dev/null
+  cargo build --release --locked -p ff-app --target "$t"
+  binaries+=("target/$t/release/fractal-forge")
+done
+
+rm -rf "$app" "$dmg"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/fractal-forge"
+lipo -info "$app/Contents/MacOS/fractal-forge"
+sed -e "s/@VERSION@/$version/g" -e "s/@BUNDLE_ID@/$bundle_id/g" \
+  packaging/macos/Info.plist.in > "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+cp LICENSE NOTICE.md "$app/Contents/Resources/"
+
+# The icon is a fractal rendered by ff-cli, so no image file is committed.
+icon_work=$(mktemp -d)
+cargo build --release --locked -p ff-cli
+./target/release/ff-cli render --width 1024 --height 1024 \
+  --center-mag=-0.7436447860/0.1318252536/180 --max-iter 3000 \
+  -o "$icon_work/icon.png"
+iconset="$icon_work/AppIcon.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$icon_work/icon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z "$double" "$double" "$icon_work/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+rm -rf "$icon_work"
+
+if [ -n "${FF_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$FF_SIGN_IDENTITY" "$app"
+else
+  echo "FF_SIGN_IDENTITY is not set: ad-hoc signing (not for distribution)"
+  codesign --force --sign - "$app"
+fi
+codesign --verify --strict --verbose=2 "$app"
+
+staging=$(mktemp -d)
+cp -R "$app" "$staging/"
+ln -s /Applications "$staging/Applications"
+hdiutil create -volname "Fractal Forge" -srcfolder "$staging" -ov -format UDZO "$dmg"
+rm -rf "$staging"
+
+if [ -n "${FF_SIGN_IDENTITY:-}" ]; then
+  codesign --force --timestamp --sign "$FF_SIGN_IDENTITY" "$dmg"
+fi
+if [ -n "${FF_NOTARY_PROFILE:-}" ]; then
+  xcrun notarytool submit "$dmg" --keychain-profile "$FF_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$dmg"
+  spctl --assess --type open --context context:primary-signature --verbose "$dmg"
+fi
+
+echo "built $dmg"

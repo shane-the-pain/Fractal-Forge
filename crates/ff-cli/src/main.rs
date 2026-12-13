@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use ff_cli::cpu::{render_cpu, CpuPrecision};
 use ff_cli::{
     parse_center_mag_text, BenchResult, CycleBenchResult, DeepBenchResult, Fractal,
-    HeadlessRenderer, ParOrigin, RenderRequest,
+    HeadlessRenderer, ParOrigin, ProgressiveBenchResult, RenderRequest, FRAME_BUDGET_MS,
 };
 use ff_color::{ColorMode, Palette};
 use ff_core::bigfix::{frac_limbs_for, BigComplex};
@@ -77,6 +77,21 @@ enum Command {
         /// Exit with an error if the median wall time exceeds this many milliseconds.
         #[arg(long)]
         max_median_ms: Option<f64>,
+        /// Also print the result as Markdown (for CI job summaries).
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Replay the canvas's progressive rendering and time each frame's GPU
+    /// batch (M5 target: UI frames under 16 ms while rendering).
+    BenchProgressive {
+        #[command(flatten)]
+        image: ImageArgs,
+        /// Timed renders, after one untimed render that sizes the batches.
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        /// Exit with an error if the 95th-percentile batch exceeds this many milliseconds.
+        #[arg(long)]
+        max_p95_ms: Option<f64>,
         /// Also print the result as Markdown (for CI job summaries).
         #[arg(long)]
         markdown: bool,
@@ -490,6 +505,31 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::BenchProgressive {
+            image,
+            runs,
+            max_p95_ms,
+            markdown,
+        } => {
+            if runs == 0 {
+                bail!("--runs must be at least 1");
+            }
+            let req = image.request()?;
+            if matches!(req.deep_plan(), Ok(Some(_))) {
+                bail!("the progressive benchmark renders f32 images; this view is a deep zoom");
+            }
+            let mut renderer = image.renderer()?;
+            let result = renderer.bench_progressive(&req, runs)?;
+            print_progressive_bench(&req, &result, markdown);
+            if let Some(limit) = max_p95_ms {
+                if result.frame_ms.p95 > limit {
+                    bail!(
+                        "95th-percentile batch {:.2} ms exceeds the {limit} ms limit",
+                        result.frame_ms.p95
+                    );
+                }
+            }
+        }
         Command::BenchDeep {
             image,
             runs,
@@ -787,6 +827,53 @@ fn print_bench(req: &RenderRequest, r: &BenchResult, markdown: bool) {
             r.wall_ms.median,
             r.wall_ms.p95,
             gpu
+        );
+    }
+}
+
+fn print_progressive_bench(req: &RenderRequest, r: &ProgressiveBenchResult, markdown: bool) {
+    println!(
+        "progressive: {}×{} {}, max_iter {}, {} batches per image ({} for the preview) on {}",
+        r.size[0], r.size[1], req.fractal.title, r.max_iter, r.frames, r.preview_frames, r.adapter
+    );
+    println!(
+        "batch (one frame's GPU work), {} timed renders: min {:.2}  median {:.2}  p95 {:.2}  max {:.2} ms; {} over {} ms",
+        r.runs,
+        r.frame_ms.min,
+        r.frame_ms.median,
+        r.frame_ms.p95,
+        r.max_ms,
+        r.over_budget,
+        FRAME_BUDGET_MS
+    );
+    println!(
+        "first render (batch sizes still a guess): slowest batch {:.2} ms",
+        r.first_render_max_ms
+    );
+    println!(
+        "preview covers the canvas after {:.0} ms; full image after {:.0} ms",
+        r.preview_ms, r.total_ms
+    );
+    if markdown {
+        println!();
+        println!(
+            "| Adapter | Fractal | Size | Max iter | Batches | Batch median (ms) | Batch p95 (ms) | Batch max (ms) | Over 16 ms | Preview (ms) | Full image (ms) |"
+        );
+        println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+        println!(
+            "| {} | {} | {}×{} | {} | {} | {:.2} | {:.2} | {:.2} | {} | {:.0} | {:.0} |",
+            r.adapter,
+            req.fractal.title,
+            r.size[0],
+            r.size[1],
+            r.max_iter,
+            r.frames,
+            r.frame_ms.median,
+            r.frame_ms.p95,
+            r.max_ms,
+            r.over_budget,
+            r.preview_ms,
+            r.total_ms
         );
     }
 }

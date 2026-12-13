@@ -266,8 +266,8 @@ impl Gen<'_> {
             Predef::P5 => "params.p5".into(),
             Predef::Pi => "vec2<f32>(F_PI, 0.0)".into(),
             Predef::E => "vec2<f32>(F_E, 0.0)".into(),
-            Predef::WhiteSq => "vec2<f32>(f32((gid.x + gid.y) & 1u), 0.0)".into(),
-            Predef::ScrnPix => "vec2<f32>(f32(gid.x), f32(gid.y))".into(),
+            Predef::WhiteSq => "vec2<f32>(f32((abs_col + abs_row) & 1u), 0.0)".into(),
+            Predef::ScrnPix => "vec2<f32>(f32(abs_col), f32(abs_row))".into(),
             Predef::ScrnMax => "params.scrnmax".into(),
             Predef::MaxIt => "vec2<f32>(f32(params.max_iter), 0.0)".into(),
             Predef::IsMand => "vec2<f32>(params.ismand, 0.0)".into(),
@@ -413,11 +413,17 @@ impl Gen<'_> {
         self.out.push_str("@compute @workgroup_size(8, 8, 1)\n");
         self.out
             .push_str("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n");
-        self.line("if (gid.x >= params.size.x || gid.y >= params.size.y) {");
+        // A dispatch covers rows from `row_offset` on (bands); `origin` is
+        // where this image sits in the whole picture (export tiles).
+        self.line("let col = gid.x;");
+        self.line("let row = gid.y + params.row_offset;");
+        self.line("if (col >= params.size.x || row >= params.size.y || row >= params.row_end) {");
         self.line("    return;");
         self.line("}");
-        self.line("let index = gid.y * params.size.x + gid.x;");
-        self.line("let pixel = pixel_coord(gid.x, gid.y);");
+        self.line("let abs_col = col + params.origin.x;");
+        self.line("let abs_row = row + params.origin.y;");
+        self.line("let index = row * params.size.x + col;");
+        self.line("let pixel = pixel_coord(col, row);");
         self.line(
             "if ((params.options & OPT_INTERIOR_SHORTCUT) != 0u && in_cardioid_or_bulb(pixel)) {",
         );
@@ -436,7 +442,7 @@ impl Gen<'_> {
         for v in hoisted {
             self.line(&format!("var t{v}: vec2<f32>;"));
         }
-        self.line("var rng = pixel_state(params.rand_seed, gid.x, gid.y);");
+        self.line("var rng = pixel_state(params.rand_seed, abs_col, abs_row);");
         self.renew_rand();
         self.line("var last = vec2<f32>(0.0, 0.0);");
         self.line("// initialization");

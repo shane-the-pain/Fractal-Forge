@@ -184,8 +184,8 @@ impl ColorTools {
         doc.set_palette("random", Palette::random(self.seed, style, len));
     }
 
-    /// The "Coloring" section of the inspector.
-    pub fn inspector_ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+    /// The inspector's Coloring tab: mode, inside and outside, smoothing.
+    pub fn coloring_ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         egui::Grid::new("coloring")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -198,24 +198,6 @@ impl ColorTools {
                             ui.selectable_value(&mut doc.colors.mode, m, m.label());
                         }
                     });
-                ui.end_row();
-
-                ui.label("Palette");
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("palette")
-                        .selected_text(doc.palette_name.clone())
-                        .show_ui(ui, |ui| self.palette_menu(ui, doc));
-                    if ui
-                        .button("Edit…")
-                        .on_hover_text("Open the palette editor")
-                        .clicked()
-                    {
-                        self.editor_open = true;
-                    }
-                });
-                ui.end_row();
-                ui.label("");
-                palette_strip(ui, &doc.palette, None);
                 ui.end_row();
 
                 ui.label("Inside");
@@ -237,12 +219,24 @@ impl ColorTools {
                     });
                     ui.end_row();
                 } else {
-                    ui.label("Density");
+                    crate::scrub::scrub_label(
+                        ui,
+                        "Density",
+                        &mut doc.colors.density,
+                        0.005,
+                        0.01..=8.0,
+                    );
                     ui.add(
                         egui::Slider::new(&mut doc.colors.density, 0.01..=8.0).logarithmic(true),
                     );
                     ui.end_row();
-                    ui.label("Offset");
+                    crate::scrub::scrub_label(
+                        ui,
+                        "Offset",
+                        &mut doc.colors.offset,
+                        0.002,
+                        0.0..=1.0,
+                    );
                     ui.add(egui::Slider::new(&mut doc.colors.offset, 0.0..=1.0));
                     ui.end_row();
                     if matches!(doc.colors.inside, InsideMode::Color(_)) {
@@ -265,7 +259,13 @@ impl ColorTools {
                         || (doc.colors.mode == ColorMode::Classic
                             && doc.colors.outside == OutsideMode::Fmod);
                 if uses_proximity {
-                    ui.label("Proximity");
+                    crate::scrub::scrub_label(
+                        ui,
+                        "Proximity",
+                        &mut doc.colors.proximity,
+                        0.001,
+                        1e-6..=1e6,
+                    );
                     ui.add(
                         egui::DragValue::new(&mut doc.colors.proximity)
                             .speed(0.001)
@@ -274,9 +274,31 @@ impl ColorTools {
                     ui.end_row();
                 }
             });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Recoloring and cycling never re-iterate the fractal.")
+                .weak()
+                .small(),
+        );
+    }
 
-        ui.add_space(6.0);
+    /// The inspector's Palette tab: the palette, cycling and the editor.
+    pub fn palette_ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         ui.horizontal(|ui| {
+            ui.label("Palette");
+            egui::ComboBox::from_id_salt("palette")
+                .selected_text(doc.palette_name.clone())
+                .show_ui(ui, |ui| self.palette_menu(ui, doc));
+            if ui
+                .button("⧉")
+                .on_hover_text("Open the editor in its own window")
+                .clicked()
+            {
+                self.editor_open = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             let c = &mut self.cycling;
             let label = if c.playing { "⏸ Pause" } else { "▶ Cycle" };
             if ui
@@ -298,14 +320,20 @@ impl ColorTools {
             )
             .on_hover_text("Speed in palette entries per second (↑ / ↓ while cycling)");
         });
-        ui.label(
-            RichText::new("Recoloring and cycling never re-iterate the fractal.")
-                .weak()
-                .small(),
-        );
         if let Some(m) = &self.message {
             ui.label(RichText::new(m).small());
         }
+        ui.separator();
+        if !self.editor_open {
+            self.editor_ui(ui, doc);
+        } else {
+            ui.label(RichText::new("The editor is open in its own window.").weak());
+        }
+    }
+
+    /// Toggles cycling (the toolbar button and `c`).
+    pub fn toggle_cycling(&mut self) {
+        self.cycling.playing = !self.cycling.playing;
     }
 
     fn palette_menu(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
@@ -344,6 +372,8 @@ impl ColorTools {
         let mut open = self.editor_open;
         egui::Window::new("Palette editor")
             .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .default_width(560.0)
             .resizable(true)
             .show(ctx, |ui| self.editor_ui(ui, doc));
@@ -359,17 +389,17 @@ impl ColorTools {
         e.lo = e.lo.min(last);
         e.hi = e.hi.clamp(e.lo, last);
 
-        ui.horizontal(|ui| {
+        // Rows wrap rather than run past a narrow inspector: a row wider
+        // than the panel would also widen, and so clip, every row after it.
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&doc.palette_name).strong());
             ui.label(format!("{} colors", doc.palette.len()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Save .map…").clicked() {
-                    self.message = save_map(doc);
-                }
-                if ui.button("Load .map…").clicked() {
-                    self.message = load_map(doc);
-                }
-            });
+            if ui.button("Load .map…").clicked() {
+                self.message = load_map(doc);
+            }
+            if ui.button("Save .map…").clicked() {
+                self.message = save_map(doc);
+            }
         });
         let e = &mut self.editor;
         if let Some((lo, hi)) = palette_strip(ui, &doc.palette, Some((e.lo, e.hi))) {
@@ -379,7 +409,14 @@ impl ColorTools {
         // Gradient stops, while the palette is still a gradient.
         if let Some(mut g) = doc.gradient.clone() {
             ui.separator();
-            ui.label(RichText::new("Gradient").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Gradient").strong());
+                ui.label(
+                    RichText::new("double-click the strip to add a stop")
+                        .weak()
+                        .small(),
+                );
+            });
             if gradient_ui(ui, &mut g, &mut e.stop) {
                 let entries = doc.palette.len();
                 let name = doc.palette_name.clone();
@@ -656,7 +693,7 @@ fn gradient_ui(ui: &mut egui::Ui, g: &mut Gradient, selected: &mut usize) -> boo
         }
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let s = &mut stops[*selected];
         ui.label(format!("Stop {} at {:.3}", *selected + 1, s.pos));
         if egui::color_picker::color_edit_button_srgb(ui, &mut s.color).changed() {
@@ -688,7 +725,7 @@ fn gradient_ui(ui: &mut egui::Ui, g: &mut Gradient, selected: &mut usize) -> boo
             changed = true;
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button("Remove stop")
             .on_hover_text("The first and last stops stay")
@@ -700,12 +737,6 @@ fn gradient_ui(ui: &mut egui::Ui, g: &mut Gradient, selected: &mut usize) -> boo
             *selected -= 1;
             changed = true;
         }
-        ui.label(
-            RichText::new("Double-click the strip to add a stop")
-                .weak()
-                .small(),
-        );
-        ui.separator();
         ui.label("Blend");
         let before = blend;
         egui::ComboBox::from_id_salt("blend")
@@ -784,7 +815,7 @@ fn grid_ui(
         }
     }
     let mut edited = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut c = palette.get(*lo);
         ui.label(format!("Entry {lo}"));
         if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {

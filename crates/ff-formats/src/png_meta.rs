@@ -18,6 +18,19 @@ pub const PAR_KEYWORD: &str = "fractal-forge.par";
 /// its exact colors without that file.
 pub const MAP_KEYWORD: &str = "fractal-forge.map";
 
+/// The text chunk keyword for Fractal Forge's own coloring settings (mode,
+/// density, offset and so on), which a `.par` entry cannot say.
+pub const LOOK_KEYWORD: &str = "fractal-forge.look";
+
+/// The text of chunk `keyword`, if the PNG has one.
+pub fn png_text(bytes: &[u8], keyword: &str) -> Option<String> {
+    png_texts(bytes)
+        .ok()?
+        .into_iter()
+        .find(|(k, _)| k == keyword)
+        .map(|(_, t)| t)
+}
+
 /// The text chunks that store an image's parameters: the `.par` text, the
 /// palette as a `.map` file if the entry names one, and `Software`.
 pub fn par_chunks(par: &str, palette: &[[u8; 3]]) -> Vec<(&'static str, String)> {
@@ -82,6 +95,60 @@ pub fn encode_png(
     Ok(out)
 }
 
+/// Writes a PNG a band of rows at a time, so images too big for memory
+/// (a 16K export is a gigabyte of RGBA) stream straight to disk.
+pub struct RowWriter<W: std::io::Write + 'static> {
+    stream: png::StreamWriter<'static, W>,
+    row_bytes: usize,
+}
+
+impl<W: std::io::Write + 'static> std::fmt::Debug for RowWriter<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowWriter")
+            .field("row_bytes", &self.row_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<W: std::io::Write + 'static> RowWriter<W> {
+    /// Starts an 8-bit RGBA PNG of `width × height` with `texts` as text
+    /// chunks (as [`encode_png`] writes them).
+    pub fn new(out: W, width: u32, height: u32, texts: &[(&str, &str)]) -> Result<Self, String> {
+        let mut enc = png::Encoder::new(out, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        for &(keyword, text) in texts {
+            let latin1 = text.chars().all(|c| (c as u32) < 256);
+            if latin1 {
+                enc.add_text_chunk(keyword.to_string(), text.to_string())
+            } else {
+                enc.add_itxt_chunk(keyword.to_string(), text.to_string())
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        let writer = enc.write_header().map_err(|e| e.to_string())?;
+        let stream = writer.into_stream_writer().map_err(|e| e.to_string())?;
+        Ok(Self {
+            stream,
+            row_bytes: width as usize * 4,
+        })
+    }
+
+    /// Appends whole rows of RGBA pixels.
+    pub fn write_rows(&mut self, rgba: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        if !rgba.len().is_multiple_of(self.row_bytes) {
+            return Err("partial row".into());
+        }
+        self.stream.write_all(rgba).map_err(|e| e.to_string())
+    }
+
+    /// Finishes the file; fails if rows are missing.
+    pub fn finish(self) -> Result<(), String> {
+        self.stream.finish().map_err(|e| e.to_string())
+    }
+}
+
 /// The text chunks before the image data of a PNG file, as keyword and text.
 pub fn png_texts(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
     let decoder = png::Decoder::new(Cursor::new(bytes));
@@ -121,6 +188,32 @@ pub fn is_png(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_writer_streams_the_same_png() {
+        let (w, h) = (3u32, 4u32);
+        let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 7) as u8).collect();
+        let texts = [(PAR_KEYWORD, "x { type=mandel }")];
+        let whole = encode_png(w, h, &rgba, &texts).unwrap();
+        let path = std::env::temp_dir().join(format!("ff-rows-{}.png", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut rw = RowWriter::new(file, w, h, &texts).unwrap();
+            rw.write_rows(&rgba[..(w * 4) as usize]).unwrap();
+            rw.write_rows(&rgba[(w * 4) as usize..]).unwrap();
+            rw.finish().unwrap();
+        }
+        let out = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let decode = |bytes: &[u8]| {
+            let mut r = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+            let mut buf = vec![0; r.output_buffer_size().unwrap()];
+            r.next_frame(&mut buf).unwrap();
+            buf
+        };
+        assert_eq!(decode(&out), decode(&whole));
+        assert_eq!(png_par_text(&out).as_deref(), Some("x { type=mandel }"));
+    }
 
     #[test]
     fn parameters_round_trip_through_a_png() {

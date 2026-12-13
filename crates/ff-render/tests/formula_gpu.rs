@@ -21,7 +21,7 @@ use ff_formula::builtins::{BuiltinType, BUILTIN_TYPES};
 use ff_formula::testgen::{random_formula, Rng};
 use ff_formula::{FrmFile, Interpreter, PixelInput, PixelOutcome};
 use ff_render::{
-    read_records, BackendChoice, FormulaParams, FormulaPass, GpuContext, RenderTarget,
+    read_records, BackendChoice, Band, FormulaParams, FormulaPass, GpuContext, RenderTarget,
 };
 
 struct Gpu {
@@ -444,4 +444,120 @@ fn orbit_tracks_match_the_cpu() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Rendering in row bands (as the canvas does, a few per frame), or as tiles
+/// of a larger picture (as big exports do), gives exactly the records of one
+/// whole-image dispatch, also for formulas that use `rand`, `scrnpix` and
+/// `whitesq`, which depend on the pixel's place in the whole picture.
+#[test]
+fn bands_and_tiles_match_the_whole_image() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let text = "Placed { z = pixel + 0.02 * rand + 0.0005 * scrnpix + 0.01 * whitesq:\n\
+                z = sqr(z) + pixel\n\
+                |z| <= 4 }\n";
+    let file = FrmFile::parse(Some("placed.frm"), text);
+    let program = file.compile(&file.entries[0]).expect("compiles");
+    let size = [96, 70];
+    let map = PixelMap::from_corners(size, [-2.0, 1.0, -1.2, 1.2], None);
+    let params = FormulaParams {
+        map,
+        program: ProgramParams {
+            max_iter: 80,
+            rand_seed: 1234,
+            ..ProgramParams::default()
+        },
+        frame: FrameConsts {
+            size,
+            center: map.center,
+            pixel_step: map.pixel_step(),
+            ..FrameConsts::default()
+        },
+    };
+    let whole = gpu.records(&program, &params);
+    let device = gpu.ctx.device.clone();
+    let queue = gpu.ctx.queue.clone();
+    let shader = gpu
+        .pass
+        .shader(&device, &program, &params.program)
+        .expect("shader");
+    let [w, h] = size;
+
+    // Bands of 9 rows, one submission each.
+    let target = RenderTarget::new(&device, w, h);
+    let mut row = 0;
+    while row < h {
+        let band = Band {
+            rows: row..(row + 9).min(h),
+            origin: [0, 0],
+        };
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        gpu.pass.encode_band(
+            &device,
+            &queue,
+            &mut encoder,
+            &target,
+            &shader,
+            &params,
+            &band,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        row += 9;
+    }
+    let banded = read_records(&device, &queue, &target, w, h);
+    assert!(
+        banded == whole,
+        "banded render differs from the whole image"
+    );
+
+    // Tiles of 40×30 (smaller at the right and bottom edges).
+    let (tw, th) = (40, 30);
+    let mut tiled = vec![PixelRecord::default(); (w * h) as usize];
+    for y0 in (0..h).step_by(th as usize) {
+        for x0 in (0..w).step_by(tw as usize) {
+            let (cw, ch) = ((w - x0).min(tw), (h - y0).min(th));
+            let part = FormulaParams {
+                map: params.map.sub_map(x0, y0, cw, ch),
+                ..params.clone()
+            };
+            let target = RenderTarget::new(&device, cw, ch);
+            let band = Band {
+                rows: 0..ch,
+                origin: [x0, y0],
+            };
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            gpu.pass.encode_band(
+                &device,
+                &queue,
+                &mut encoder,
+                &target,
+                &shader,
+                &part,
+                &band,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+            let records = read_records(&device, &queue, &target, cw, ch);
+            for r in 0..ch {
+                for c in 0..cw {
+                    tiled[((y0 + r) * w + x0 + c) as usize] = records[(r * cw + c) as usize];
+                }
+            }
+        }
+    }
+    // The tile centres are rounded to f32 separately, so a pixel may move by
+    // an ulp; escape counts then differ only at chaotic boundary points.
+    let differ = tiled
+        .iter()
+        .zip(&whole)
+        .filter(|(a, b)| a.count() != b.count())
+        .count();
+    assert!(
+        differ * 200 <= whole.len(),
+        "{differ} of {} tiled pixels differ",
+        whole.len()
+    );
 }

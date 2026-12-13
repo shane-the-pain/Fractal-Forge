@@ -46,6 +46,10 @@ log = "0.4"
 # PNG text chunks for embedded parameters (MIT/Apache-2.0; already used by `image`).
 png = "0.18"
 pollster = "1"
+# 16-bit TIFF export (MIT; already used by `image`), uncompressed.
+tiff = { version = "0.11", default-features = false }
+# OpenEXR export (BSD-3-Clause), single-threaded.
+exr = { version = "1", default-features = false }
 # Native file dialogs (MIT). Default features: XDG portal on Linux, no GTK.
 rfd = "0.18"
 # Settings file (MIT/Apache-2.0).

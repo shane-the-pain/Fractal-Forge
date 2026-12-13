@@ -2,6 +2,7 @@ target/
 .DS_Store
 *.profraw
 /out/
+/dist/
 
 # Secrets and private files must never be committed (see CLAUDE.md).
 .env

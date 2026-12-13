@@ -12,6 +12,8 @@ publish.workspace = true
 ff-core.workspace = true
 ff-formula.workspace = true
 png.workspace = true
+tiff.workspace = true
+exr.workspace = true
 
 [lints]
 workspace = true
