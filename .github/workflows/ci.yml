@@ -186,7 +186,8 @@ jobs:
         env:
           FF_PAR_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/pars
           FF_FRM_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/formulas
-          FF_CORPUS_OUT: corpus-renders
+          # cargo runs tests from the crate directory, so the path must be absolute.
+          FF_CORPUS_OUT: ${{ runner.temp }}/corpus-renders
           FF_REQUIRE_CORPUS: "1"
           FF_REQUIRE_GPU: "1"
           WGPU_BACKEND: vulkan
@@ -201,7 +202,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: corpus-renders
-          path: corpus-renders/
+          path: ${{ runner.temp }}/corpus-renders/
           if-no-files-found: error
 
   fuzz:
