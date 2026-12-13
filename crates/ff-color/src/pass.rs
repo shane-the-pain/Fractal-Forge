@@ -141,6 +141,13 @@ impl Default for ColorFrame {
 }
 
 impl ColorFrame {
+    /// The frame facts for drawn fractals, whose records hold palette
+    /// indices up to 255 (see `ff_render::GeometryPass`).
+    pub const DRAWN: ColorFrame = ColorFrame {
+        max_iter: 256,
+        degree: 2.0,
+    };
+
     /// The frame facts for records iterated with `params`.
     pub fn for_params(params: &ProgramParams) -> Self {
         Self {
@@ -156,6 +163,24 @@ impl ColorFrame {
 }
 
 impl ColorSettings {
+    /// The look drawn fractals open with. `indexed`: lines and per-map
+    /// colors in Fractint's palette indices on color 0. Otherwise point
+    /// densities run along the first half of the gradient, from faint (dark
+    /// blue in "Forge") to dense (white-hot), on the dark inside color.
+    pub fn drawn(indexed: bool) -> Self {
+        if indexed {
+            Self::classic(InsideMode::Color(0), OutsideMode::Iter)
+        } else {
+            Self {
+                mode: ColorMode::Smooth,
+                density: 0.47,
+                offset: 0.05,
+                inside: InsideMode::Color(0),
+                ..Self::default()
+            }
+        }
+    }
+
     /// Fractint's classic look: classic mode with these `inside=` and
     /// `outside=` settings and everything else at the defaults.
     pub fn classic(inside: InsideMode, outside: OutsideMode) -> Self {

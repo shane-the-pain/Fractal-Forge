@@ -202,7 +202,7 @@ jobs:
           if-no-files-found: error
 
   frm-corpus:
-    name: Fractint corpus (M1 .frm, M3 .par)
+    name: Fractint corpus (M1 .frm, M3 .par, M6 .l .ifs)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -220,7 +220,8 @@ jobs:
           apt-get download xfractint
           sha256sum xfractint_*.deb
           dpkg-deb -x xfractint_*.deb pkg
-          ls pkg/usr/share/xfractint/formulas pkg/usr/share/xfractint/pars
+          ls pkg/usr/share/xfractint/formulas pkg/usr/share/xfractint/pars \
+            pkg/usr/share/xfractint/lsystem pkg/usr/share/xfractint/ifs
       - name: Parse and compile every formula
         env:
           FF_FRM_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/formulas
@@ -266,9 +267,29 @@ jobs:
           name: corpus-renders
           path: ${{ runner.temp }}/corpus-renders/
           if-no-files-found: error
+      - name: Render every .l and .ifs entry (M6)
+        env:
+          FF_L_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/lsystem
+          FF_IFS_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/ifs
+          FF_CORPUS_OUT: ${{ runner.temp }}/drawn-renders
+          FF_REQUIRE_CORPUS: "1"
+          FF_REQUIRE_GPU: "1"
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo test --release -p ff-cli --test drawn every_corpus_entry_renders -- --nocapture 2>&1 | tee drawn.log
+          {
+            echo "### .l and .ifs corpus renders"
+            echo
+            grep -E "^drawn corpus: " drawn.log
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drawn-renders
+          path: ${{ runner.temp }}/drawn-renders/
+          if-no-files-found: error
 
   fuzz:
-    name: Fuzz the file readers (4 x 60 s)
+    name: Fuzz the file readers (6 x 60 s)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -286,6 +307,9 @@ jobs:
           cp crates/ff-cli/tests/fixtures/*.map fuzz/corpus/map/
           mkdir -p fuzz/corpus/png
           cp fuzz/seeds/*.png fuzz/corpus/png/
+          mkdir -p fuzz/corpus/lsys fuzz/corpus/ifs
+          cp crates/ff-cli/tests/fixtures/*.l fuzz/corpus/lsys/
+          cp crates/ff-cli/tests/fixtures/*.ifs fuzz/corpus/ifs/
       - name: Fuzz the .frm reader, compiler and interpreter
         run: cargo fuzz run frm -- -max_total_time=60
       - name: Fuzz the .par reader
@@ -294,3 +318,7 @@ jobs:
         run: cargo fuzz run map -- -max_total_time=60
       - name: Fuzz the PNG metadata readers
         run: cargo fuzz run png -- -max_total_time=60
+      - name: Fuzz the .l reader and turtle
+        run: cargo fuzz run lsys -- -max_total_time=60
+      - name: Fuzz the .ifs reader and chaos game
+        run: cargo fuzz run ifs -- -max_total_time=60

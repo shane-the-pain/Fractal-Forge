@@ -15,10 +15,13 @@ use ff_cli::{
     HeadlessRenderer, ParOrigin, ProgressiveBenchResult, RenderRequest, FRAME_BUDGET_MS,
 };
 use ff_color::{ColorMode, Palette};
+use ff_core::attractor;
 use ff_core::bigfix::{frac_limbs_for, BigComplex};
 use ff_core::coloring::{InsideMode, OutsideMode};
+use ff_core::drawn::Drawn;
 use ff_core::ir::{BailoutTest, Func};
 use ff_core::{deep, Complex, FloatExp, Location, PrecisionMode};
+use ff_formats::DrawnFractal;
 use ff_formula::builtins::{self, BUILTIN_TYPES};
 use ff_formula::FrmFile;
 use ff_render::BackendChoice;
@@ -33,9 +36,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Render to a PNG: a .par entry (`ff-cli render file.par entry`), a PNG
-    /// saved by Fractal Forge (`ff-cli render image.png`), a built-in type
-    /// (`--type julia`), or the Mandelbrot set by default. The PNG carries
-    /// the image's parameters as `.par` text.
+    /// saved by Fractal Forge (`ff-cli render image.png`), an L-system or IFS
+    /// (`ff-cli render fractint.l koch1 --params 4`), a built-in type or
+    /// attractor (`--type julia`, `--type lorenz`), or the Mandelbrot set by
+    /// default. The PNG carries the image's parameters as `.par` text.
     Render {
         #[command(flatten)]
         image: ImageArgs,
@@ -181,15 +185,17 @@ enum Command {
 /// What to render.
 #[derive(Debug, Args)]
 struct FractalArgs {
-    /// A .par file (or a PNG saved by Fractal Forge) to take the image from.
+    /// A .par file (or a PNG saved by Fractal Forge) to take the image from,
+    /// or a .l or .ifs file to draw.
     par: Option<PathBuf>,
-    /// The entry in the .par file (the first one if not given).
+    /// The entry in the file (the first one if not given).
     entry: Option<String>,
-    /// A built-in type instead of a .par entry (see `ff-cli types`).
+    /// A built-in type or attractor instead of a file entry (see `ff-cli types`).
     #[arg(long = "type", conflicts_with = "par")]
     type_name: Option<String>,
-    /// With --type: parameters as Fractint's params=, e.g. 0.3/0.6.
-    #[arg(long, requires = "type_name", allow_hyphen_values = true)]
+    /// With --type or a .l or .ifs file: parameters as Fractint's params=,
+    /// e.g. 0.3/0.6 (for an L-system, its order).
+    #[arg(long, allow_hyphen_values = true)]
     params: Option<String>,
     /// With --type: functions as Fractint's function=, e.g. sin/cos.
     #[arg(long = "fn", requires = "type_name")]
@@ -211,11 +217,55 @@ impl FractalArgs {
         Ok(self.par_origin(width, height)?.map(|(req, _)| req))
     }
 
-    /// A `.par` entry (the first, if none was named) and where it came from.
-    fn par_origin(&self, width: u32, height: u32) -> Result<Option<(RenderRequest, ParOrigin)>> {
-        let Some(par) = &self.par else {
+    /// The numbers of `--params`, at most `max` of them.
+    fn param_values(&self, max: usize) -> Result<Option<Vec<f64>>> {
+        let Some(p) = &self.params else {
             return Ok(None);
         };
+        let values = ff_formats::par::numbers(p).map_err(anyhow::Error::msg)?;
+        if values.len() > max {
+            bail!("--params takes at most {max} values here");
+        }
+        Ok(Some(values))
+    }
+
+    /// An L-system or IFS from a `.l` or `.ifs` file, or an attractor
+    /// named by `--type`, with `--params` applied.
+    fn drawn(&self) -> Result<Option<DrawnFractal>> {
+        let mut drawn = if let Some(path) = self.par.as_ref().filter(|p| is_drawn_file(p)) {
+            let (d, warnings) = ff_formats::disk::load_drawn(path, self.entry.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            for w in warnings {
+                eprintln!("warning: {}: {w}", path.display());
+            }
+            d
+        } else if let Some(t) = self
+            .type_name
+            .as_deref()
+            .filter(|n| builtins::find(n).is_none())
+            .and_then(attractor::find)
+        {
+            DrawnFractal {
+                drawn: Drawn::Attractor(t),
+                params: t.defaults,
+            }
+        } else {
+            return Ok(None);
+        };
+        if let Some(values) = self.param_values(4)? {
+            drawn.params[..values.len()].copy_from_slice(&values);
+        }
+        Ok(Some(drawn))
+    }
+
+    /// A `.par` entry (the first, if none was named) and where it came from.
+    fn par_origin(&self, width: u32, height: u32) -> Result<Option<(RenderRequest, ParOrigin)>> {
+        let Some(par) = self.par.as_ref().filter(|p| !is_drawn_file(p)) else {
+            return Ok(None);
+        };
+        if self.params.is_some() {
+            bail!("--params goes with --type or a .l or .ifs file, not a .par entry");
+        }
         let loaded = ff_formats::disk::load_entry(par, self.entry.as_deref(), &self.formula_dirs)
             .map_err(anyhow::Error::msg)?;
         for w in &loaded.resolved.warnings {
@@ -238,14 +288,13 @@ impl FractalArgs {
             return Ok(None);
         };
         let Some(t) = builtins::find(name) else {
+            if attractor::find(name).is_some() {
+                bail!("`{name}` is drawn, not iterated per pixel");
+            }
             bail!("unknown type `{name}`; `ff-cli types` lists them");
         };
         let mut params = t.default_params();
-        if let Some(p) = &self.params {
-            let values = ff_formats::par::numbers(p).map_err(anyhow::Error::msg)?;
-            if values.len() > 10 {
-                bail!("--params takes at most 10 values");
-            }
+        if let Some(values) = self.param_values(10)? {
             let mut all = [0.0; 10];
             all[..values.len()].copy_from_slice(&values);
             params.p = std::array::from_fn(|i| Complex::new(all[2 * i], all[2 * i + 1]));
@@ -384,7 +433,9 @@ impl ImageArgs {
         }
         let mut req = RenderRequest::default_view(self.width, self.height);
         let mut origin = None;
-        if let Some((par, o)) = self.fractal.par_origin(self.width, self.height)? {
+        if let Some(d) = self.fractal.drawn()? {
+            req = RenderRequest::drawn(d, self.width, self.height);
+        } else if let Some((par, o)) = self.fractal.par_origin(self.width, self.height)? {
             req = par;
             origin = Some(o);
         } else if let Some((fractal, location, max_iter)) = self.fractal.fractal()? {
@@ -436,6 +487,14 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether `path` names a `.l` or `.ifs` file.
+fn is_drawn_file(path: &std::path::Path) -> bool {
+    matches!(
+        ff_formats::disk::FileKind::of(path),
+        Some(ff_formats::disk::FileKind::LSystem | ff_formats::disk::FileKind::Ifs)
+    )
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Render {
@@ -446,6 +505,9 @@ fn run(cli: Cli) -> Result<()> {
             name,
         } => {
             let (req, origin) = image.request_with_origin()?;
+            if cpu.is_some() && req.drawn.is_some() {
+                bail!("--cpu renders escape-time fractals only; L-systems, IFS and attractors are drawn on the GPU");
+            }
             let img = match cpu.as_deref() {
                 Some(p) => render_cpu(
                     &req,
@@ -607,6 +669,9 @@ fn run(cli: Cli) -> Result<()> {
                     String::new()
                 };
                 println!("{:<16} {}{fns}", t.name, t.title);
+            }
+            for t in attractor::ATTRACTOR_TYPES {
+                println!("{:<16} {}  (drawn)", t.name, t.title);
             }
         }
         Command::Shader { fractal } => {

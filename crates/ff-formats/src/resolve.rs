@@ -5,13 +5,15 @@
 use std::fmt;
 use std::sync::Arc;
 
+use ff_core::attractor;
 use ff_core::coloring::{InsideMode, OutsideMode};
+use ff_core::drawn::{location_for, Drawn};
 use ff_core::ir::{Func, Program, ProgramParams};
 use ff_core::{Complex, Location};
 use ff_formula::builtins::{self, BuiltinType};
 use ff_formula::{FormulaError, FrmFile};
 
-use crate::par::ParView;
+use crate::par::{Embedded, EmbeddedKind, ParView};
 
 /// Fractint's default iteration limit.
 pub const FRACTINT_MAX_ITER: u32 = 150;
@@ -41,8 +43,38 @@ pub struct Resolved {
     pub formula_source: Option<String>,
     /// The entry's coloring settings.
     pub coloring: ParColoring,
+    /// For L-systems, IFS and attractors: what to draw. `program` is then
+    /// the Mandelbrot set as a stand-in and only `params.max_iter` is used.
+    pub drawn: Option<DrawnFractal>,
     /// Settings that were ignored.
     pub warnings: Vec<String>,
+}
+
+/// A drawn fractal (L-system, IFS or attractor) and its parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnFractal {
+    /// What to draw.
+    pub drawn: Drawn,
+    /// `params=`: the first four numbers.
+    pub params: [f64; 4],
+}
+
+impl DrawnFractal {
+    /// The `.par` arguments that name its definition: `lfile=` and
+    /// `lname=`, or `ifsfile=` and `ifs=`. Empty for attractors.
+    pub fn file_args(&self) -> Vec<(String, String)> {
+        match &self.drawn {
+            Drawn::LSystem { system, file } => vec![
+                ("lfile".to_string(), file.clone()),
+                ("lname".to_string(), system.name.clone()),
+            ],
+            Drawn::Ifs { system, file } => vec![
+                ("ifsfile".to_string(), file.clone()),
+                ("ifs".to_string(), system.name.clone()),
+            ],
+            Drawn::Attractor(_) => Vec::new(),
+        }
+    }
 }
 
 /// The coloring settings of a `.par` entry.
@@ -157,6 +189,7 @@ pub fn resolve_builtin(t: &'static BuiltinType, view: &ParView) -> Resolved {
         formula_file: None,
         formula_source: None,
         coloring,
+        drawn: None,
         warnings,
     }
 }
@@ -170,6 +203,11 @@ pub fn resolve(
     open_frm: &mut dyn FnMut(&str) -> Result<FrmFile, String>,
 ) -> Result<Resolved, ResolveError> {
     let type_name = view.fractal_type.as_deref().unwrap_or("mandel");
+    if let Some(r) = resolve_drawn(view, &[], &mut |name| {
+        Err(format!("`{name}` is not available here"))
+    }) {
+        return r;
+    }
     if type_name != "formula" {
         let t = builtins::find(type_name)
             .ok_or_else(|| ResolveError::UnknownType(type_name.to_string()))?;
@@ -227,6 +265,143 @@ pub fn resolve(
         formula_file: Some(source),
         formula_source: Some(definition),
         coloring,
+        drawn: None,
+        warnings,
+    })
+}
+
+/// Whether `type=` names a drawn type: `lsystem`, `ifs`, `ifs3d` or one of
+/// the attractors.
+pub fn is_drawn_type(name: &str) -> bool {
+    matches!(name, "lsystem" | "ifs" | "ifs3d") || attractor::find(name).is_some()
+}
+
+/// Reads a `.l` or `.ifs` file by the name an entry gives: the file's name
+/// as found, and its text.
+pub type OpenText<'a> = &'a mut dyn FnMut(&str) -> Result<(String, String), String>;
+
+/// The last argument `key` that the view keeps as written.
+fn kept<'v>(view: &'v ParView, key: &str) -> Option<&'v str> {
+    view.kept
+        .iter()
+        .rev()
+        .find(|a| a.key == key)
+        .map(|a| a.value.trim())
+        .filter(|v| !v.is_empty())
+}
+
+/// The definition `name` of `kind`: embedded in the `.par` file, or read
+/// from `file` with `open_text`. Returns the file name to save and its text.
+fn definition_text(
+    kind: EmbeddedKind,
+    name: &str,
+    file: &str,
+    embedded: &[Embedded],
+    open_text: OpenText,
+) -> Result<(String, String), ResolveError> {
+    if let Some(e) = embedded
+        .iter()
+        .find(|e| e.kind == kind && e.name.eq_ignore_ascii_case(name))
+    {
+        return Ok((file.to_string(), e.text.clone()));
+    }
+    let (_, text) = open_text(file).map_err(ResolveError::MissingFormula)?;
+    // Saved entries name the file as the entry did, not as found on disk.
+    Ok((file.to_string(), text))
+}
+
+/// Resolves an entry of a drawn type ([`is_drawn_type`]); `None` for every
+/// other type. Definitions embedded in the `.par` file (`lsys:`, `ifs:`) win
+/// over `lfile=` and `ifsfile=`, which `open_text` reads. L-systems are
+/// framed to fit the drawing, as Fractint does; IFS and attractors use the
+/// entry's corners when it has them.
+pub fn resolve_drawn(
+    view: &ParView,
+    embedded: &[Embedded],
+    open_text: OpenText,
+) -> Option<Result<Resolved, ResolveError>> {
+    let type_name = view.fractal_type.as_deref().unwrap_or("mandel");
+    if !is_drawn_type(type_name) {
+        return None;
+    }
+    Some(resolve_drawn_type(type_name, view, embedded, open_text))
+}
+
+fn resolve_drawn_type(
+    type_name: &str,
+    view: &ParView,
+    embedded: &[Embedded],
+    open_text: OpenText,
+) -> Result<Resolved, ResolveError> {
+    let mut warnings = Vec::new();
+    let missing =
+        |what: &str| ResolveError::MissingFormula(format!("`type={type_name}` needs `{what}=`"));
+    let drawn = match type_name {
+        "lsystem" => {
+            let name = kept(view, "lname").ok_or_else(|| missing("lname"))?;
+            let file = kept(view, "lfile").unwrap_or("fractint.l");
+            let (file, text) =
+                definition_text(EmbeddedKind::LSystem, name, file, embedded, open_text)?;
+            let entry = crate::lsys::find(&text, name).ok_or_else(|| {
+                ResolveError::MissingFormula(format!("no L-system `{name}` in `{file}`"))
+            })?;
+            warnings.extend(entry.warnings.into_iter().map(|w| format!("{name}: {w}")));
+            let system = entry
+                .system
+                .map_err(|e| ResolveError::MissingFormula(format!("{name}: {e}")))?;
+            Drawn::LSystem {
+                system: Arc::new(system),
+                file,
+            }
+        }
+        "ifs" | "ifs3d" => {
+            let name = kept(view, "ifs")
+                .or_else(|| kept(view, "ifs3d"))
+                .ok_or_else(|| missing("ifs"))?;
+            let file = kept(view, "ifsfile").unwrap_or("fractint.ifs");
+            let (file, text) = definition_text(EmbeddedKind::Ifs, name, file, embedded, open_text)?;
+            let entry = crate::ifs::find(&text, name).ok_or_else(|| {
+                ResolveError::MissingFormula(format!("no IFS `{name}` in `{file}`"))
+            })?;
+            warnings.extend(entry.warnings.into_iter().map(|w| format!("{name}: {w}")));
+            let system = entry
+                .system
+                .map_err(|e| ResolveError::MissingFormula(format!("{name}: {e}")))?;
+            Drawn::Ifs {
+                system: Arc::new(system),
+                file,
+            }
+        }
+        other => Drawn::Attractor(
+            attractor::find(other).ok_or_else(|| ResolveError::UnknownType(other.to_string()))?,
+        ),
+    };
+    let mut params = drawn.default_params();
+    if let Some(p) = &view.params {
+        params.copy_from_slice(&p[..4]);
+    }
+    let location = match (&drawn, view.location) {
+        (Drawn::LSystem { .. }, _) | (_, None) => location_for(drawn.frame(params)),
+        (_, Some(location)) => location,
+    };
+    let mandel = builtins::find("mandel").expect("mandel is built in");
+    let mut program_params = mandel.default_params();
+    program_params.max_iter = view.max_iter.unwrap_or(FRACTINT_MAX_ITER);
+    let coloring = ParColoring::from_view(view, &mut warnings);
+    Ok(Resolved {
+        title: drawn.title(),
+        program: mandel.program(&program_params.fns),
+        params: program_params,
+        location,
+        center_text: match (&drawn, view.location) {
+            (Drawn::LSystem { .. }, _) => None,
+            _ => view.center_text.clone(),
+        },
+        builtin: None,
+        formula_file: None,
+        formula_source: None,
+        coloring,
+        drawn: Some(DrawnFractal { drawn, params }),
         warnings,
     })
 }

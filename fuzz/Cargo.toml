@@ -48,6 +48,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "lsys"
+path = "fuzz_targets/lsys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ifs"
+path = "fuzz_targets/ifs.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace, so it is not a member of the main one.
 [workspace]
 members = ["."]

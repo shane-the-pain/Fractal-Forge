@@ -14,7 +14,8 @@ mod headless;
 
 pub use headless::{
     BenchResult, CycleBenchResult, DeepBenchResult, DeepPlan, Fractal, HeadlessRenderer, ParOrigin,
-    ProgressiveBenchResult, RenderRequest, Stats, FRAME_BUDGET_MS, MAX_CORRECTIONS,
+    ProgressiveBenchResult, RenderRequest, Stats, DRAWN_BATCH_UNITS, FRAME_BUDGET_MS,
+    MAX_CORRECTIONS,
 };
 
 /// Writes `img` as a PNG at `path`. With `par` (the `.par` text and the

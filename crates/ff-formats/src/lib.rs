@@ -13,12 +13,13 @@
 //! * [`map`]: `.map` palettes, read and written.
 //! * [`colors`]: Fractint's inline `colors=` encoding.
 //! * [`png_meta`]: parameters stored in PNG text chunks.
-//!
-//! The `.l` and `.ifs` readers and the GIF info block follow in M6 (see SPEC.md).
+//! * [`lsys`]: `.l` L-systems; [`ifs`]: `.ifs` iterated function systems.
 
 pub mod colors;
 pub mod disk;
+pub mod ifs;
 pub mod image_out;
+pub mod lsys;
 pub mod map;
 pub mod par;
 pub mod png_meta;
@@ -27,5 +28,8 @@ pub mod save;
 
 pub use map::{MapFile, MapFill, MapWarning};
 pub use par::{Embedded, EmbeddedKind, ParArg, ParEntry, ParFile, ParView, ParWarning};
-pub use resolve::{resolve, resolve_builtin, ParColoring, ResolveError, Resolved};
+pub use resolve::{
+    is_drawn_type, resolve, resolve_builtin, resolve_drawn, DrawnFractal, ParColoring,
+    ResolveError, Resolved,
+};
 pub use save::SaveState;

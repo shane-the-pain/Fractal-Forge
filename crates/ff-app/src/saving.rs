@@ -35,12 +35,8 @@ pub fn save_par(
     } else {
         String::new()
     };
-    let (entry, formula) = doc.par_entry(name, comments);
-    let text = save::save_into(
-        &existing,
-        &entry,
-        formula.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
-    );
+    let (entry, definition) = doc.par_entry(name, comments);
+    let text = save::save_into(&existing, &entry, definition.as_ref());
     std::fs::write(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
     // Later saves update the entry as it now is in the file.
     let saved = ParFile::parse(None, &text);

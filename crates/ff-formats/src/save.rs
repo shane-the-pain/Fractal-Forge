@@ -54,6 +54,9 @@ pub struct SaveState {
     pub cycle_range: [u32; 2],
     /// `colors=`: `@name.map`, or Fractint's inline encoding.
     pub colors: Option<String>,
+    /// For L-systems and IFS: the arguments naming the definition
+    /// (`lfile=`, `lname=` or `ifsfile=`, `ifs=`), in that order.
+    pub file_args: Vec<(String, String)>,
 }
 
 /// `p1`..`p5` as the ten numbers `params=` holds.
@@ -110,6 +113,28 @@ impl SaveState {
             (None, Some(p)) => Some(crate::colors::encode_inline(p)),
             (None, None) => None,
         };
+        if let Some(d) = &r.drawn {
+            let mut params = [0.0; 10];
+            params[..4].copy_from_slice(&d.params);
+            return SaveState {
+                fractal_type: d.drawn.type_name().to_string(),
+                formula_name: None,
+                formula_file: None,
+                functions: Vec::new(),
+                params,
+                location: r.location,
+                center_text: r.center_text.clone(),
+                max_iter: r.params.max_iter,
+                bailout: r.params.bailout,
+                bailout_test: r.params.bailout_test,
+                inside: c.inside.unwrap_or_default(),
+                outside: c.outside.unwrap_or_default(),
+                proximity: c.proximity.unwrap_or(DEFAULT_PROXIMITY),
+                cycle_range: c.cycle_range.unwrap_or([1, 255]),
+                colors,
+                file_args: d.file_args(),
+            };
+        }
         SaveState {
             fractal_type: r.builtin.map_or("formula", |t| t.name).to_string(),
             formula_name: r.builtin.is_none().then(|| r.program.name.clone()),
@@ -130,6 +155,7 @@ impl SaveState {
             proximity: c.proximity.unwrap_or(DEFAULT_PROXIMITY),
             cycle_range: c.cycle_range.unwrap_or([1, 255]),
             colors,
+            file_args: Vec::new(),
         }
     }
 
@@ -152,6 +178,7 @@ impl SaveState {
             bailout: Some(self.bailout),
             bailout_test: Some(self.bailout_test),
             colors: self.colors.clone(),
+            kept: self.file_args.iter().map(|(k, v)| kept_arg(k, v)).collect(),
             ..ParView::default()
         };
         if self.bailout_test == BailoutTest::Mod {
@@ -230,6 +257,17 @@ impl ParView {
         if now.colors != then.colors {
             v.colors = now.colors.clone();
         }
+        if now.file_args != then.file_args {
+            let changed: Vec<&str> = then
+                .file_args
+                .iter()
+                .chain(&now.file_args)
+                .map(|(k, _)| k.as_str())
+                .collect();
+            v.kept.retain(|a| !changed.contains(&a.key.as_str()));
+            v.kept
+                .extend(now.file_args.iter().map(|(k, val)| kept_arg(k, val)));
+        }
         v
     }
 }
@@ -244,14 +282,61 @@ pub fn entry_for(name: &str, comments: &[String], view: &ParView) -> ParEntry {
     }
 }
 
-/// Text for a `.par` file: the entry, followed by the formula it uses as an
-/// embedded `frm:` definition (when given), so the file works on its own.
-pub fn entry_text(entry: &ParEntry, formula: Option<&str>) -> String {
+/// A definition saved next to an entry (the formula, L-system or IFS it
+/// uses), embedded with its prefix so the `.par` file works on its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Definition {
+    /// `frm:`, `lsys:` or `ifs:`.
+    pub kind: EmbeddedKind,
+    /// Its name, without the prefix.
+    pub name: String,
+    /// The definition as a `.frm`, `.l` or `.ifs` file holds it: from the
+    /// name to the closing `}`.
+    pub text: String,
+}
+
+impl Definition {
+    /// A formula definition.
+    pub fn formula(name: &str, text: &str) -> Self {
+        Self {
+            kind: EmbeddedKind::Formula,
+            name: name.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    /// The definition a drawn fractal needs: its L-system or IFS (none for
+    /// attractors).
+    pub fn for_drawn(drawn: &ff_core::drawn::Drawn) -> Option<Self> {
+        use ff_core::drawn::Drawn;
+        match drawn {
+            Drawn::LSystem { system, .. } => Some(Self {
+                kind: EmbeddedKind::LSystem,
+                name: system.name.clone(),
+                text: system.to_text(),
+            }),
+            Drawn::Ifs { system, .. } => Some(Self {
+                kind: EmbeddedKind::Ifs,
+                name: system.name.clone(),
+                text: system.to_text(),
+            }),
+            Drawn::Attractor(_) => None,
+        }
+    }
+
+    /// The definition with its prefix, as a `.par` file holds it.
+    pub fn embedded_text(&self) -> String {
+        format!("{}{}", self.kind.prefix(), self.text.trim())
+    }
+}
+
+/// Text for a `.par` file: the entry, followed by the definition it uses
+/// (when given), so the file works on its own.
+pub fn entry_text(entry: &ParEntry, definition: Option<&Definition>) -> String {
     let mut text = entry.to_text();
-    if let Some(f) = formula {
+    if let Some(d) = definition {
         text.push('\n');
-        text.push_str(EmbeddedKind::Formula.prefix());
-        text.push_str(f.trim());
+        text.push_str(&d.embedded_text());
         text.push('\n');
     }
     text
@@ -304,13 +389,13 @@ pub fn upsert_entry(
     out
 }
 
-/// Saves `entry` (and the formula it uses, embedded) into the `.par` file
-/// text `existing`: entries with the same names are replaced, others kept.
-pub fn save_into(existing: &str, entry: &ParEntry, formula: Option<(&str, &str)>) -> String {
+/// Saves `entry` (and the definition it uses, embedded) into the `.par`
+/// file text `existing`: entries with the same names are replaced, others
+/// kept.
+pub fn save_into(existing: &str, entry: &ParEntry, definition: Option<&Definition>) -> String {
     let mut text = upsert_entry(existing, None, &entry.name, &entry.to_text());
-    if let Some((name, source)) = formula {
-        let embedded = format!("{}{}", EmbeddedKind::Formula.prefix(), source.trim());
-        text = upsert_entry(&text, Some(EmbeddedKind::Formula), name, &embedded);
+    if let Some(d) = definition {
+        text = upsert_entry(&text, Some(d.kind), &d.name, &d.embedded_text());
     }
     text
 }
@@ -422,7 +507,13 @@ Plain { type=mandel }
         let state = SaveState::from_resolved(&r);
         assert_eq!(state.formula_name.as_deref(), Some("Ring"));
         let entry = entry_for("New", &[], &state.to_view());
-        let text = entry_text(&entry, Some("Ring { z = pixel: z = z*z + p1, |z| <= 4 }"));
+        let text = entry_text(
+            &entry,
+            Some(&Definition::formula(
+                "Ring",
+                "Ring { z = pixel: z = z*z + p1, |z| <= 4 }",
+            )),
+        );
         let f = ParFile::parse(None, &text);
         assert_eq!(f.embedded.len(), 1);
         let r2 = resolve(&f.entries[0].view(), &f.formulas, &mut no_files).unwrap();
@@ -446,7 +537,7 @@ Plain { type=mandel }
         let out = save_into(
             existing,
             &entry,
-            Some(("f", "F { z = 1: z = z * 2, |z| < 4 }")),
+            Some(&Definition::formula("f", "F { z = 1: z = z * 2, |z| < 4 }")),
         );
         assert!(
             out.starts_with("; my views\nOne { type=mandel }\n\ntwo"),
@@ -473,7 +564,10 @@ Plain { type=mandel }
         let out = save_into(
             &dos,
             &entry,
-            Some(("f", "F {\n z = 1:\n z = z * 2, |z| < 4 }")),
+            Some(&Definition::formula(
+                "f",
+                "F {\n z = 1:\n z = z * 2, |z| < 4 }",
+            )),
         );
         assert!(!out.replace("\r\n", "").contains('\n'), "{out:?}");
         let f = ParFile::parse(None, &out);

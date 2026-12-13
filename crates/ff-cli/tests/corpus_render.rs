@@ -101,6 +101,11 @@ fn fifty_corpus_entries_render() {
                     continue;
                 }
             };
+            if loaded.resolved.drawn.is_some() {
+                // Drawn types have no CPU reference; `tests/drawn.rs` covers them.
+                skipped += 1;
+                continue;
+            }
             let req = RenderRequest::from_resolved(loaded.resolved, SIZE[0], SIZE[1]);
             // Deep views need M4's perturbation; keep to what f32 can show.
             if req.location.view().mag > 1e4 || req.max_iter() > 5000 {

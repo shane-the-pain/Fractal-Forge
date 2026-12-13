@@ -11,11 +11,12 @@ use ff_core::deep::{DeepSettings, PerturbOptions};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
 use ff_core::{FeComplex, Location, PixelMap, PixelRecord, PrecisionMode, View, DEFAULT_MAX_ITER};
 use ff_formats::save::{self, SaveState};
+use ff_formats::DrawnFractal;
 use ff_formula::builtins::{self, BuiltinType};
 use ff_render::{
     preview_size, read_output_rgba, read_records, BackendChoice, Band, BatchSizer, CodegenError,
-    DeepOutcome, FormulaParams, FormulaPass, GpuContext, GpuError, GpuTimer, PerturbParams,
-    PerturbPass, RenderTarget,
+    DeepOutcome, FormulaParams, FormulaPass, GeometryPass, GpuContext, GpuError, GpuTimer,
+    PerturbParams, PerturbPass, RenderTarget, Scene,
 };
 use image::RgbaImage;
 
@@ -91,6 +92,9 @@ pub struct RenderRequest {
     pub colors: ColorSettings,
     /// The palette.
     pub palette: Palette,
+    /// For L-systems, IFS and attractors: what to draw (`fractal` is then
+    /// unused).
+    pub drawn: Option<DrawnFractal>,
 }
 
 impl RenderRequest {
@@ -106,6 +110,32 @@ impl RenderRequest {
             max_iter: None,
             colors: ColorSettings::default(),
             palette: Palette::default(),
+            drawn: None,
+        }
+    }
+
+    /// A drawn fractal with Fractal Forge's defaults: framed to fit, density
+    /// on the default gradient, or Fractint's palette for lines and per-map
+    /// colors.
+    pub fn drawn(drawn: DrawnFractal, width: u32, height: u32) -> Self {
+        let indexed = drawn.drawn.indexed(drawn.params);
+        let mut fractal = Fractal::mandel();
+        fractal.title = drawn.drawn.title();
+        Self {
+            width,
+            height,
+            fractal,
+            location: ff_core::drawn::location_for(drawn.drawn.frame(drawn.params)),
+            center_text: None,
+            precision: None,
+            max_iter: Some(ff_formats::resolve::FRACTINT_MAX_ITER),
+            colors: ColorSettings::drawn(indexed),
+            palette: if indexed {
+                Palette::vga()
+            } else {
+                Palette::default()
+            },
+            drawn: Some(drawn),
         }
     }
 
@@ -121,6 +151,22 @@ impl RenderRequest {
         }
         if let Some(range) = c.cycle_range {
             colors.cycle_range = range;
+        }
+        if let Some(d) = &r.drawn {
+            // Drawn types have no inside or outside; the background is
+            // color 0, as in Fractint.
+            let mut req = Self::drawn(d.clone(), width, height);
+            req.location = r.location;
+            req.center_text = r.center_text.clone();
+            req.max_iter = Some(r.params.max_iter);
+            req.fractal.title = r.title.clone();
+            if let Some(p) = c.palette.clone() {
+                req.palette = Palette::new(p);
+            }
+            if let Some(range) = c.cycle_range {
+                req.colors.cycle_range = range;
+            }
+            return req;
         }
         let palette = c.palette.clone().map_or_else(Palette::vga, Palette::new);
         Self {
@@ -144,11 +190,41 @@ impl RenderRequest {
             },
             colors,
             palette,
+            drawn: None,
         }
     }
 
     /// The image in the terms a `.par` entry can say.
     pub fn save_state(&self) -> SaveState {
+        if let Some(d) = &self.drawn {
+            let mut params = [0.0; 10];
+            params[..4].copy_from_slice(&d.params);
+            return SaveState {
+                fractal_type: d.drawn.type_name().to_string(),
+                formula_name: None,
+                formula_file: None,
+                functions: Vec::new(),
+                params,
+                location: self.location,
+                center_text: self.center_text.clone(),
+                max_iter: self.max_iter(),
+                bailout: self.fractal.params.bailout,
+                bailout_test: self.fractal.params.bailout_test,
+                inside: self.colors.inside,
+                outside: self.colors.outside,
+                proximity: self
+                    .colors
+                    .proximity
+                    .to_string()
+                    .parse()
+                    .unwrap_or(save::DEFAULT_PROXIMITY),
+                cycle_range: self.colors.cycle_range,
+                colors: Some(ff_formats::colors::encode_inline(
+                    self.palette.resized(256).colors(),
+                )),
+                file_args: d.file_args(),
+            };
+        }
         let f = &self.fractal;
         let (fractal_type, formula_name, formula_file) = match f.builtin {
             Some(t) => (t.name.to_string(), None, None),
@@ -185,6 +261,7 @@ impl RenderRequest {
             colors: Some(ff_formats::colors::encode_inline(
                 self.palette.resized(256).colors(),
             )),
+            file_args: Vec::new(),
         }
     }
 
@@ -200,13 +277,16 @@ impl RenderRequest {
             }
             None => save::entry_for(name, &[], &now.to_view()),
         };
-        let formula = self
-            .fractal
-            .formula
-            .as_ref()
-            .map(|(_, d)| d.as_str())
-            .filter(|d| !d.trim().is_empty());
-        save::entry_text(&entry, formula)
+        let definition = match &self.drawn {
+            Some(d) => save::Definition::for_drawn(&d.drawn),
+            None => self
+                .fractal
+                .formula
+                .as_ref()
+                .filter(|(_, d)| !d.trim().is_empty())
+                .map(|(_, d)| save::Definition::formula(&self.fractal.program.name, d)),
+        };
+        save::entry_text(&entry, definition.as_ref())
     }
 
     /// The effective iteration limit.
@@ -455,6 +535,7 @@ pub struct HeadlessRenderer {
     iterate: FormulaPass,
     perturb: PerturbPass,
     color: ColorPass,
+    geometry: Option<GeometryPass>,
     palette: Option<Palette>,
     timer: Option<GpuTimer>,
     /// How the last deep-zoom image went.
@@ -463,7 +544,14 @@ pub struct HeadlessRenderer {
     pub perturb_options: PerturbOptions,
     /// Glitch-correction rounds allowed per deep image.
     pub max_corrections: u32,
+    /// Points, orbits, rows or segments per batch for drawn fractals: small
+    /// enough that no single dispatch runs long enough to trip a GPU
+    /// watchdog. Point sampling depends on it (each batch reseeds).
+    pub drawn_batch_units: u64,
 }
+
+/// [`HeadlessRenderer::drawn_batch_units`] by default.
+pub const DRAWN_BATCH_UNITS: u64 = 1 << 22;
 
 impl HeadlessRenderer {
     /// Creates a device on `backend` and the passes.
@@ -479,11 +567,13 @@ impl HeadlessRenderer {
             iterate,
             perturb,
             color,
+            geometry: None,
             palette: Some(palette),
             timer,
             last_deep: None,
             perturb_options: PerturbOptions::default(),
             max_corrections: MAX_CORRECTIONS,
+            drawn_batch_units: DRAWN_BATCH_UNITS,
         })
     }
 
@@ -504,12 +594,61 @@ impl HeadlessRenderer {
         self.ctx.summary()
     }
 
+    /// Draws an L-system, IFS or attractor into `target` and colors it.
+    fn draw(&mut self, target: &RenderTarget, req: &RenderRequest, d: &DrawnFractal) {
+        self.use_palette(&req.palette);
+        let units = self.drawn_batch_units.max(1);
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+        let geometry = self
+            .geometry
+            .get_or_insert_with(|| GeometryPass::new(device));
+        let (scene, truncated) = Scene::for_drawn(&d.drawn, d.params, req.max_iter());
+        if truncated {
+            log::warn!(
+                "{}: the drawing was cut short at {} segments",
+                d.drawn.title(),
+                ff_core::drawn::MAX_SEGMENTS
+            );
+        }
+        let map = req.location.pixel_map([req.width, req.height]);
+        let mut job = geometry.start(device, queue, target, &map, &scene);
+        loop {
+            let mut encoder = device.create_command_encoder(&wgpu_encoder_desc());
+            job.encode_batch(geometry, queue, &mut encoder, Some(units));
+            let done = job.is_done();
+            if done {
+                self.color.encode(
+                    device,
+                    queue,
+                    &mut encoder,
+                    target.records(),
+                    target.output_view(),
+                    target.generation(),
+                    map.size,
+                    &req.colors,
+                    &ColorFrame::DRAWN,
+                    None,
+                );
+            }
+            // Each batch has its own parameters, so each is its own submit.
+            queue.submit([encoder.finish()]);
+            if done {
+                break;
+            }
+        }
+    }
+
     fn encode_and_submit(
         &mut self,
         target: &RenderTarget,
         req: &RenderRequest,
         timed: bool,
     ) -> Result<(), CodegenError> {
+        if let Some(d) = &req.drawn {
+            self.draw(target, req, d);
+            return Ok(());
+        }
         self.use_palette(&req.palette);
         let params = req.formula_params();
         let deep = match req.deep_plan() {

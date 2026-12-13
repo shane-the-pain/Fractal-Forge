@@ -316,6 +316,7 @@ impl Document {
                 .unwrap_or(save::DEFAULT_PROXIMITY),
             cycle_range: self.colors.cycle_range,
             colors: Some(colors),
+            file_args: Vec::new(),
         }
     }
 
@@ -326,7 +327,7 @@ impl Document {
         &self,
         name: &str,
         comments: &[String],
-    ) -> (ParEntry, Option<(String, String)>) {
+    ) -> (ParEntry, Option<save::Definition>) {
         let now = self.save_state();
         let view = match &self.origin {
             Some(o) => o.view.updated(&o.loaded, &now),
@@ -339,7 +340,7 @@ impl Document {
                 definition,
                 ..
             } if !definition.trim().is_empty() => {
-                Some((program.name.clone(), definition.to_string()))
+                Some(save::Definition::formula(&program.name, definition))
             }
             _ => None,
         };
@@ -349,8 +350,8 @@ impl Document {
     /// The `.par` text for this image: the entry, then its formula as an
     /// embedded `frm:` definition. PNG files carry this text.
     pub fn par_text(&self, name: &str, comments: &[String]) -> String {
-        let (entry, formula) = self.par_entry(name, comments);
-        save::entry_text(&entry, formula.as_ref().map(|(_, d)| d.as_str()))
+        let (entry, definition) = self.par_entry(name, comments);
+        save::entry_text(&entry, definition.as_ref())
     }
 
     /// A name for saving: the entry it came from, or one made from the type.

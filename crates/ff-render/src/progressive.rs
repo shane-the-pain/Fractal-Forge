@@ -35,7 +35,15 @@ impl BatchSizer {
         }
     }
 
-    /// Pixels in the next batch.
+    /// A sizer whose first batch is `units` (points, orbits or pixels).
+    pub fn starting_at(units: u64, target_ms: f64) -> Self {
+        Self {
+            pixels: units.clamp(1, Self::MAX_PIXELS),
+            target_ms,
+        }
+    }
+
+    /// Pixels (or other units of work) in the next batch.
     pub fn pixels(&self) -> u64 {
         self.pixels
     }
