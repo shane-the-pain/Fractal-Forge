@@ -27,7 +27,9 @@ struct Params {
     proximity: f32,           // Fractint's closeprox (epscross, fmod)
     closenuff: f32,           // periodicity tolerance (inside=period)
     period_incr: u32,         // saves before the period check lengthens its interval
-    _pad: u32,
+    row_offset: u32,          // first row of this dispatch (images render in bands)
+    origin: vec2<u32>,        // this image's top-left pixel in the whole picture (tiles)
+    _pad: vec2<u32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;

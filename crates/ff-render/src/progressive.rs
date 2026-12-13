@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Progressive rendering: an image is computed a batch of rows at a time,
+//! each batch sized to take about a set share of a frame on the GPU, so the
+//! interface keeps its frame rate however slow the fractal is (SPEC.md,
+//! "Scheduling and progressive refinement").
+
+/// Sizes batches of rows from how fast the last batches went.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchSizer {
+    pixels: u64,
+    /// GPU time to aim for per batch, in milliseconds.
+    pub target_ms: f64,
+}
+
+/// GPU time per batch the canvas aims for: half a 60 Hz frame, leaving
+/// the rest for the interface and the colour pass.
+pub const FRAME_BUDGET_MS: f64 = 8.0;
+
+impl BatchSizer {
+    /// Smallest batch, in pixels.
+    pub const MIN_PIXELS: u64 = 4096;
+    /// Largest batch, in pixels.
+    pub const MAX_PIXELS: u64 = 1 << 26;
+    /// First batch, before anything is known about the image.
+    pub const START_PIXELS: u64 = 1 << 17;
+
+    /// A sizer aiming for `target_ms` per batch.
+    pub fn new(target_ms: f64) -> Self {
+        Self {
+            pixels: Self::START_PIXELS,
+            target_ms,
+        }
+    }
+
+    /// Pixels in the next batch.
+    pub fn pixels(&self) -> u64 {
+        self.pixels
+    }
+
+    /// Rows for the next batch of an image `width` pixels wide: whole
+    /// workgroups of 8 rows unless the batch is smaller than that.
+    pub fn rows(&self, width: u32) -> u32 {
+        let rows = (self.pixels / u64::from(width.max(1))).max(1);
+        let rows = if rows >= 8 { rows / 8 * 8 } else { rows };
+        rows.min(u64::from(u32::MAX)) as u32
+    }
+
+    /// Learns from a batch of `pixels` that took `ms`: the next batch aims
+    /// for the target at the rate just seen, growing at most 2× and
+    /// shrinking at most 8× per batch (a slow band means slow rows ahead).
+    pub fn record(&mut self, pixels: u64, ms: f64) {
+        let grown = (self.pixels * 2).min(Self::MAX_PIXELS);
+        if !(ms.is_finite() && ms > 0.0) {
+            self.pixels = grown;
+            return;
+        }
+        let want = pixels as f64 / ms * self.target_ms;
+        let low = (self.pixels / 8).max(Self::MIN_PIXELS) as f64;
+        self.pixels = want.clamp(low, grown as f64) as u64;
+    }
+}
+
+impl Default for BatchSizer {
+    fn default() -> Self {
+        Self::new(FRAME_BUDGET_MS)
+    }
+}
+
+/// The size of the quick first pass: a quarter of each side.
+pub fn preview_size(size: [u32; 2]) -> [u32; 2] {
+    [size[0].div_ceil(4).max(1), size[1].div_ceil(4).max(1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_settle_at_the_target_time() {
+        let mut s = BatchSizer::new(8.0);
+        // A GPU doing 100 000 pixels per millisecond.
+        for _ in 0..20 {
+            let px = s.pixels();
+            s.record(px, px as f64 / 100_000.0);
+        }
+        assert_eq!(s.pixels(), 800_000);
+        // A much slower region shrinks the batches quickly.
+        let px = s.pixels();
+        s.record(px, px as f64 / 1_000.0);
+        assert_eq!(s.pixels(), 100_000);
+        s.record(s.pixels(), 0.0);
+        assert_eq!(s.pixels(), 200_000);
+    }
+
+    #[test]
+    fn rows_come_in_whole_workgroups() {
+        let s = BatchSizer::new(8.0);
+        assert_eq!(s.rows(1920), 64);
+        assert_eq!(s.rows(1 << 20), 1);
+        assert_eq!(s.rows(10_000), 8);
+        assert_eq!(preview_size([1921, 1080]), [481, 270]);
+    }
+}

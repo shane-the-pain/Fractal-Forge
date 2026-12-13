@@ -31,7 +31,7 @@ impl FormulaParams {
         shader_options(&self.program)
     }
 
-    fn uniform(&self) -> ParamsUniform {
+    fn uniform(&self, rows_from: u32, origin: [u32; 2]) -> ParamsUniform {
         let p = &self.program;
         let c = |v: ff_core::Complex| [v.re as f32, v.im as f32];
         let [center, step_x, step_y] = self.map.f32_terms();
@@ -58,7 +58,9 @@ impl FormulaParams {
             proximity: p.proximity as f32,
             closenuff: self.frame.period_tolerance() as f32,
             period_incr: ff_core::coloring::period_save_increment(p.effective_max_iter()),
-            _pad: 0,
+            row_offset: rows_from,
+            origin,
+            _pad: [0; 2],
         }
     }
 }
@@ -97,13 +99,26 @@ struct ParamsUniform {
     proximity: f32,
     closenuff: f32,
     period_incr: u32,
-    _pad: u32,
+    row_offset: u32,
+    origin: [u32; 2],
+    _pad: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ShaderKey {
     program: u64,
     options: ShaderOptions,
+}
+
+/// Part of an image for [`FormulaPass::encode_band`]: rows of the image, and
+/// where the image sits in a larger picture rendered in tiles (for `scrnpix`,
+/// `whitesq` and `rand`, which must not change from tile to tile).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Band {
+    /// Rows to compute.
+    pub rows: std::ops::Range<u32>,
+    /// Pixel position of the image's top-left corner in the whole picture.
+    pub origin: [u32; 2],
 }
 
 /// A compiled formula, ready for [`FormulaPass::encode`].
@@ -254,7 +269,7 @@ impl FormulaPass {
         self.cache.len()
     }
 
-    /// Records the iterate pass into `encoder`.
+    /// Records the iterate pass for the whole image into `encoder`.
     ///
     /// Uploads `params` with `queue.write_buffer`, so encode at most one iterate
     /// pass per queue submission.
@@ -273,6 +288,41 @@ impl FormulaPass {
         params: &FormulaParams,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        let rows = 0..params.map.size[1];
+        let band = Band {
+            rows,
+            origin: [0, 0],
+        };
+        self.encode_band(
+            device,
+            queue,
+            encoder,
+            target,
+            shader,
+            params,
+            &band,
+            timestamp_writes,
+        );
+    }
+
+    /// Records the iterate pass for the rows `band.rows` of the image.
+    /// Like [`Self::encode`], one band per queue submission.
+    ///
+    /// # Panics
+    ///
+    /// If the image size in `params` does not fit `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_band(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &RenderTarget,
+        shader: &FormulaShader,
+        params: &FormulaParams,
+        band: &Band,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let [w, h] = params.map.size;
         assert!(
             target.fits(w, h),
@@ -286,7 +336,10 @@ impl FormulaPass {
                 params.shader_options()
             );
         }
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params.uniform()));
+        let start = band.rows.start.min(h);
+        let rows = band.rows.end.min(h).saturating_sub(start);
+        let uniform = params.uniform(start, band.origin);
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
         let generation = target.generation();
         if self.bind_group.as_ref().map(|(g, _)| *g) != Some(generation) {
@@ -316,8 +369,10 @@ impl FormulaPass {
         });
         pass.set_pipeline(&shader.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        let (gx, gy) = workgroups_for(w, h);
-        pass.dispatch_workgroups(gx, gy, 1);
+        let (gx, gy) = workgroups_for(w, rows);
+        if gx > 0 && gy > 0 {
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
         self.dispatches += 1;
     }
 
@@ -334,8 +389,8 @@ mod tests {
 
     #[test]
     fn uniform_matches_wgsl_layout() {
-        // See `struct Params` in formula_params.wgsl: 144 bytes, no padding.
-        assert_eq!(std::mem::size_of::<ParamsUniform>(), 144);
+        // See `struct Params` in formula_params.wgsl: 160 bytes.
+        assert_eq!(std::mem::size_of::<ParamsUniform>(), 160);
         use std::mem::offset_of;
         assert_eq!(offset_of!(ParamsUniform, step_x), 24);
         assert_eq!(offset_of!(ParamsUniform, step_y), 32);
@@ -345,6 +400,9 @@ mod tests {
         assert_eq!(offset_of!(ParamsUniform, rand_seed), 120);
         assert_eq!(offset_of!(ParamsUniform, proximity), 128);
         assert_eq!(offset_of!(ParamsUniform, period_incr), 136);
+        assert_eq!(offset_of!(ParamsUniform, row_offset), 140);
+        // vec2<u32> aligns to 8 bytes.
+        assert_eq!(offset_of!(ParamsUniform, origin), 144);
     }
 
     #[test]
@@ -361,7 +419,8 @@ mod tests {
             program,
             frame: FrameConsts::default(),
         };
-        let u = params.uniform();
+        let u = params.uniform(16, [64, 32]);
+        assert_eq!((u.row_offset, u.origin), (16, [64, 32]));
         assert_eq!(u.size, [64, 48]);
         assert_eq!(u.options, OPT_INTERIOR_SHORTCUT);
         assert_eq!(u.p[4], [1.5, -2.0]);

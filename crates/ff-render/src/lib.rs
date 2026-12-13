@@ -22,18 +22,22 @@ mod codegen;
 mod context;
 mod formula;
 mod perturb;
+mod progressive;
 mod readback;
 mod target;
+mod thumb;
 mod timer;
 
 pub use codegen::{f32_literal, generate, validate, CodegenError, ShaderOptions, PRELUDE};
 pub use context::{adapter_summary, device_descriptor, BackendChoice, GpuContext, GpuError};
-pub use formula::{shader_options, FormulaParams, FormulaPass, FormulaShader};
+pub use formula::{shader_options, Band, FormulaParams, FormulaPass, FormulaShader};
 pub use perturb::{
     glitch_pick, perturb_source, DeepOutcome, PerturbParams, PerturbPass, BAND_ROWS,
 };
+pub use progressive::{preview_size, BatchSizer, FRAME_BUDGET_MS};
 pub use readback::{read_output_rgba, read_records};
 pub use target::{RenderTarget, OUTPUT_FORMAT};
+pub use thumb::{thumbnail_size, ThumbnailJob, Thumbnailer};
 pub use timer::{GpuTimer, TimerWrites};
 
 /// Re-exported so dependants use the exact same wgpu version.

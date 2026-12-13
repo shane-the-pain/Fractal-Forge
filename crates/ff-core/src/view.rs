@@ -311,6 +311,34 @@ impl PixelMap {
         ]
     }
 
+    /// The map of the `width`×`height` part of this image whose top-left pixel
+    /// is `(x0, y0)`: pixel `(c, r)` of the part is pixel `(x0 + c, y0 + r)` of
+    /// the whole. Large exports render in such tiles.
+    pub fn sub_map(&self, x0: u32, y0: u32, width: u32, height: u32) -> PixelMap {
+        PixelMap {
+            size: [width, height],
+            center: self.to_complex(
+                f64::from(x0) + f64::from(width) * 0.5,
+                f64::from(y0) + f64::from(height) * 0.5,
+            ),
+            step_x: self.step_x,
+            step_y: self.step_y,
+        }
+    }
+
+    /// The same view at a different image size: the same centre, scaled so the
+    /// picture covers the same part of the plane (by height, as [`Viewport`]
+    /// fits its frame).
+    pub fn resized(&self, size: [u32; 2]) -> PixelMap {
+        let scale = f64::from(self.size[1].max(1)) / f64::from(size[1].max(1));
+        PixelMap {
+            size,
+            center: self.center,
+            step_x: self.step_x.scale(scale),
+            step_y: self.step_y.scale(scale),
+        }
+    }
+
     /// `center`, `step_x` and `step_y` rounded to `f32`, as uploaded to the GPU.
     pub fn f32_terms(&self) -> [[f32; 2]; 3] {
         let f = |c: Complex| [c.re as f32, c.im as f32];
@@ -530,6 +558,23 @@ mod tests {
         }
         let tl = a.to_complex(0.0, 0.0);
         assert!(close(tl.re, -2.5, 1e-12) && close(tl.im, 1.5, 1e-12));
+    }
+
+    #[test]
+    fn sub_maps_and_resized_maps_cover_the_same_plane() {
+        let map =
+            PixelMap::from_center_mag([640, 480], Complex::new(-0.75, 0.1), 3.0, 1.0, 30.0, 10.0);
+        let part = map.sub_map(130, 47, 200, 101);
+        for (c, r) in [(0, 0), (199, 100), (57, 33)] {
+            let a = part.to_complex(f64::from(c) + 0.5, f64::from(r) + 0.5);
+            let b = map.to_complex(f64::from(130 + c) + 0.5, f64::from(47 + r) + 0.5);
+            assert!((a - b).norm() < 1e-14, "{a:?} vs {b:?}");
+        }
+        let big = map.resized([1280, 960]);
+        let a = big.to_complex(0.0, 0.0);
+        let b = map.to_complex(0.0, 0.0);
+        assert!((a - b).norm() < 1e-14);
+        assert!((big.pixel_step() * 2.0 - map.pixel_step()).abs() < 1e-15);
     }
 
     #[test]

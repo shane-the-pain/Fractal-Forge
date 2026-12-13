@@ -1,19 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The application shell: toolbar, docked panels, status bar.
+//! The application shell: menu bar, toolbar, docked panels, status bar and
+//! the windows (keyboard sheet, settings, type picker, export).
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use eframe::egui::{self, RichText, Theme};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
 use ff_core::ir::{BailoutTest, Func};
 use ff_core::{Location, PrecisionMode};
+use ff_formula::builtins::{Group, BUILTIN_TYPES};
 
-use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer};
+use crate::actions::{self, Action, Menu, ACTIONS};
+use crate::bookmarks::{BookmarkAction, Bookmarks, BOOKMARK_SIZE};
+use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer, CanvasState};
 use crate::colors::ColorTools;
 use crate::document::{Document, Source};
+use crate::export::ExportDialog;
+use crate::history::{History, THUMB_SIZE};
 use crate::library::{Library, LibraryAction, Message};
-use crate::saving::{save_image_dialog, SaveDialog};
+use crate::navigate::Tool;
+use crate::preview::{julia_doc, JuliaPreview};
+use crate::saving::{encode_image, save_image_dialog, SaveDialog};
+use crate::scrub::scrub_label;
 use crate::settings::Settings;
 use crate::theme;
 
@@ -24,7 +34,7 @@ pub enum Tab {
     Canvas,
     /// Fractal types, files, bookmarks and history.
     Library,
-    /// Parameters, location and coloring.
+    /// Parameters, location, coloring and palette.
     Inspector,
 }
 
@@ -38,14 +48,88 @@ impl Tab {
     }
 }
 
+/// The inspector's tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    /// Type, p1..p5, functions, bailout, iterations.
+    #[default]
+    Parameters,
+    /// Centre, magnification, rotation, skew.
+    Location,
+    /// Inside, outside, smoothing, density, offset.
+    Coloring,
+    /// Palette, cycling, editor.
+    Palette,
+}
+
+impl InspectorTab {
+    const ALL: [InspectorTab; 4] = [
+        InspectorTab::Parameters,
+        InspectorTab::Location,
+        InspectorTab::Coloring,
+        InspectorTab::Palette,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            InspectorTab::Parameters => "Parameters",
+            InspectorTab::Location => "Location",
+            InspectorTab::Coloring => "Coloring",
+            InspectorTab::Palette => "Palette",
+        }
+    }
+
+    fn action(self) -> Action {
+        match self {
+            InspectorTab::Parameters => Action::TabParameters,
+            InspectorTab::Location => Action::TabLocation,
+            InspectorTab::Coloring => Action::TabColoring,
+            InspectorTab::Palette => Action::TabPalette,
+        }
+    }
+}
+
 /// The default layout: library left, canvas centre, inspector right.
 pub fn default_dock() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Canvas]);
     let surface = dock.main_surface_mut();
     // The fraction is the share of the left (or top) side of the split.
-    let [canvas, _library] = surface.split_left(NodeIndex::root(), 0.16, vec![Tab::Library]);
-    surface.split_right(canvas, 0.77, vec![Tab::Inspector]);
+    let [canvas, _library] = surface.split_left(NodeIndex::root(), 0.17, vec![Tab::Library]);
+    surface.split_right(canvas, 0.75, vec![Tab::Inspector]);
     dock
+}
+
+/// Thumbnail tag for a bookmark being made.
+const BOOKMARK_THUMB: u64 = u64::MAX;
+
+/// How long the interface takes per frame.
+#[derive(Debug, Default)]
+struct FrameStats {
+    /// Smoothed CPU time of the last frames, in milliseconds.
+    ui_ms: f64,
+    /// Slowest frame in the current second.
+    worst_ms: f64,
+    /// Slowest frame in the last whole second.
+    shown_worst_ms: f64,
+    second_started: Option<Instant>,
+}
+
+impl FrameStats {
+    fn record(&mut self, ms: f64) {
+        self.ui_ms = if self.ui_ms == 0.0 {
+            ms
+        } else {
+            self.ui_ms * 0.9 + ms * 0.1
+        };
+        self.worst_ms = self.worst_ms.max(ms);
+        let now = Instant::now();
+        let started = *self.second_started.get_or_insert(now);
+        if now.duration_since(started).as_secs_f64() >= 1.0 {
+            self.shown_worst_ms = self.worst_ms;
+            self.worst_ms = 0.0;
+            self.second_started = Some(now);
+        }
+    }
 }
 
 /// Fractal Forge's eframe application.
@@ -54,13 +138,28 @@ pub struct ForgeApp {
     doc: Document,
     library: Library,
     renderer: Option<CanvasRenderer>,
+    preview: Option<JuliaPreview>,
     gpu_error: Option<String>,
     canvas: CanvasInfo,
+    view: CanvasState,
     colors: ColorTools,
     settings: Settings,
     save: SaveDialog,
+    export: ExportDialog,
+    history: History,
+    bookmarks: Bookmarks,
+    /// A bookmark waiting for its image: name and the document then.
+    pending_bookmark: Option<(String, Document)>,
     /// Show the first-run question about a Fractint folder.
     welcome: bool,
+    show_keyboard: bool,
+    show_settings: bool,
+    /// The type picker's filter, while it is open.
+    type_picker: Option<String>,
+    inspector_tab: InspectorTab,
+    julia_preview: bool,
+    focus_search: bool,
+    stats: FrameStats,
 }
 
 impl std::fmt::Debug for ForgeApp {
@@ -81,7 +180,9 @@ impl ForgeApp {
         entry: Option<String>,
     ) -> Self {
         theme::install(&cc.egui_ctx);
-        let (renderer, gpu_error) = match cc.wgpu_render_state.as_ref() {
+        // Cmd/Ctrl +/- zoom the fractal, not the interface.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let (renderer, preview, gpu_error) = match cc.wgpu_render_state.as_ref() {
             Some(rs) => {
                 let compute = rs
                     .adapter
@@ -89,33 +190,61 @@ impl ForgeApp {
                     .flags
                     .contains(eframe::wgpu::DownlevelFlags::COMPUTE_SHADERS);
                 if compute {
-                    (Some(CanvasRenderer::new(rs)), None)
+                    (
+                        Some(CanvasRenderer::new(rs)),
+                        Some(JuliaPreview::new(rs)),
+                        None,
+                    )
                 } else {
                     let name = rs.adapter.get_info().name;
-                    (None, Some(format!("GPU `{name}` lacks compute shaders")))
+                    (
+                        None,
+                        None,
+                        Some(format!("GPU `{name}` lacks compute shaders")),
+                    )
                 }
             }
-            None => (None, Some("eframe started without wgpu".to_owned())),
+            None => (None, None, Some("eframe started without wgpu".to_owned())),
         };
         if let Some(r) = &renderer {
             log::info!("GPU: {}", r.adapter_summary());
         }
         let settings = Settings::load();
+        if settings.light_theme {
+            cc.egui_ctx.set_theme(Theme::Light);
+        }
         let mut library = Library::default();
         for folder in &settings.library_folders {
             library.add_folder(folder.clone());
         }
+        let doc = Document::default();
+        let mut history = History::new(&doc);
+        history.limit = settings.history_len();
+        let view = CanvasState::new(settings.tool, settings.quality, settings.crosshair);
         let mut app = Self {
             dock: default_dock(),
-            doc: Document::default(),
+            doc,
             library,
             renderer,
+            preview,
             gpu_error,
             canvas: CanvasInfo::default(),
+            view,
             colors: ColorTools::default(),
             welcome: !settings.asked_for_fractint_folder,
+            julia_preview: settings.julia_preview,
             settings,
             save: SaveDialog::default(),
+            export: ExportDialog::default(),
+            history,
+            bookmarks: Bookmarks::load(),
+            pending_bookmark: None,
+            show_keyboard: false,
+            show_settings: false,
+            type_picker: None,
+            inspector_tab: InspectorTab::default(),
+            focus_search: false,
+            stats: FrameStats::default(),
         };
         if let Some(file) = file {
             match entry {
@@ -152,6 +281,10 @@ impl ForgeApp {
         }
     }
 
+    fn info(&mut self, text: impl Into<String>) {
+        self.library.message = Some(Message::Info(text.into()));
+    }
+
     fn library_action(&mut self, action: LibraryAction) {
         match action {
             LibraryAction::None => {}
@@ -164,6 +297,22 @@ impl ForgeApp {
                 self.library.folders.retain(|f| f.root != dir);
                 self.settings.library_folders.retain(|f| *f != dir);
                 self.save_settings();
+            }
+            LibraryAction::OpenBookmark(path) => {
+                self.library.open_image_entry(&path, &mut self.doc);
+            }
+        }
+    }
+
+    fn bookmark_action(&mut self, action: BookmarkAction) {
+        match action {
+            BookmarkAction::None => {}
+            BookmarkAction::Open(path) => self.library.open_image_entry(&path, &mut self.doc),
+            BookmarkAction::Add => self.run(Action::Bookmark),
+            BookmarkAction::Remove(i) => {
+                if let Err(e) = self.bookmarks.remove(i) {
+                    self.library.message = Some(Message::Error(e));
+                }
             }
         }
     }
@@ -196,7 +345,7 @@ impl ForgeApp {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("You can add folders later from the Library panel.")
+                    RichText::new("You can add folders later from the Library panel or Settings.")
                         .weak()
                         .small(),
                 );
@@ -211,18 +360,12 @@ impl ForgeApp {
         }
     }
 
-    fn save_image(&mut self) {
-        let message = save_image_dialog(&self.doc, self.renderer.as_ref(), &mut self.settings);
-        if let Some(m) = message {
-            self.library.message = Some(Message::Info(m));
-        }
-    }
-
     fn reset_view(&mut self) {
         let corners = match &self.doc.source {
             Source::Builtin(t) => t.corners,
             Source::Formula { .. } => ff_formats::resolve::FORMULA_CORNERS,
         };
+        self.doc.frame_terms = crate::document::PLAIN_TERMS;
         self.doc.view = Location::Corners {
             corners,
             third: None,
@@ -255,7 +398,9 @@ impl ForgeApp {
             .set_title("Open a Fractint file or a saved image")
             .add_filter(
                 "Fractint files and images",
-                &["par", "frm", "map", "png", "PAR", "FRM", "MAP", "PNG"],
+                &[
+                    "par", "frm", "map", "png", "l", "ifs", "PAR", "FRM", "MAP", "PNG", "L", "IFS",
+                ],
             )
             .add_filter("All files", &["*"])
             .pick_file();
@@ -264,85 +409,239 @@ impl ForgeApp {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
+    /// Runs a command from the menu, the toolbar or the keyboard.
+    fn run(&mut self, action: Action) {
+        match action {
+            Action::Open => self.open_dialog(),
+            Action::SavePar => self.save.open_for(&self.doc, &self.settings),
+            Action::SaveImage => {
+                if let Some(m) =
+                    save_image_dialog(&self.doc, self.renderer.as_ref(), &mut self.settings)
+                {
+                    self.info(m);
+                }
+            }
+            Action::Export => self.export.show(),
+            Action::Bookmark => {
+                let name = self.bookmarks.unique_name(&self.doc.suggested_name());
+                self.pending_bookmark = Some((name, self.doc.clone()));
+            }
+            Action::Settings => self.show_settings = !self.show_settings,
+            Action::Undo => self.history.undo(&mut self.doc),
+            Action::Redo => self.history.redo(&mut self.doc),
+            Action::Search => self.focus_search = true,
+            Action::ToolBox => self.set_tool(Tool::Box),
+            Action::ToolClick => self.set_tool(Tool::Click),
+            Action::ToolPan => self.set_tool(Tool::Pan),
+            Action::ZoomIn => self.zoom_centre(2.0),
+            Action::ZoomOut => self.zoom_centre(0.5),
+            Action::ZoomBoxIn => self.view.zoom_box_smaller(),
+            Action::ZoomBoxOut => self.view.zoom_box_larger(&mut self.doc),
+            Action::ResetView => self.reset_view(),
+            Action::JuliaToggle => self.doc.toggle_julia(self.canvas.cursor),
+            Action::JuliaPreview => {
+                self.julia_preview = !self.julia_preview;
+                self.settings.julia_preview = self.julia_preview;
+                self.save_settings();
+            }
+            Action::Orbits => self.view.orbits = !self.view.orbits,
+            Action::Crosshair => {
+                self.view.crosshair = !self.view.crosshair;
+                self.settings.crosshair = self.view.crosshair;
+                self.save_settings();
+            }
+            Action::CyclePlay => self.colors.toggle_cycling(),
+            Action::RenderQuality => {
+                self.view.quality = self.view.quality.toggled();
+                self.settings.quality = self.view.quality;
+                self.save_settings();
+            }
+            Action::Precision => {
+                self.doc.precision = match self.doc.precision {
+                    None => Some(PrecisionMode::F32),
+                    Some(PrecisionMode::F32) => Some(PrecisionMode::PerturbationF32),
+                    Some(PrecisionMode::PerturbationF32) => {
+                        Some(PrecisionMode::PerturbationFloatExp)
+                    }
+                    Some(_) => None,
+                }
+            }
+            Action::ChooseType => {
+                self.type_picker = match self.type_picker {
+                    Some(_) => None,
+                    None => Some(String::new()),
+                }
+            }
+            Action::TabParameters => self.inspector_tab = InspectorTab::Parameters,
+            Action::TabLocation => self.inspector_tab = InspectorTab::Location,
+            Action::TabColoring => self.inspector_tab = InspectorTab::Coloring,
+            Action::TabPalette => self.inspector_tab = InspectorTab::Palette,
+            Action::Theme => {
+                self.settings.light_theme = !self.settings.light_theme;
+                self.save_settings();
+            }
+            Action::Keyboard => self.show_keyboard = !self.show_keyboard,
+        }
+    }
+
+    fn set_tool(&mut self, tool: Tool) {
+        self.view.tool = tool;
+        self.settings.tool = tool;
+        self.save_settings();
+    }
+
+    /// Whether a toggle-like command is on, for checked menu entries and
+    /// highlighted buttons.
+    fn is_on(&self, action: Action) -> Option<bool> {
+        Some(match action {
+            Action::ToolBox => self.view.tool == Tool::Box,
+            Action::ToolClick => self.view.tool == Tool::Click,
+            Action::ToolPan => self.view.tool == Tool::Pan,
+            Action::JuliaPreview => self.julia_preview,
+            Action::Orbits => self.view.orbits,
+            Action::Crosshair => self.view.crosshair,
+            Action::CyclePlay => self.colors.cycling.playing,
+            Action::RenderQuality => self.view.quality == crate::canvas::Quality::Half,
+            Action::TabParameters => self.inspector_tab == InspectorTab::Parameters,
+            Action::TabLocation => self.inspector_tab == InspectorTab::Location,
+            Action::TabColoring => self.inspector_tab == InspectorTab::Coloring,
+            Action::TabPalette => self.inspector_tab == InspectorTab::Palette,
+            _ => return None,
+        })
+    }
+
+    /// Whether a command can run now.
+    fn enabled(&self, action: Action) -> bool {
+        match action {
+            Action::Undo => self.history.can_undo(&self.doc),
+            Action::Redo => self.history.can_redo(),
+            Action::JuliaToggle => self.doc.counterpart().is_some(),
+            Action::Export | Action::SaveImage | Action::Bookmark => self.renderer.is_some(),
+            _ => true,
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut chosen = None;
+        egui::MenuBar::new().ui(ui, |ui| {
+            for menu in Menu::ALL {
+                ui.menu_button(menu.title(), |ui| {
+                    for a in ACTIONS.iter().filter(|a| a.menu == menu) {
+                        let keys = actions::keys_text(ui.ctx(), a);
+                        let label = match self.is_on(a.action) {
+                            Some(true) => format!("✔ {}", a.label),
+                            Some(false) => format!("    {}", a.label),
+                            None => a.label.to_string(),
+                        };
+                        let button = egui::Button::new(label).shortcut_text(keys);
+                        if ui
+                            .add_enabled(self.enabled(a.action), button)
+                            .on_hover_text(a.help)
+                            .clicked()
+                        {
+                            chosen = Some(a.action);
+                            ui.close();
+                        }
+                    }
+                    if menu == Menu::File {
+                        ui.separator();
+                        if ui.button("Add a Fractint folder…").clicked() {
+                            ui.close();
+                            self.add_folder_dialog();
+                        }
+                    }
+                });
+            }
+        });
+        chosen
+    }
+
+    /// A toolbar button for `action` showing `icon`, with its name and keys
+    /// in the tooltip.
+    fn tool_button(&self, ui: &mut egui::Ui, action: Action, icon: &str) -> bool {
+        let a = actions::info(action);
+        let keys = actions::keys_text(ui.ctx(), a);
+        let tip = if keys.is_empty() {
+            format!("{}\n{}", a.label, a.help)
+        } else {
+            format!("{} ({keys})\n{}", a.label, a.help)
+        };
+        let selected = self.is_on(action).unwrap_or(false);
+        let button = egui::Button::new(icon).selected(selected);
+        ui.add_enabled(self.enabled(action), button)
+            .on_hover_text(tip)
+            .clicked()
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut chosen = None;
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("Fractal Forge").strong());
             ui.separator();
-            if ui
-                .button("📂 Open…")
-                .on_hover_text(
-                    "Open a .par or .frm file (Ctrl/Cmd+O); its entries appear in the Library",
-                )
-                .clicked()
-            {
-                self.open_dialog();
+            for (action, icon) in [(Action::Open, "📂 Open")] {
+                if self.tool_button(ui, action, icon) {
+                    chosen = Some(action);
+                }
             }
             ui.menu_button("💾 Save", |ui| {
-                if ui
-                    .button("Parameters (.par)…")
-                    .on_hover_text("Save this image as a .par entry (Ctrl/Cmd+S)")
-                    .clicked()
-                {
-                    self.save.open_for(&self.doc, &self.settings);
-                    ui.close();
-                }
-                if ui
-                    .button("Image (PNG)…")
-                    .on_hover_text(
-                        "Save the canvas as a PNG with its parameters inside (Ctrl/Cmd+Shift+S)",
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.save_image();
+                for a in [Action::SavePar, Action::SaveImage] {
+                    let info = actions::info(a);
+                    let keys = actions::keys_text(ui.ctx(), info);
+                    if ui
+                        .add(egui::Button::new(info.label).shortcut_text(keys))
+                        .on_hover_text(info.help)
+                        .clicked()
+                    {
+                        chosen = Some(a);
+                        ui.close();
+                    }
                 }
             });
-            if ui
-                .button("⟲ Reset view")
-                .on_hover_text("Back to the default view (Home)")
-                .clicked()
-            {
-                self.reset_view();
-            }
-            if ui.button("＋").on_hover_text("Zoom in 2× (PgUp)").clicked() {
-                self.zoom_centre(2.0);
-            }
-            if ui
-                .button("－")
-                .on_hover_text("Zoom out 2× (PgDn)")
-                .clicked()
-            {
-                self.zoom_centre(0.5);
-            }
-            if let Some(other) = self.doc.counterpart() {
-                if ui
-                    .button(format!("⇄ {}", other.name))
-                    .on_hover_text("Mandelbrot/Julia toggle, using the point at the centre (Space)")
-                    .clicked()
-                {
-                    self.doc.toggle_julia();
+            let groups: [&[(Action, &str)]; 5] = [
+                &[(Action::Export, "📤"), (Action::Bookmark, "⭐")],
+                &[(Action::Undo, "⟲"), (Action::Redo, "⟳")],
+                &[
+                    (Action::ToolBox, "⬚"),
+                    (Action::ToolClick, "🔍"),
+                    (Action::ToolPan, "✋"),
+                    (Action::ZoomIn, "＋"),
+                    (Action::ZoomOut, "－"),
+                    (Action::ResetView, "🏠"),
+                ],
+                &[
+                    (Action::JuliaToggle, "⇄ Julia"),
+                    (Action::JuliaPreview, "🗗"),
+                    (Action::Orbits, "〰"),
+                ],
+                &[(Action::CyclePlay, "🎨"), (Action::RenderQuality, "½")],
+            ];
+            for group in groups {
+                ui.separator();
+                for &(action, icon) in group {
+                    if actions::info(action).toolbar && self.tool_button(ui, action, icon) {
+                        chosen = Some(action);
+                    }
                 }
             }
-            ui.separator();
-            ui.label(
-                RichText::new(
-                    "Wheel or pinch: zoom   Drag or two fingers: pan   Double-click: zoom in",
-                )
-                .weak()
-                .small(),
-            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("⌨").on_hover_text("Keyboard (F1 or ?)").clicked() {
+                    chosen = Some(Action::Keyboard);
+                }
                 let dark = ui.ctx().theme() == Theme::Dark;
-                let label = if dark { "☀ Light" } else { "☾ Dark" };
-                if ui.button(label).on_hover_text("Switch theme").clicked() {
-                    ui.ctx()
-                        .set_theme(if dark { Theme::Light } else { Theme::Dark });
+                let label = if dark { "☀" } else { "☾" };
+                if ui
+                    .button(label)
+                    .on_hover_text("Light or dark theme")
+                    .clicked()
+                {
+                    chosen = Some(Action::Theme);
                 }
             });
         });
+        chosen
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui) {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mono = |s: String| RichText::new(s).monospace();
         ui.horizontal_centered(|ui| {
             match self.canvas.cursor {
@@ -354,21 +653,35 @@ impl ForgeApp {
             ui.separator();
             ui.label(mono(format!("iter {}", self.doc.max_iter())));
             ui.separator();
-            match &self.renderer {
-                Some(r) => precision_label(ui, r),
-                None => {
-                    ui.label(mono("f32".to_owned()));
-                }
-            }
-            ui.separator();
             if let Some(r) = &self.renderer {
-                match r.last_gpu_ms {
-                    Some(ms) => ui.label(mono(format!("frame {ms:.1} ms"))),
-                    None => ui.label(mono("frame —".to_owned())),
-                }
+                precision_menu(ui, r, &mut self.doc);
+                ui.separator();
+                let progress = match (&r.deep_status, r.progress) {
+                    (Some(d), _) if !d.finished => Some(d.progress),
+                    (_, Some(p)) => Some(p),
+                    _ => None,
+                };
+                match progress {
+                    Some(p) => ui.label(mono(format!("rendering {:>3.0}%", p * 100.0))),
+                    None => match r.last_render_s {
+                        Some(s) if s >= 0.1 => ui.label(mono(format!("done in {s:.2} s"))),
+                        _ => ui.label(mono("done".to_owned())),
+                    },
+                };
+                ui.separator();
+                let gpu = r
+                    .last_gpu_ms
+                    .map_or("—".to_owned(), |ms| format!("{ms:.1}"));
+                ui.label(mono(format!(
+                    "frame {:.1} ms · gpu {gpu} ms",
+                    self.stats.ui_ms.max(0.0)
+                )))
                 .on_hover_text(format!(
-                    "GPU time of the last render (iterate + color passes). \
-                     Iterate passes so far: {}; recoloring and cycling add none.",
+                    "Interface time per frame (slowest in the last second: {:.1} ms), and GPU \
+                     time of the last batch or recolor. Images render a batch per frame, sized \
+                     to keep frames under 16 ms. Iterate passes so far: {}; recoloring and \
+                     cycling add none.",
+                    self.stats.shown_worst_ms,
                     r.iterate_dispatches()
                 ));
                 ui.separator();
@@ -380,62 +693,440 @@ impl ForgeApp {
             }
         });
     }
+
+    /// The keyboard sheet (Help > Keyboard).
+    fn keyboard_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_keyboard;
+        egui::Window::new("Keyboard")
+            .open(&mut open)
+            .default_width(560.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Every command, its keys, and Fractint's own key where it had one.",
+                    )
+                    .weak(),
+                );
+                for menu in Menu::ALL {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(menu.title()).strong());
+                    egui::Grid::new(("keys", menu.title()))
+                        .num_columns(3)
+                        .striped(true)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            for a in ACTIONS.iter().filter(|a| a.menu == menu) {
+                                ui.label(a.label.trim_end_matches('…'));
+                                let modern = a
+                                    .shortcut
+                                    .map(|s| actions::shortcut_text(ctx, &s))
+                                    .unwrap_or_default();
+                                let classic = a
+                                    .classic
+                                    .map(|s| actions::shortcut_text(ctx, &s))
+                                    .unwrap_or_default();
+                                let keys = match (modern.is_empty(), classic.is_empty()) {
+                                    (false, false) => format!("{modern}   ·   {classic}"),
+                                    (false, true) => modern,
+                                    _ => classic,
+                                };
+                                ui.label(RichText::new(keys).monospace());
+                                ui.label(RichText::new(a.help).weak());
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Mouse, trackpad and other keys").strong());
+                egui::Grid::new("mouse-keys")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (what, how) in [
+                            ("Zoom at the pointer", "Mouse wheel, pinch, Cmd/Ctrl+scroll"),
+                            ("Pan", "Right-drag, two-finger scroll, arrows, or left-drag with the pan tool"),
+                            ("Zoom box", "Left-drag (box tool); Option/Alt+drag zooms out"),
+                            ("Zoom in / out 2×", "Double-click / right double-click"),
+                            ("Keyboard zoom box", "PgUp smaller, PgDn larger, arrows move, Enter in, Cmd/Ctrl+Enter out, Esc"),
+                            ("While cycling", "+/- direction, arrows speed, Enter random palette, Shift+Enter banded, Esc stop"),
+                            ("Library search", "↑/↓ choose, Enter open"),
+                            ("Open an entry", "Click it, or drag it onto the canvas"),
+                        ] {
+                            ui.label(what);
+                            ui.label(RichText::new(how).weak());
+                            ui.end_row();
+                        }
+                    });
+            });
+        self.show_keyboard = open;
+    }
+
+    /// The settings window.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        let mut changed = false;
+        let mut remove = None;
+        let mut add = false;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("settings")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Theme");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .radio_value(&mut self.settings.light_theme, false, "Dark")
+                                .changed();
+                            changed |= ui
+                                .radio_value(&mut self.settings.light_theme, true, "Light")
+                                .changed();
+                        });
+                        ui.end_row();
+                        ui.label("Render quality");
+                        ui.horizontal(|ui| {
+                            for q in [crate::canvas::Quality::Full, crate::canvas::Quality::Half] {
+                                changed |= ui
+                                    .radio_value(&mut self.view.quality, q, q.label())
+                                    .changed();
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Left-drag on the canvas");
+                        ui.horizontal(|ui| {
+                            for t in [Tool::Box, Tool::Click, Tool::Pan] {
+                                changed |=
+                                    ui.radio_value(&mut self.view.tool, t, t.label()).changed();
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Canvas");
+                        ui.vertical(|ui| {
+                            changed |= ui.checkbox(&mut self.view.crosshair, "Crosshair").changed();
+                            changed |= ui
+                                .checkbox(&mut self.julia_preview, "Julia preview")
+                                .changed();
+                        });
+                        ui.end_row();
+                        ui.label("Undo history");
+                        let mut len = self.settings.history_len();
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut len)
+                                    .range(10..=10_000)
+                                    .suffix(" views"),
+                            )
+                            .changed()
+                        {
+                            self.settings.history_limit = len;
+                            self.history.limit = len;
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.label(RichText::new("Library folders").strong());
+                if self.settings.library_folders.is_empty() {
+                    ui.label(RichText::new("None yet.").weak());
+                }
+                for (i, dir) in self.settings.library_folders.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.label(dir.display().to_string());
+                    });
+                }
+                if ui.button("➕ Add folder…").clicked() {
+                    add = true;
+                }
+                ui.separator();
+                if ui.button("Ask about my Fractint folder again").clicked() {
+                    self.welcome = true;
+                }
+                if let Some(path) = Settings::path() {
+                    ui.label(
+                        RichText::new(format!("Settings file: {}", path.display()))
+                            .weak()
+                            .small(),
+                    );
+                }
+            });
+        self.show_settings = open;
+        if changed {
+            self.settings.quality = self.view.quality;
+            self.settings.tool = self.view.tool;
+            self.settings.crosshair = self.view.crosshair;
+            self.settings.julia_preview = self.julia_preview;
+            self.save_settings();
+        }
+        if let Some(i) = remove {
+            let dir = self.settings.library_folders[i].clone();
+            self.library_action(LibraryAction::RemoveFolder(dir));
+        }
+        if add {
+            self.add_folder_dialog();
+        }
+    }
+
+    /// The type picker (`t`): built-in types and opened formulas, filtered
+    /// as you type; Enter takes the first.
+    fn type_window(&mut self, ctx: &egui::Context) {
+        let Some(mut filter) = self.type_picker.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new("Choose a fractal type")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(320.0)
+            .default_height(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut filter)
+                        .hint_text("Type to filter, Enter to choose"),
+                );
+                r.request_focus();
+                let needle = filter.to_lowercase();
+                let matches: Vec<_> = BUILTIN_TYPES
+                    .iter()
+                    .filter(|t| {
+                        t.name.to_lowercase().contains(&needle)
+                            || t.title.to_lowercase().contains(&needle)
+                    })
+                    .collect();
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    chosen = matches.first().copied();
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (group, title) in [
+                        (Group::Classic, "Classic"),
+                        (Group::Functions, "Function types"),
+                        (Group::Newton, "Newton types"),
+                    ] {
+                        let in_group: Vec<_> =
+                            matches.iter().filter(|t| t.group == group).collect();
+                        if in_group.is_empty() {
+                            continue;
+                        }
+                        ui.label(RichText::new(title).strong());
+                        for t in in_group {
+                            if ui
+                                .selectable_label(false, format!("{}  ·  {}", t.name, t.title))
+                                .clicked()
+                            {
+                                chosen = Some(t);
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Formulas from .frm files are in the Library.")
+                            .weak()
+                            .small(),
+                    );
+                });
+            });
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if let Some(t) = chosen {
+            self.doc.set_builtin(t);
+        } else if open && !escape {
+            self.type_picker = Some(filter);
+        }
+    }
+
+    /// The floating Julia preview over the canvas's corner.
+    fn julia_preview_ui(&mut self, ctx: &egui::Context) {
+        if !self.julia_preview {
+            return;
+        }
+        let (Some(preview), Some(rect)) = (self.preview.as_mut(), self.canvas.rect) else {
+            return;
+        };
+        let Some(point) = self.canvas.cursor else {
+            return;
+        };
+        let Some(julia) = julia_doc(&self.doc, point) else {
+            return;
+        };
+        let texture = preview.update(&julia);
+        let side = 180.0;
+        let pos = rect.right_bottom() - egui::vec2(side + 16.0, side + 46.0);
+        egui::Area::new(egui::Id::unique("julia-preview"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.image(egui::load::SizedTexture::new(
+                        texture,
+                        egui::vec2(side, side),
+                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "Julia {:+.4} {:+.4}i  ·  Space",
+                            point.re, point.im
+                        ))
+                        .small()
+                        .monospace(),
+                    );
+                });
+            });
+    }
+
+    /// History entries, thumbnails and bookmarks waiting for their images.
+    fn housekeeping(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.history.observe(&self.doc, now);
+        if self.history.unsettled() {
+            ctx.request_repaint_after(crate::history::SETTLE);
+        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if let Some((id, image)) = renderer.poll_thumbnail() {
+            if id == BOOKMARK_THUMB {
+                if let Some((name, doc)) = self.pending_bookmark.take() {
+                    let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
+                    let [w, h] = [image.width(), image.height()];
+                    let result = encode_image(&doc, &name, &[], w as u32, h as u32, &rgba)
+                        .and_then(|png| self.bookmarks.add(&name, &png));
+                    self.library.message = Some(match result {
+                        Ok(_) => Message::Info(format!("Bookmarked as {name}")),
+                        Err(e) => Message::Error(format!("Could not save the bookmark: {e}")),
+                    });
+                }
+            } else {
+                self.history.set_thumbnail(ctx, id, image);
+            }
+        }
+        if renderer.thumbnail_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            return;
+        }
+        if renderer.busy() {
+            return;
+        }
+        if let Some((_, snapshot)) = &self.pending_bookmark {
+            if self.doc.differs_from(snapshot) {
+                self.pending_bookmark = None;
+                self.info("Bookmark cancelled: the view changed before its image was finished");
+            } else if renderer.request_thumbnail(BOOKMARK_THUMB, BOOKMARK_SIZE) {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if let Some(id) = self.history.wants_thumbnail(&self.doc) {
+            if !self.history.unsettled() && renderer.request_thumbnail(id, THUMB_SIZE) {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 impl eframe::App for ForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
+        let ctx = ui.ctx().clone();
+        let want_light = self.settings.light_theme;
+        if (ctx.theme() == Theme::Light) != want_light {
+            ctx.set_theme(if want_light {
+                Theme::Light
+            } else {
+                Theme::Dark
+            });
+        }
         let dt = ui.input(|i| i.stable_dt);
-        self.colors.frame(ui.ctx(), &mut self.doc, dt);
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
-            self.open_dialog();
-        }
-        let shift_command = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-        if ui.input_mut(|i| i.consume_key(shift_command, egui::Key::S)) {
-            self.save_image();
-        }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-            self.save.open_for(&self.doc, &self.settings);
+        self.colors.frame(&ctx, &mut self.doc, dt);
+        let skip: Vec<Action> = if self.type_picker.is_some() {
+            ACTIONS.iter().map(|a| a.action).collect()
+        } else {
+            Vec::new()
+        };
+        for action in actions::pressed(&ctx, &skip) {
+            if self.enabled(action) {
+                self.run(action);
+            }
         }
         if self.library.poll() {
             // Indexing runs in the background: look again soon.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if !ui.ctx().egui_wants_keyboard_input() {
-            if ui.input(|i| i.key_pressed(egui::Key::Home)) {
-                self.reset_view();
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Space)) {
-                self.doc.toggle_julia();
-            }
-        }
-        self.open_dropped_files(ui.ctx());
+        self.open_dropped_files(&ctx);
+
         let bar = egui::Frame::new()
-            .fill(theme::bar_fill(ui.ctx()))
+            .fill(theme::bar_fill(&ctx))
             .inner_margin(egui::Margin::symmetric(10, 4));
+        let mut chosen = None;
+        egui::Panel::top("menubar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::bar_fill(&ctx))
+                    .inner_margin(egui::Margin::symmetric(6, 2)),
+            )
+            .show(ui, |ui| chosen = self.menu_bar(ui));
         egui::Panel::top("toolbar")
             .frame(bar)
-            .exact_size(34.0)
-            .show(ui, |ui| self.toolbar(ui));
+            .exact_size(36.0)
+            .show(ui, |ui| {
+                if let Some(a) = self.toolbar(ui) {
+                    chosen = Some(a);
+                }
+            });
         egui::Panel::bottom("status")
             .frame(bar)
             .exact_size(26.0)
             .show(ui, |ui| self.status_bar(ui));
-
-        self.colors.editor_window(ui.ctx(), &mut self.doc);
-        if let Some(m) = self.save.ui(ui.ctx(), &mut self.doc, &mut self.settings) {
-            self.library.message = Some(Message::Info(m));
+        if let Some(a) = chosen {
+            self.run(a);
         }
-        self.welcome_window(ui.ctx());
+
+        self.colors.editor_window(&ctx, &mut self.doc);
+        if let Some(m) = self.save.ui(&ctx, &mut self.doc, &mut self.settings) {
+            self.info(m);
+        }
+        let canvas_size = self.view.size;
+        self.export.ui(
+            &ctx,
+            &self.doc,
+            self.renderer.as_ref().map(CanvasRenderer::render_state),
+            &mut self.settings,
+            canvas_size,
+        );
+        self.welcome_window(&ctx);
+        self.keyboard_window(&ctx);
+        self.settings_window(&ctx);
+        self.type_window(&ctx);
+
         let mut library_action = LibraryAction::None;
+        let mut bookmark_action = BookmarkAction::None;
+        let mut history_pick = None;
+        let bookmark_hits: Vec<(String, PathBuf)> = if self.library.search.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.bookmarks
+                .matching(&self.library.search.trim().to_lowercase())
+        };
         let mut viewer = Viewer {
             doc: &mut self.doc,
             library: &mut self.library,
             library_action: &mut library_action,
+            bookmarks: &mut self.bookmarks,
+            bookmark_action: &mut bookmark_action,
+            bookmark_hits: &bookmark_hits,
+            history: &self.history,
+            history_pick: &mut history_pick,
             renderer: self.renderer.as_mut(),
             gpu_error: self.gpu_error.as_deref(),
             canvas: &mut self.canvas,
+            view: &mut self.view,
             colors: &mut self.colors,
+            tab: &mut self.inspector_tab,
+            focus_search: std::mem::take(&mut self.focus_search),
         };
         let style = DockStyle::from_egui(ui.style().as_ref());
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -446,7 +1137,17 @@ impl eframe::App for ForgeApp {
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut viewer);
         });
+        if let Some(pick) = self.canvas.dropped.take() {
+            self.library.apply(pick, &mut self.doc);
+        }
         self.library_action(library_action);
+        self.bookmark_action(bookmark_action);
+        if let Some(i) = history_pick {
+            self.history.go_to(i, &mut self.doc);
+        }
+        self.julia_preview_ui(&ctx);
+        self.housekeeping(&ctx);
+        self.stats.record(frame_start.elapsed().as_secs_f64() * 1e3);
     }
 }
 
@@ -454,10 +1155,18 @@ struct Viewer<'a> {
     doc: &'a mut Document,
     library: &'a mut Library,
     library_action: &'a mut LibraryAction,
+    bookmarks: &'a mut Bookmarks,
+    bookmark_action: &'a mut BookmarkAction,
+    bookmark_hits: &'a [(String, PathBuf)],
+    history: &'a History,
+    history_pick: &'a mut Option<usize>,
     renderer: Option<&'a mut CanvasRenderer>,
     gpu_error: Option<&'a str>,
     canvas: &'a mut CanvasInfo,
+    view: &'a mut CanvasState,
     colors: &'a mut ColorTools,
+    tab: &'a mut InspectorTab,
+    focus_search: bool,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -474,18 +1183,61 @@ impl TabViewer for Viewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         match tab {
             Tab::Canvas => {
-                *self.canvas =
-                    canvas_ui(ui, self.doc, self.renderer.as_deref_mut(), self.gpu_error);
+                *self.canvas = canvas_ui(
+                    ui,
+                    self.doc,
+                    self.renderer.as_deref_mut(),
+                    self.gpu_error,
+                    self.view,
+                );
             }
             Tab::Library => {
-                let action = self.library.ui(ui, self.doc);
+                let action = self
+                    .library
+                    .ui(ui, self.doc, self.bookmark_hits, self.focus_search);
                 if action != LibraryAction::None {
                     *self.library_action = action;
+                }
+                if self.library.search.trim().is_empty() {
+                    egui::CollapsingHeader::new("Bookmarks")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let a = self.bookmarks.ui(ui);
+                            if a != BookmarkAction::None {
+                                *self.bookmark_action = a;
+                            }
+                        });
+                    egui::CollapsingHeader::new("History")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            if let Some(i) = self.history.ui(ui) {
+                                *self.history_pick = Some(i);
+                            }
+                        });
                 }
             }
             Tab::Inspector => {
                 self.library.message_ui(ui);
-                inspector_ui(ui, self.doc, self.colors);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for t in InspectorTab::ALL {
+                        let keys = actions::keys_text(ui.ctx(), actions::info(t.action()));
+                        if ui
+                            .selectable_label(*self.tab == t, t.title())
+                            .on_hover_text(format!("{} ({keys})", t.title()))
+                            .clicked()
+                        {
+                            *self.tab = t;
+                        }
+                    }
+                });
+                ui.separator();
+                match self.tab {
+                    InspectorTab::Parameters => parameters_ui(ui, self.doc),
+                    InspectorTab::Location => location_ui(ui, self.doc),
+                    InspectorTab::Coloring => self.colors.coloring_ui(ui, self.doc),
+                    InspectorTab::Palette => self.colors.palette_ui(ui, self.doc),
+                }
             }
         }
     }
@@ -510,164 +1262,206 @@ impl TabViewer for Viewer<'_> {
 /// text instead of `f64` fields.
 const DEEP_CENTER_MAG: f64 = 1e12;
 
-fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document, colors: &mut ColorTools) {
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new("Parameters")
-        .default_open(true)
-        .show(ui, |ui| parameters_ui(ui, doc));
-    egui::CollapsingHeader::new("Location")
-        .default_open(true)
+/// The inspector's Location tab.
+fn location_ui(ui: &mut egui::Ui, doc: &mut Document) {
+    let step = 1e-3 / doc.view.mag;
+    // f64 holds about 17 digits; deeper centres show at full precision.
+    let decimals = ((doc.view.mag.log10().max(0.0) as usize) + 6).min(17);
+    let deep = doc.view.mag >= DEEP_CENTER_MAG;
+    egui::Grid::new("location")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
         .show(ui, |ui| {
-            let step = 1e-3 / doc.view.mag;
-            // f64 holds about 17 digits; deeper centres show at full precision.
-            let decimals = ((doc.view.mag.log10().max(0.0) as usize) + 6).min(17);
-            let deep = doc.view.mag >= DEEP_CENTER_MAG;
-            egui::Grid::new("location").num_columns(2).show(ui, |ui| {
-                if deep {
-                    doc.sync_precise_center();
-                    let digits = doc.view.mag.log10() as usize + 8;
-                    let x = doc.precise_center.re.to_decimal(digits);
-                    let y = doc.precise_center.im.to_decimal(digits);
-                    for (name, value) in [("Center x", x), ("Center y", y)] {
-                        ui.label(name);
-                        let short = if value.len() > 28 {
-                            format!("{}…{}", &value[..14], &value[value.len() - 10..])
-                        } else {
-                            value.clone()
-                        };
-                        ui.label(RichText::new(short).monospace())
-                            .on_hover_text(format!("{value}\n\n{} digits", value.len()));
-                        ui.end_row();
-                    }
-                } else {
-                    ui.label("Center x");
-                    ui.add(
-                        egui::DragValue::new(&mut doc.view.center.re)
-                            .speed(step)
-                            .max_decimals(decimals),
-                    );
-                    ui.end_row();
-                    ui.label("Center y");
-                    ui.add(
-                        egui::DragValue::new(&mut doc.view.center.im)
-                            .speed(step)
-                            .max_decimals(decimals),
-                    );
+            if deep {
+                doc.sync_precise_center();
+                let digits = doc.view.mag.log10() as usize + 8;
+                let x = doc.precise_center.re.to_decimal(digits);
+                let y = doc.precise_center.im.to_decimal(digits);
+                for (name, value) in [("Center x", x), ("Center y", y)] {
+                    ui.label(name);
+                    let short = if value.len() > 28 {
+                        format!("{}…{}", &value[..14], &value[value.len() - 10..])
+                    } else {
+                        value.clone()
+                    };
+                    ui.label(RichText::new(short).monospace())
+                        .on_hover_text(format!("{value}\n\n{} digits", value.len()));
                     ui.end_row();
                 }
-                ui.label("Magnification");
-                let mut exponent = doc.view.mag.log10();
-                let changed = ui
-                    .add(
-                        egui::DragValue::new(&mut exponent)
-                            .speed(0.01)
-                            .range(ff_core::view::MIN_MAG.log10()..=300.0)
-                            .prefix("10^")
-                            .fixed_decimals(2),
-                    )
-                    .changed();
-                if changed {
-                    doc.view.mag = 10f64.powf(exponent);
-                }
+            } else {
+                let lim = 1e6;
+                scrub_label(ui, "Center x", &mut doc.view.center.re, step, -lim..=lim);
+                ui.add(
+                    egui::DragValue::new(&mut doc.view.center.re)
+                        .speed(step)
+                        .max_decimals(decimals),
+                );
                 ui.end_row();
-            });
-            if ui
-                .button("Copy as center-mag")
-                .on_hover_text("Copies the location in Fractint .par syntax")
-                .clicked()
-            {
-                ui.ctx().copy_text(doc.center_mag());
+                scrub_label(ui, "Center y", &mut doc.view.center.im, step, -lim..=lim);
+                ui.add(
+                    egui::DragValue::new(&mut doc.view.center.im)
+                        .speed(step)
+                        .max_decimals(decimals),
+                );
+                ui.end_row();
             }
-        });
-    egui::CollapsingHeader::new("Coloring")
-        .default_open(true)
-        .show(ui, |ui| colors.inspector_ui(ui, doc));
-}
-
-fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
-    let builtin = doc.builtin();
-    egui::Grid::new("params").num_columns(2).show(ui, |ui| {
-        ui.label("Type");
-        ui.label(RichText::new(doc.title()).strong());
-        ui.end_row();
-
-        // p1..p3 for built-in types (only those the type uses), p1..p5 for formulas.
-        let labels: Vec<(usize, String)> = match builtin {
-            Some(t) => (0..6)
-                .filter(|&i| !t.params[i].is_empty())
-                .map(|i| (i, t.params[i].to_string()))
-                .collect(),
-            None => (0..10)
-                .map(|i| {
-                    (
-                        i,
-                        format!("p{} ({})", i / 2 + 1, if i % 2 == 0 { "re" } else { "im" }),
-                    )
-                })
-                .collect(),
-        };
-        for (i, label) in labels {
-            ui.label(label);
-            let c = &mut doc.params.p[i / 2];
-            let v = if i % 2 == 0 { &mut c.re } else { &mut c.im };
-            ui.add(egui::DragValue::new(v).speed(0.001).max_decimals(12));
+            let mut exponent = doc.view.mag.log10();
+            let range = ff_core::view::MIN_MAG.log10()..=300.0;
+            let mut changed =
+                scrub_label(ui, "Magnification", &mut exponent, 0.01, range.clone()).dragged();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut exponent)
+                        .speed(0.01)
+                        .range(range)
+                        .prefix("10^")
+                        .fixed_decimals(2),
+                )
+                .changed();
+            if changed {
+                doc.view.mag = 10f64.powf(exponent);
+            }
             ui.end_row();
-        }
-
-        for slot in 0..doc.fn_count().min(4) {
-            ui.label(format!("fn{}", slot + 1));
-            let current = doc.params.fns[slot];
-            egui::ComboBox::from_id_salt(("fn", slot))
-                .selected_text(current.name())
-                .show_ui(ui, |ui| {
-                    for f in Func::FN_CHOICES {
-                        ui.selectable_value(&mut doc.params.fns[slot], f, f.name());
-                    }
-                });
-            ui.end_row();
-        }
-
-        // User formulas test for escape themselves unless they call `bailtest`.
-        let uses_bailout = builtin.is_some() || doc.program().uses_bailtest();
-        if uses_bailout {
-            ui.label("Bailout");
+            let [xmag, rotation, skew] = &mut doc.frame_terms;
+            scrub_label(ui, "Rotation", rotation, 0.25, -360.0..=360.0);
             ui.add(
-                egui::DragValue::new(&mut doc.params.bailout)
-                    .speed(0.5)
-                    .range(1.0..=1e12),
+                egui::DragValue::new(rotation)
+                    .speed(0.25)
+                    .range(-360.0..=360.0)
+                    .suffix("°"),
             );
             ui.end_row();
-        }
-        if uses_bailout && builtin.is_none_or(|t| t.bailout_tests) {
-            ui.label("Bailout test");
-            egui::ComboBox::from_id_salt("bailoutest")
-                .selected_text(doc.params.bailout_test.name())
-                .show_ui(ui, |ui| {
-                    for t in BailoutTest::ALL {
-                        ui.selectable_value(&mut doc.params.bailout_test, t, t.name());
-                    }
-                });
+            scrub_label(ui, "Skew", skew, 0.25, -89.0..=89.0);
+            ui.add(
+                egui::DragValue::new(skew)
+                    .speed(0.25)
+                    .range(-89.0..=89.0)
+                    .suffix("°"),
+            );
             ui.end_row();
-        }
-
-        ui.label("Max iterations")
-            .on_hover_text("Drag to scrub, or type a value");
-        ui.add(
-            egui::DragValue::new(&mut doc.base_max_iter)
-                .speed(5.0)
-                .range(2..=10_000_000),
-        );
-        ui.end_row();
-        ui.label("");
-        ui.checkbox(&mut doc.auto_max_iter, "Scale with depth")
-            .on_hover_text("Raise max iterations as you zoom in");
-        ui.end_row();
-        if doc.auto_max_iter {
-            ui.label("In use");
-            ui.label(doc.max_iter().to_string());
+            scrub_label(ui, "Stretch", xmag, 0.005, 0.05..=20.0);
+            ui.add(
+                egui::DragValue::new(xmag)
+                    .speed(0.005)
+                    .range(0.05..=20.0)
+                    .prefix("× "),
+            )
+            .on_hover_text("Fractint's x magnification factor: 2 shows half the width");
             ui.end_row();
+        });
+    ui.horizontal(|ui| {
+        if ui
+            .button("Copy as center-mag")
+            .on_hover_text("Copies the location in Fractint .par syntax")
+            .clicked()
+        {
+            ui.ctx().copy_text(doc.center_mag());
+        }
+        if doc.frame_terms != crate::document::PLAIN_TERMS
+            && ui
+                .button("Straighten")
+                .on_hover_text("No rotation, skew or stretch")
+                .clicked()
+        {
+            doc.frame_terms = crate::document::PLAIN_TERMS;
         }
     });
+}
+
+/// The inspector's Parameters tab.
+fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
+    let builtin = doc.builtin();
+    egui::Grid::new("params")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Type");
+            ui.label(RichText::new(doc.title()).strong())
+                .on_hover_text("Press T to choose another type");
+            ui.end_row();
+
+            // p1..p3 for built-in types (only those the type uses), p1..p5 for formulas.
+            let labels: Vec<(usize, String)> = match builtin {
+                Some(t) => (0..6)
+                    .filter(|&i| !t.params[i].is_empty())
+                    .map(|i| (i, t.params[i].to_string()))
+                    .collect(),
+                None => (0..10)
+                    .map(|i| {
+                        (
+                            i,
+                            format!("p{} ({})", i / 2 + 1, if i % 2 == 0 { "re" } else { "im" }),
+                        )
+                    })
+                    .collect(),
+            };
+            for (i, label) in labels {
+                let c = &mut doc.params.p[i / 2];
+                let v = if i % 2 == 0 { &mut c.re } else { &mut c.im };
+                scrub_label(ui, &label, v, 0.001, -1e6..=1e6);
+                ui.add(egui::DragValue::new(v).speed(0.001).max_decimals(12));
+                ui.end_row();
+            }
+
+            for slot in 0..doc.fn_count().min(4) {
+                ui.label(format!("fn{}", slot + 1));
+                let current = doc.params.fns[slot];
+                egui::ComboBox::from_id_salt(("fn", slot))
+                    .selected_text(current.name())
+                    .show_ui(ui, |ui| {
+                        for f in Func::FN_CHOICES {
+                            ui.selectable_value(&mut doc.params.fns[slot], f, f.name());
+                        }
+                    });
+                ui.end_row();
+            }
+
+            // User formulas test for escape themselves unless they call `bailtest`.
+            let uses_bailout = builtin.is_some() || doc.program().uses_bailtest();
+            if uses_bailout {
+                scrub_label(ui, "Bailout", &mut doc.params.bailout, 0.5, 1.0..=1e12);
+                ui.add(
+                    egui::DragValue::new(&mut doc.params.bailout)
+                        .speed(0.5)
+                        .range(1.0..=1e12),
+                );
+                ui.end_row();
+            }
+            if uses_bailout && builtin.is_none_or(|t| t.bailout_tests) {
+                ui.label("Bailout test");
+                egui::ComboBox::from_id_salt("bailoutest")
+                    .selected_text(doc.params.bailout_test.name())
+                    .show_ui(ui, |ui| {
+                        for t in BailoutTest::ALL {
+                            ui.selectable_value(&mut doc.params.bailout_test, t, t.name());
+                        }
+                    });
+                ui.end_row();
+            }
+
+            scrub_label(
+                ui,
+                "Max iterations",
+                &mut doc.base_max_iter,
+                5.0,
+                2..=10_000_000,
+            );
+            ui.add(
+                egui::DragValue::new(&mut doc.base_max_iter)
+                    .speed(5.0)
+                    .range(2..=10_000_000),
+            );
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut doc.auto_max_iter, "Scale with depth")
+                .on_hover_text("Raise max iterations as you zoom in");
+            ui.end_row();
+            if doc.auto_max_iter {
+                ui.label("In use");
+                ui.label(doc.max_iter().to_string());
+                ui.end_row();
+            }
+        });
     if let Some(t) = builtin {
         if ui
             .button("Reset parameters")
@@ -681,42 +1475,63 @@ fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
     }
 }
 
-/// The status-bar label for the arithmetic of the image on screen.
-fn precision_label(ui: &mut egui::Ui, r: &CanvasRenderer) {
+/// The status-bar precision mode: shows what the image on screen uses, and
+/// a click picks a mode (auto by depth, or forced).
+fn precision_menu(ui: &mut egui::Ui, r: &CanvasRenderer, doc: &mut Document) {
     let mono = |s: String| RichText::new(s).monospace();
-    if let Some(notice) = &r.notice {
-        ui.label(mono("f32 · precision limit".to_owned()).color(theme::colors::ACCENT2))
-            .on_hover_text(notice.as_str());
-        return;
-    }
-    let name = match r.precision {
-        PrecisionMode::F32 | PrecisionMode::CpuBignum => {
-            ui.label(mono("f32".to_owned())).on_hover_text(
-                "Plain f32 iteration. Deeper views switch to perturbation by themselves.",
-            );
-            return;
-        }
-        PrecisionMode::PerturbationF32 => "perturbation",
-        PrecisionMode::PerturbationFloatExp => "floatexp",
+    let name = match (&r.notice, r.precision) {
+        (Some(_), _) => "f32 · precision limit".to_owned(),
+        (None, PrecisionMode::F32 | PrecisionMode::CpuBignum) => "f32".to_owned(),
+        (None, PrecisionMode::PerturbationF32) => "perturbation".to_owned(),
+        (None, PrecisionMode::PerturbationFloatExp) => "floatexp".to_owned(),
     };
     let detail = match &r.deep_status {
-        Some(d) if !d.finished => format!(" · {:.0}%", d.progress * 100.0),
-        Some(d) => {
-            let refs = if d.references > 1 {
-                format!(" · {} refs", d.references)
-            } else {
-                String::new()
-            };
-            format!(" · {:.2} s{refs}", d.seconds)
-        }
-        None => String::new(),
+        Some(d) if d.finished && d.references > 1 => format!(" · {} refs", d.references),
+        _ => String::new(),
     };
-    ui.label(mono(format!("{name}{detail}")).color(theme::colors::ACCENT2))
-        .on_hover_text(
-            "Deep zoom by perturbation: one reference orbit at full precision on the CPU, \
-             every pixel as a small difference from it on the GPU (f32 differences, or \
-             floatexp ones past about 1e-25 per pixel). Glitched pixels get extra references.",
-        );
+    let forced = if doc.precision.is_some() {
+        " (forced)"
+    } else {
+        ""
+    };
+    let text = mono(format!("{name}{detail}{forced} ▾"));
+    let text = if r.precision == PrecisionMode::F32 && r.notice.is_none() {
+        text
+    } else {
+        text.color(theme::colors::ACCENT2)
+    };
+    let tip = match &r.notice {
+        Some(n) => n.clone(),
+        None => "Arithmetic of the image on screen. Deep views switch to perturbation by \
+                 themselves: one reference orbit at full precision on the CPU, every pixel as \
+                 a small difference from it on the GPU (floatexp differences past about 1e-25 \
+                 per pixel). Click to force a mode (F)."
+            .to_owned(),
+    };
+    ui.menu_button(text, |ui| {
+        for (choice, label) in [
+            (None, "Auto (by depth)"),
+            (Some(PrecisionMode::F32), "f32"),
+            (
+                Some(PrecisionMode::PerturbationF32),
+                "Perturbation (f32 deltas)",
+            ),
+            (
+                Some(PrecisionMode::PerturbationFloatExp),
+                "Perturbation (floatexp deltas)",
+            ),
+        ] {
+            if ui
+                .selectable_label(doc.precision == choice, label)
+                .clicked()
+            {
+                doc.precision = choice;
+                ui.close();
+            }
+        }
+    })
+    .response
+    .on_hover_text(tip);
 }
 
 #[cfg(test)]
@@ -729,5 +1544,13 @@ mod tests {
         let mut tabs: Vec<Tab> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
         tabs.sort_by_key(|t| t.title());
         assert_eq!(tabs, vec![Tab::Canvas, Tab::Inspector, Tab::Library]);
+    }
+
+    #[test]
+    fn every_inspector_tab_has_a_key() {
+        for t in InspectorTab::ALL {
+            let a = actions::info(t.action());
+            assert!(a.shortcut.is_some() || a.classic.is_some());
+        }
     }
 }

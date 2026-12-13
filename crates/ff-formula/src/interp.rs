@@ -323,6 +323,56 @@ impl<R: Real> Interpreter<R> {
         }
     }
 
+    /// The orbit of one pixel: `z` after the initialization and after each
+    /// run of the iteration block, up to `max_points` values or until the
+    /// orbit escapes (the escaping value is included). For the orbit overlay.
+    pub fn orbit(&mut self, input: &PixelInput, max_points: usize) -> Vec<[f64; 2]> {
+        for i in 0..self.program.vars.len() {
+            self.vars[i] = match self.program.vars[i].kind {
+                VarKind::Predef(p) => self.predef_value(p, input),
+                VarKind::User => C::zero(),
+            };
+        }
+        self.state = random::pixel_state(self.params.rand_seed, input.col, input.row);
+        if self.uses_random {
+            let r = self.next_rand();
+            if let Some(slot) = self.rand_slot {
+                self.vars[slot] = r;
+            }
+        }
+        let Some(z_slot) = self.z_slot else {
+            return Vec::new();
+        };
+        let mut last = C::zero();
+        let init = std::mem::take(&mut self.program.init);
+        self.exec(&init, &mut last);
+        self.program.init = init;
+        let body = std::mem::take(&mut self.program.body);
+        let point = |z: C<R>| [z.re.to_f64(), z.im.to_f64()];
+        let mut orbit = vec![point(self.vars[z_slot])];
+        let max_iter = self.params.effective_max_iter() as usize;
+        while orbit.len() < max_points.min(max_iter + 1) {
+            if self.uses_random {
+                let r = self.next_rand();
+                if let Some(slot) = self.rand_slot {
+                    self.vars[slot] = r;
+                }
+            }
+            last = C::zero();
+            self.exec(&body, &mut last);
+            let z = point(self.vars[z_slot]);
+            if !(z[0].is_finite() && z[1].is_finite()) {
+                break;
+            }
+            orbit.push(z);
+            if !last.truthy() {
+                break;
+            }
+        }
+        self.program.body = body;
+        orbit
+    }
+
     /// Computes one pixel.
     pub fn run(&mut self, input: &PixelInput) -> PixelOutcome {
         for i in 0..self.program.vars.len() {
@@ -579,6 +629,30 @@ mod tests {
     fn program(src: &str) -> Program {
         let f = FrmFile::parse(None, src);
         f.compile(&f.entries[0]).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn orbits_follow_the_iteration_until_escape() {
+        let prog = program("M { z = 0: z = sqr(z) + pixel, |z| <= 4 }");
+        let params = ProgramParams {
+            max_iter: 50,
+            ..ProgramParams::default()
+        };
+        let mut it = Interpreter::<f64>::new(&prog, &params, &FrameConsts::default());
+        let input = |c: [f64; 2]| PixelInput {
+            pixel: c,
+            col: 0,
+            row: 0,
+        };
+        // c = 1: 0, 1, 2, 5 (escaped).
+        let orbit = it.orbit(&input([1.0, 0.0]), 100);
+        assert_eq!(orbit, vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [5.0, 0.0]]);
+        // c = -1 cycles 0, -1, 0, -1 ... up to the limit asked for.
+        let orbit = it.orbit(&input([-1.0, 0.0]), 7);
+        assert_eq!(orbit.len(), 7);
+        assert_eq!(orbit[6], [0.0, 0.0]);
+        // Never more than max_iter + 1 points.
+        assert_eq!(it.orbit(&input([-1.0, 0.0]), 1000).len(), 51);
     }
 
     fn run<R: Real>(prog: &Program, params: &ProgramParams, c: [f64; 2]) -> PixelOutcome {

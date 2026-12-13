@@ -184,8 +184,8 @@ impl ColorTools {
         doc.set_palette("random", Palette::random(self.seed, style, len));
     }
 
-    /// The "Coloring" section of the inspector.
-    pub fn inspector_ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+    /// The inspector's Coloring tab: mode, inside and outside, smoothing.
+    pub fn coloring_ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         egui::Grid::new("coloring")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -198,24 +198,6 @@ impl ColorTools {
                             ui.selectable_value(&mut doc.colors.mode, m, m.label());
                         }
                     });
-                ui.end_row();
-
-                ui.label("Palette");
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("palette")
-                        .selected_text(doc.palette_name.clone())
-                        .show_ui(ui, |ui| self.palette_menu(ui, doc));
-                    if ui
-                        .button("Edit…")
-                        .on_hover_text("Open the palette editor")
-                        .clicked()
-                    {
-                        self.editor_open = true;
-                    }
-                });
-                ui.end_row();
-                ui.label("");
-                palette_strip(ui, &doc.palette, None);
                 ui.end_row();
 
                 ui.label("Inside");
@@ -237,12 +219,24 @@ impl ColorTools {
                     });
                     ui.end_row();
                 } else {
-                    ui.label("Density");
+                    crate::scrub::scrub_label(
+                        ui,
+                        "Density",
+                        &mut doc.colors.density,
+                        0.005,
+                        0.01..=8.0,
+                    );
                     ui.add(
                         egui::Slider::new(&mut doc.colors.density, 0.01..=8.0).logarithmic(true),
                     );
                     ui.end_row();
-                    ui.label("Offset");
+                    crate::scrub::scrub_label(
+                        ui,
+                        "Offset",
+                        &mut doc.colors.offset,
+                        0.002,
+                        0.0..=1.0,
+                    );
                     ui.add(egui::Slider::new(&mut doc.colors.offset, 0.0..=1.0));
                     ui.end_row();
                     if matches!(doc.colors.inside, InsideMode::Color(_)) {
@@ -265,7 +259,13 @@ impl ColorTools {
                         || (doc.colors.mode == ColorMode::Classic
                             && doc.colors.outside == OutsideMode::Fmod);
                 if uses_proximity {
-                    ui.label("Proximity");
+                    crate::scrub::scrub_label(
+                        ui,
+                        "Proximity",
+                        &mut doc.colors.proximity,
+                        0.001,
+                        1e-6..=1e6,
+                    );
                     ui.add(
                         egui::DragValue::new(&mut doc.colors.proximity)
                             .speed(0.001)
@@ -274,8 +274,30 @@ impl ColorTools {
                     ui.end_row();
                 }
             });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Recoloring and cycling never re-iterate the fractal.")
+                .weak()
+                .small(),
+        );
+    }
 
-        ui.add_space(6.0);
+    /// The inspector's Palette tab: the palette, cycling and the editor.
+    pub fn palette_ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        ui.horizontal(|ui| {
+            ui.label("Palette");
+            egui::ComboBox::from_id_salt("palette")
+                .selected_text(doc.palette_name.clone())
+                .show_ui(ui, |ui| self.palette_menu(ui, doc));
+            if ui
+                .button("⧉")
+                .on_hover_text("Open the editor in its own window")
+                .clicked()
+            {
+                self.editor_open = true;
+            }
+        });
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let c = &mut self.cycling;
             let label = if c.playing { "⏸ Pause" } else { "▶ Cycle" };
@@ -298,14 +320,20 @@ impl ColorTools {
             )
             .on_hover_text("Speed in palette entries per second (↑ / ↓ while cycling)");
         });
-        ui.label(
-            RichText::new("Recoloring and cycling never re-iterate the fractal.")
-                .weak()
-                .small(),
-        );
         if let Some(m) = &self.message {
             ui.label(RichText::new(m).small());
         }
+        ui.separator();
+        if !self.editor_open {
+            self.editor_ui(ui, doc);
+        } else {
+            ui.label(RichText::new("The editor is open in its own window.").weak());
+        }
+    }
+
+    /// Toggles cycling (the toolbar button and `c`).
+    pub fn toggle_cycling(&mut self) {
+        self.cycling.playing = !self.cycling.playing;
     }
 
     fn palette_menu(&mut self, ui: &mut egui::Ui, doc: &mut Document) {

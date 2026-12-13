@@ -60,10 +60,24 @@ pub fn image_png(doc: &Document, renderer: &CanvasRenderer) -> Result<Vec<u8>, S
         .as_ref()
         .map(|o| o.comments.clone())
         .unwrap_or_default();
-    let par = doc.par_text(&doc.suggested_name(), &comments);
-    let chunks = png_meta::par_chunks(&par, doc.palette.resized(256).colors());
+    encode_image(doc, &doc.suggested_name(), &comments, w, h, &rgba)
+}
+
+/// A PNG of `rgba` carrying `doc`'s parameters (as entry `name`) and its
+/// Fractal Forge coloring.
+pub fn encode_image(
+    doc: &Document,
+    name: &str,
+    comments: &[String],
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> Result<Vec<u8>, String> {
+    let par = doc.par_text(name, comments);
+    let mut chunks = png_meta::par_chunks(&par, doc.palette.resized(256).colors());
+    chunks.push((png_meta::LOOK_KEYWORD, doc.look_text()));
     let texts: Vec<(&str, &str)> = chunks.iter().map(|(k, t)| (*k, t.as_str())).collect();
-    png_meta::encode_png(w, h, &rgba, &texts)
+    png_meta::encode_png(w, h, rgba, &texts)
 }
 
 /// Asks where to save the image and saves it. Returns a message.

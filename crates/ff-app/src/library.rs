@@ -37,6 +37,9 @@ pub struct LoadedFile {
     /// For a PNG: the palette stored with its parameters, used for the map
     /// file its entry names.
     pub stored_map: Option<Vec<[u8; 3]>>,
+    /// For a PNG: Fractal Forge's coloring settings (see
+    /// [`Document::look_text`]).
+    pub stored_look: Option<String>,
 }
 
 /// Reads a `.frm` or `.par` file, or the parameters a PNG image carries.
@@ -60,6 +63,7 @@ pub fn load(path: &Path) -> Result<LoadedFile, String> {
             name: name.clone(),
             content: FileContent::Par(ParFile::parse(Some(&name), &text)),
             stored_map: png_meta::png_map(&bytes),
+            stored_look: png_meta::png_text(&bytes, png_meta::LOOK_KEYWORD),
         });
     }
     let text = disk::read_text(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -87,6 +91,7 @@ pub fn load(path: &Path) -> Result<LoadedFile, String> {
         name,
         content,
         stored_map: None,
+        stored_look: None,
     })
 }
 
@@ -123,12 +128,16 @@ impl Message {
     }
 }
 
-/// What the user picked in the Library.
+/// What the user picked in the Library (or dragged onto the canvas).
 #[derive(Clone, Debug)]
-enum Pick {
+pub enum Pick {
+    /// A built-in type.
     Builtin(&'static BuiltinType),
+    /// Formula `j` of opened file `i`.
     Formula(usize, usize),
+    /// Embedded formula `j` of opened `.par` file `i`.
     Embedded(usize, usize),
+    /// Entry `j` of opened `.par` file `i`.
     ParEntry(usize, usize),
     /// A file in an indexed folder, and the entry name (none for a `.map`).
     Indexed(PathBuf, FileKind, Option<String>),
@@ -203,6 +212,8 @@ pub struct Library {
     pub search: String,
     /// The latest message for the inspector.
     pub message: Option<Message>,
+    /// The highlighted search result (Up/Down move it, Enter opens it).
+    pub selected: usize,
 }
 
 /// Most search results listed at once.
@@ -249,6 +260,20 @@ impl Library {
                     }
                 }
             }
+        }
+    }
+
+    /// Shows the image a PNG with parameters (a bookmark) holds, without
+    /// listing the file under Opened files.
+    pub fn open_image_entry(&mut self, path: &Path, doc: &mut Document) {
+        match load(path) {
+            Ok(file) => {
+                self.files.push(file);
+                let i = self.files.len() - 1;
+                self.apply(Pick::ParEntry(i, 0), doc);
+                self.files.remove(i);
+            }
+            Err(e) => self.message = Some(Message::Error(e)),
         }
     }
 
@@ -319,7 +344,8 @@ impl Library {
         }
     }
 
-    fn apply(&mut self, pick: Pick, doc: &mut Document) {
+    /// Shows what was picked.
+    pub fn apply(&mut self, pick: Pick, doc: &mut Document) {
         self.message = None;
         match pick {
             Pick::Builtin(t) => doc.set_builtin(t),
@@ -422,13 +448,10 @@ impl Library {
                         }
                         doc.apply_resolved(&r);
                         doc.loaded_from(&par.entries[j], &view, Some(file.path.clone()));
-                        notes.extend(r.warnings);
-                        if !r.location.is_plain() {
-                            notes.push(
-                                "this view is stretched, rotated or skewed; the canvas shows it unrotated for now"
-                                    .into(),
-                            );
+                        if let Some(look) = &file.stored_look {
+                            doc.apply_look(look);
                         }
+                        notes.extend(r.warnings);
                         if !notes.is_empty() {
                             self.message = Some(Message::Info(notes.join("\n")));
                         }
@@ -448,24 +471,70 @@ impl Library {
         }
     }
 
-    /// The Library panel. Returns a folder the user asked to add, if any.
-    pub fn ui(&mut self, ui: &mut egui::Ui, doc: &mut Document) -> LibraryAction {
+    /// The Library panel: what to do besides picks it applies itself.
+    /// `bookmarks` are the bookmarks' names and files, for search;
+    /// `focus_search` puts the keyboard in the search box.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut Document,
+        bookmarks: &[(String, PathBuf)],
+        focus_search: bool,
+    ) -> LibraryAction {
         let mut pick = None;
         let mut action = LibraryAction::None;
         ui.add_space(4.0);
+        let mut search_box = None;
         ui.horizontal(|ui| {
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("🔍 Search entries")
+                    .hint_text("🔍 Search (Cmd/Ctrl+F or /)")
                     .desired_width(ui.available_width() - 28.0),
             );
+            if focus_search {
+                r.request_focus();
+            }
+            if r.changed() {
+                self.selected = 0;
+            }
             if !self.search.is_empty() && ui.small_button("✕").on_hover_text("Clear").clicked() {
                 self.search.clear();
             }
+            search_box = Some(r);
         });
         ui.add_space(2.0);
         if !self.search.trim().is_empty() {
-            self.results_ui(ui, &mut pick);
+            let hits = self.search_hits(bookmarks);
+            if let Some(r) = &search_box {
+                if r.has_focus() {
+                    let (down, up) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::ArrowUp),
+                        )
+                    });
+                    if down {
+                        self.selected = (self.selected + 1).min(hits.len().saturating_sub(1));
+                    }
+                    if up {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                }
+                let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if entered {
+                    match hits.get(self.selected).map(|(_, h)| h.clone()) {
+                        Some(Hit::Pick(p)) => pick = Some(p),
+                        Some(Hit::Bookmark(path)) => action = LibraryAction::OpenBookmark(path),
+                        None => {}
+                    }
+                }
+            }
+            if let Some(hit) = self.results_ui(ui, &hits) {
+                match hit {
+                    Hit::Pick(p) => pick = Some(p),
+                    Hit::Bookmark(path) => action = LibraryAction::OpenBookmark(path),
+                }
+            }
             if let Some(pick) = pick {
                 self.apply(pick, doc);
             }
@@ -575,95 +644,121 @@ impl Library {
             });
     }
 
-    /// Entries matching the search box, across opened files and indexed folders.
-    fn results_ui(&self, ui: &mut egui::Ui, pick: &mut Option<Pick>) {
+    /// Entries matching the search box, across built-in types, opened
+    /// files, indexed folders and bookmarks.
+    fn search_hits(&self, bookmarks: &[(String, PathBuf)]) -> Vec<(String, Hit)> {
         let needle = self.search.trim().to_lowercase();
         let hit = |s: &str| s.to_lowercase().contains(&needle);
-        let mut count = 0;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for t in BUILTIN_TYPES.iter() {
-                if hit(t.name) || hit(t.title) {
-                    count += 1;
-                    if ui
-                        .selectable_label(false, format!("{}  ·  built-in", t.name))
-                        .on_hover_text(t.title)
-                        .clicked()
-                    {
-                        *pick = Some(Pick::Builtin(t));
-                    }
-                }
+        let mut hits: Vec<(String, Hit)> = Vec::new();
+        for (name, path) in bookmarks {
+            if hit(name) {
+                hits.push((
+                    format!("⭐ {name}  ·  bookmark"),
+                    Hit::Bookmark(path.clone()),
+                ));
             }
-            for (i, file) in self.files.iter().enumerate() {
-                let names: Vec<(String, Pick)> =
-                    match &file.content {
-                        FileContent::Frm(f) => f
+        }
+        for t in BUILTIN_TYPES.iter() {
+            if hit(t.name) || hit(t.title) {
+                hits.push((
+                    format!("{}  ·  built-in", t.name),
+                    Hit::Pick(Pick::Builtin(t)),
+                ));
+            }
+        }
+        for (i, file) in self.files.iter().enumerate() {
+            let names: Vec<(String, Pick)> = match &file.content {
+                FileContent::Frm(f) => f
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| (e.name.clone(), Pick::Formula(i, j)))
+                    .collect(),
+                FileContent::Par(p) => p
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| (e.name.clone(), Pick::ParEntry(i, j)))
+                    .chain(
+                        p.formulas
                             .entries
                             .iter()
                             .enumerate()
-                            .map(|(j, e)| (e.name.clone(), Pick::Formula(i, j)))
-                            .collect(),
-                        FileContent::Par(p) => {
-                            p.entries
-                                .iter()
-                                .enumerate()
-                                .map(|(j, e)| (e.name.clone(), Pick::ParEntry(i, j)))
-                                .chain(p.formulas.entries.iter().enumerate().map(|(j, e)| {
-                                    (format!("frm:{}", e.name), Pick::Embedded(i, j))
-                                }))
-                                .collect()
-                        }
-                    };
-                for (name, p) in names {
-                    if count < MAX_RESULTS && hit(&name) {
-                        count += 1;
-                        if ui
-                            .selectable_label(false, format!("{name}  ·  {}", file.name))
-                            .clicked()
-                        {
-                            *pick = Some(p);
-                        }
+                            .map(|(j, e)| (format!("frm:{}", e.name), Pick::Embedded(i, j))),
+                    )
+                    .collect(),
+            };
+            for (name, p) in names {
+                if hit(&name) {
+                    hits.push((format!("{name}  ·  {}", file.name), Hit::Pick(p)));
+                }
+            }
+        }
+        for folder in &self.folders {
+            for file in &folder.files {
+                let file_hit = hit(&file.relative);
+                if file.kind == FileKind::Map && file_hit {
+                    hits.push((
+                        format!("🎨 {}", file.relative),
+                        Hit::Pick(Pick::Indexed(file.path.clone(), file.kind, None)),
+                    ));
+                }
+                for name in &file.entries {
+                    if hits.len() >= MAX_RESULTS {
+                        return hits;
+                    }
+                    if hit(name) || file_hit {
+                        hits.push((
+                            format!("{name}  ·  {}", file.relative),
+                            Hit::Pick(Pick::Indexed(
+                                file.path.clone(),
+                                file.kind,
+                                Some(name.clone()),
+                            )),
+                        ));
                     }
                 }
             }
-            for folder in &self.folders {
-                for file in &folder.files {
-                    let file_hit = hit(&file.relative);
-                    if file.kind == FileKind::Map && file_hit && count < MAX_RESULTS {
-                        count += 1;
-                        if ui
-                            .selectable_label(false, format!("🎨 {}", file.relative))
-                            .clicked()
-                        {
-                            *pick = Some(Pick::Indexed(file.path.clone(), file.kind, None));
-                        }
-                    }
-                    for name in &file.entries {
-                        if count < MAX_RESULTS && (hit(name) || file_hit) {
-                            count += 1;
-                            if ui
-                                .selectable_label(false, format!("{name}  ·  {}", file.relative))
-                                .clicked()
-                            {
-                                *pick = Some(Pick::Indexed(
-                                    file.path.clone(),
-                                    file.kind,
-                                    Some(name.clone()),
-                                ));
-                            }
-                        }
-                    }
+        }
+        hits.truncate(MAX_RESULTS);
+        hits
+    }
+
+    /// The search results; returns the one clicked.
+    fn results_ui(&self, ui: &mut egui::Ui, hits: &[(String, Hit)]) -> Option<Hit> {
+        let mut clicked = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (k, (label, hit)) in hits.iter().enumerate() {
+                let r = ui
+                    .selectable_label(k == self.selected, label)
+                    .interact(egui::Sense::drag());
+                if let Hit::Pick(p) = hit {
+                    r.dnd_set_drag_payload(p.clone());
+                }
+                if k == self.selected {
+                    r.scroll_to_me(None);
+                }
+                if r.clicked() {
+                    clicked = Some(hit.clone());
                 }
             }
-            if count == 0 {
+            if hits.is_empty() {
                 ui.label(RichText::new("Nothing matches.").weak().italics());
-            } else if count >= MAX_RESULTS {
+            } else if hits.len() >= MAX_RESULTS {
                 ui.label(
                     RichText::new(format!("First {MAX_RESULTS} matches; type more to narrow."))
                         .weak()
                         .small(),
                 );
+            } else {
+                ui.label(
+                    RichText::new("↑/↓ and Enter open a result; drag one onto the canvas.")
+                        .weak()
+                        .small(),
+                );
             }
         });
+        clicked
     }
 
     /// The opened files and their entries.
@@ -685,7 +780,11 @@ impl Library {
                         .show(ui, |ui| match &file.content {
                             FileContent::Frm(f) => {
                                 for (j, e) in f.entries.iter().enumerate() {
-                                    if ui.selectable_label(false, &e.name).clicked() {
+                                    let r = ui
+                                        .selectable_label(false, &e.name)
+                                        .interact(egui::Sense::drag());
+                                    r.dnd_set_drag_payload(Pick::Formula(i, j));
+                                    if r.clicked() {
                                         *pick = Some(Pick::Formula(i, j));
                                     }
                                 }
@@ -693,7 +792,10 @@ impl Library {
                             FileContent::Par(p) => {
                                 for (j, e) in p.entries.iter().enumerate() {
                                     let hover = e.comments.first().cloned().unwrap_or_default();
-                                    let r = ui.selectable_label(false, &e.name);
+                                    let r = ui
+                                        .selectable_label(false, &e.name)
+                                        .interact(egui::Sense::drag());
+                                    r.dnd_set_drag_payload(Pick::ParEntry(i, j));
                                     let r = if hover.is_empty() {
                                         r
                                     } else {
@@ -779,6 +881,17 @@ pub enum LibraryAction {
     Reindex(PathBuf),
     /// Stop indexing this folder.
     RemoveFolder(PathBuf),
+    /// Open a bookmark (a PNG with parameters).
+    OpenBookmark(PathBuf),
+}
+
+/// A search result.
+#[derive(Clone, Debug)]
+enum Hit {
+    /// Something in the Library.
+    Pick(Pick),
+    /// A bookmark's PNG.
+    Bookmark(PathBuf),
 }
 
 /// One indexed file: a header with its entries, or a palette.
@@ -813,18 +926,18 @@ fn file_ui(ui: &mut egui::Ui, file: &IndexedFile, id: (usize, usize), pick: &mut
                 } else {
                     RichText::new(name)
                 };
-                let r = ui.selectable_label(false, label);
+                let r = ui
+                    .selectable_label(false, label)
+                    .interact(egui::Sense::drag());
+                let entry = Pick::Indexed(file.path.clone(), file.kind, Some(name.clone()));
+                r.dnd_set_drag_payload(entry.clone());
                 let r = if later {
                     r.on_hover_text("Renders from milestone M6")
                 } else {
                     r
                 };
                 if r.clicked() {
-                    *pick = Some(Pick::Indexed(
-                        file.path.clone(),
-                        file.kind,
-                        Some(name.clone()),
-                    ));
+                    *pick = Some(entry);
                 }
             }
         });

@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::canvas::Quality;
+use crate::navigate::Tool;
+
 /// The settings file's name.
 pub const FILE_NAME: &str = "settings.toml";
 
@@ -25,6 +28,32 @@ pub struct Settings {
     pub last_par_file: Option<PathBuf>,
     /// The folder images were last saved to.
     pub last_image_dir: Option<PathBuf>,
+    /// Light theme instead of the default dark one.
+    pub light_theme: bool,
+    /// Render quality.
+    pub quality: Quality,
+    /// What a left-drag on the canvas does.
+    pub tool: Tool,
+    /// Lines through the centre of the canvas.
+    pub crosshair: bool,
+    /// The floating Julia preview.
+    pub julia_preview: bool,
+    /// Undo history length (0 means the default).
+    pub history_limit: usize,
+}
+
+/// Undo history length unless the settings say otherwise.
+pub const DEFAULT_HISTORY: usize = 200;
+
+impl Settings {
+    /// The undo history length to use.
+    pub fn history_len(&self) -> usize {
+        if self.history_limit == 0 {
+            DEFAULT_HISTORY
+        } else {
+            self.history_limit.clamp(10, 10_000)
+        }
+    }
 }
 
 /// The folder settings live in, if the OS tells us one.
@@ -101,6 +130,12 @@ mod tests {
             asked_for_fractint_folder: true,
             last_par_file: Some(PathBuf::from("/tmp/my.par")),
             last_image_dir: None,
+            light_theme: true,
+            quality: Quality::Half,
+            tool: Tool::Pan,
+            crosshair: true,
+            julia_preview: true,
+            history_limit: 50,
         };
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), s);
