@@ -133,6 +133,23 @@ jobs:
             ./target/release/ff-cli bench-cycle --backend ${{ matrix.backend }} \
               --width 3840 --height 2160 --frames 120 --markdown $limit
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Deep zoom (M4 targets 1e-100 at 1080p with 100k iterations under 10 s, 1e-300 without glitches)
+        run: |
+          # Only the macOS runner has a real GPU; elsewhere one run without a time limit is enough.
+          args="--runs 1"
+          if [ "${{ matrix.backend }}" = "metal" ]; then args="--runs 3 --max-seconds 10"; fi
+          {
+            echo
+            ./target/release/ff-cli bench-deep crates/ff-cli/tests/fixtures/m4.par MinibrotE100 \
+              --backend ${{ matrix.backend }} --no-glitches --markdown $args
+            echo
+            ./target/release/ff-cli bench-deep crates/ff-cli/tests/fixtures/m4.par MisiurewiczE300 \
+              --backend ${{ matrix.backend }} --no-glitches --markdown --runs 1
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          for entry in MinibrotE100 MisiurewiczE300 JuliaE30; do
+            ./target/release/ff-cli render crates/ff-cli/tests/fixtures/m4.par "$entry" \
+              --backend ${{ matrix.backend }} --width 960 --height 540 -o "out/$entry-${{ matrix.backend }}.png"
+          done
       - uses: actions/upload-artifact@v6
         with:
           name: render-${{ matrix.backend }}

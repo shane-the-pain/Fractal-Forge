@@ -254,3 +254,50 @@ fn perturbation_is_right_at_shallow_depths_too() {
         );
     }
 }
+
+fn fixture_entry(name: &str, w: u32, h: u32) -> RenderRequest {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/m4.par");
+    let loaded = ff_formats::disk::load_entry(&path, Some(name), &[]).unwrap();
+    RenderRequest::from_resolved(loaded.resolved, w, h)
+}
+
+/// The deep entries of `m4.par` load with their centres at full precision
+/// and render by perturbation without glitches.
+#[test]
+fn deep_par_entries_render() {
+    let Some(mut r) = renderer() else { return };
+    for name in ["MinibrotE100", "MisiurewiczE300", "JuliaE30"] {
+        let req = fixture_entry(name, 128, 72);
+        assert!(req.center_text.is_some(), "{name}: centre kept as text");
+        assert_eq!(
+            req.precision(),
+            PrecisionMode::PerturbationFloatExp,
+            "{name}"
+        );
+        let records = r.render_records(&req).unwrap();
+        let outcome = r.last_deep.clone().unwrap();
+        assert_eq!(outcome.glitched_left, 0, "{name}");
+        assert_eq!(glitched(&records), 0, "{name}");
+        assert!(distinct_counts(&records) > 8, "{name}: the view has detail");
+        let inside = records.iter().filter(|p| p.is_inside()).count();
+        println!(
+            "{name}: {} distinct counts, {inside} pixels inside",
+            distinct_counts(&records)
+        );
+        if name == "MinibrotE100" {
+            assert!(inside > 100, "the minibrot is in view");
+        }
+    }
+}
+
+/// Julia sets iterate from the pixel with a fixed `c`, so their deltas start
+/// at `δc` and never add it again.
+#[test]
+fn deep_julia_matches_full_precision() {
+    let Some(mut r) = renderer() else { return };
+    let req = fixture_entry("JuliaE30", 128, 128);
+    let records = r.render_records(&req).unwrap();
+    let (differ, compared) = differences(&req, &records, 2);
+    println!("JuliaE30: {differ} of {compared} pixels differ");
+    assert!(differ * 100 <= compared, "{differ} of {compared} differ");
+}
