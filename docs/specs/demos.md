@@ -23,7 +23,6 @@ Fractint had a precedent: its demo "autokey" scripts replayed recorded keystroke
 ### Non-goals
 
 - Sound or music (sound is a non-goal in `SPEC.md`).
-- Recording a user's session into a demo (possible later; see Open questions).
 - A scripting language with loops, variables or conditions beyond "wait until".
 - Localization (the format keeps all text in one place so it can be added later).
 
@@ -66,7 +65,7 @@ stateDiagram-v2
 - **Snapshot and restore.** On start the player snapshots the document, the undo history position, the dock layout, the inspector tab, the theme, quality, tool, crosshair and Julia-preview settings. Leaving with Esc or Close restores all of them exactly. The demo's own view changes are not added to the undo history; restoring is not an undo step.
 - **Keep the view.** At the end, and at any pause, "Keep this view" (Tour) or "Explore from here" (Showcase) ends the demo, restores panels and settings, but keeps the current fractal as the document, pushed to History as one entry. The user then has a live, editable fractal, with its `.par` and look, exactly as the demo showed it.
 - **Never trap.** Esc leaves from any state. Every tour step has Next and Skip tour. The app stays fully usable during the tour; the player only watches.
-- **Input during the Showcase.** Panels are collapsed and the canvas is the stage. Canvas input does not change the view; a click or key shows the control bar instead. Space pauses (it does not toggle Julia here), Left/Right jump to the previous or next scene, Esc leaves, E is "Explore from here".
+- **Input during the Showcase.** Panels are collapsed and the canvas is the stage. Canvas input does not change the view; a click or key shows the control bar instead. Space pauses (it does not toggle Julia here), Left/Right jump to the previous or next scene, N shows or hides the Notes panel, Esc leaves, E is "Explore from here".
 - **Resume.** Leaving the tour part way stores the step index in settings (`tour_step`) so Help can offer "Resume the tour".
 - **Determinism.** Everything random in a demo (evolver mutations, random palettes) is seeded from the demo file, so a demo looks the same every time and in CI.
 
@@ -78,11 +77,32 @@ stateDiagram-v2
 | Caption | Showcase | Large lower-third text that fades in and out, with an optional smaller second line |
 | Readout | Showcase | A live overlay of a real value: magnification as 10^n, precision mode, iterations, "0 re-renders" counter while cycling |
 | Typewriter | Showcase | A code panel that types a formula character by character, then compiles it |
-| Control bar | Showcase | Appears on hover: scene dots with names, pause, previous/next, Explore from here, Exit, a time bar |
+| Control bar | Showcase | Appears on hover: scene dots with names, pause, previous/next, Notes toggle, Explore from here, Exit, a time bar |
+| Notes panel | Showcase (any demo with `notes`) | A side panel that explains what is on screen right now; see below |
 
 **Anchors.** Every toolbar button, menu item and inspector tab is already built from the one `ACTIONS` table (`actions.rs`). Each frame, the UI records the screen rectangle of every widget it draws for an `Action`, tab or panel into an `Anchors` map. Coach marks look anchors up by name (`action:CyclePlay`, `tab:Palette`, `panel:Library`, `status:precision`, `canvas`). If an anchor is not visible (its panel is closed or narrow), the player opens the panel first; if it still cannot be found, the card shows centered with no arrow, and a test fails for bundled demos.
 
 **Key chips.** Demo text writes keys as `{key:JuliaToggle}`, never as literal keys. The chip renders the action's current shortcut from `ACTIONS` for this platform ("Space", "⌘Z" or "Ctrl+Z"), so text cannot drift from the keymap.
+
+### Notes panel ("What's happening")
+
+The Showcase is a show, but a curious viewer should be able to ask "what am I looking at?" without stopping it. A Notes panel slides in from the right edge (about 320 points wide, the canvas shrinks rather than being covered) and is toggled with N, a "Notes" button on the control bar, or a checkbox on the Showcase card. The choice is remembered (`demo_notes` in settings); it is off by default so the first viewing is pure picture.
+
+- **Content follows the show.** Each step may have a `notes` field: a few short paragraphs in the same light markdown as tour text, written for a curious non-mathematician (what the image is, what the engine is doing, why it is hard). When a step starts, its notes cross-fade in; the panel scrolls itself back to the top.
+- **Live facts.** Notes can embed live values in braces, which update as the show runs: `{mag}` (magnification as 10^n), `{precision}` (f32, perturbation, floatexp), `{iterations}`, `{frame_ms}`, `{rerenders}`, `{type}` (fractal type name), `{param:p1}`, `{julia_c}`. The deep dive's notes, for example, say "Now at {mag}, computed with {precision} arithmetic. Ordinary 64-bit numbers ran out at about 10^15."
+- **A "Learn more" line** at the bottom of each note names the Inspector tab or menu where the feature lives, using `{key:...}` chips, so the notes double as a bridge to the Tour.
+- **No timing changes.** Opening the panel never pauses or slows the show. At narrow windows (under 1100 points wide) the panel overlays the canvas with a translucent background instead of shrinking it.
+- **Saved movies.** "Save as movie…" has a checkbox "Include notes panel", which renders the panel into the frames (off by default).
+
+### Attract mode
+
+When the app has been idle for a while, it can play the Showcase on its own, like a kiosk or screensaver.
+
+- Setting "Play the showcase when idle", **on by default**, with an idle time (default 5 minutes, 1 to 60).
+- Idle means: no mouse, keyboard or trackpad input in the window, no render, export, movie or evolver job running, no modal window or unsaved dialog open, and the window visible and not minimized. On battery power (macOS reports it) attract mode does not start, so an unattended laptop does not drain its battery on the GPU.
+- It plays the Showcase in a loop with the Notes panel hidden and no end card (the end card is replaced by a crossfade back to the cold open).
+- **Any input ends it** at once and restores the user's document and panels exactly, as Esc does. The input that ended it is swallowed, so a stray click cannot zoom the user's own view.
+- The first time attract mode starts, a small caption says "Showcase playing because the app was idle. Turn this off in Settings." for 5 seconds.
 
 ### Photosensitivity
 
@@ -232,6 +252,7 @@ show_me = [{ camera = { zoom = 8.0, at = [-0.7435, 0.1314], seconds = 2.0 } }]
 | `evolver` | table | `grid`, `generations`, `interval`; picks are seeded |
 | `transition` | table | `cut`, `crossfade`, `fade-from-black`, with `seconds` |
 | `ui` | table | `panels = "hidden" | "shown"`, `status_bar`, `theme` |
+| `notes` | string | Notes panel text for this step, with `{key:...}` chips and live values such as `{mag}` (see Notes panel) |
 
 ### Events for `until`
 
@@ -270,13 +291,14 @@ They are compiled in with `include_str!`, so the app needs no installed data fol
 | Timeline evaluation: given a demo and a time, the scene, camera, tracks and colors | `ff-formats` or `ff-core` | Shared by the app and `ff-cli`, so the app and "Save as movie" show the same frames |
 | Zoom ladder worker | `ff-render` | Renders rungs ahead on its own queue, reusing the deep-zoom reference orbit |
 | Player state machine, snapshot/restore, events, anchors, coach marks, captions, control bar, picker | `ff-app` (`demo/` module) | Events are emitted where actions and document changes already happen; anchors are recorded where `ACTIONS` widgets are drawn |
+| Recorder and step editor (M7d) | `ff-app` (`demo/record.rs`) | Listens to the same events the Tour uses and writes `.ffdemo` plus `.par` through the existing `.par` writer |
 | `demo` subcommand | `ff-cli` | `--check`, `--frames`, movie output |
 
 No new dependencies are needed: TOML and serde are already in the workspace.
 
 ## Milestone M7: Demos
 
-M7 is split into three pull requests, in order. Each is mergeable and leaves the app working.
+M7 is split into four pull requests, in order. Each is mergeable and leaves the app working.
 
 ### M7a Player and format
 
@@ -299,7 +321,7 @@ The twelve-step tutorial above, with events, Show me for each step, resume, and 
 
 ### M7c Showcase
 
-The scripted show above, the zoom ladder, split screen, typewriter, evolver scene, Calmer demos setting, and Save as movie.
+The scripted show above, the zoom ladder, split screen, typewriter, evolver scene, Notes panel, attract mode, Calmer demos setting, and Save as movie.
 
 - [ ] On the reference MacBook (or the macOS M1 CI runner, noted as such) at the default window size, the Showcase plays in 3:10 ± 10 s with no presented-frame gap over 250 ms, measured by a frame log (`FF_DEMO_LOG=path`); the deep dive reaches at least 10^40
 - [ ] `ff-cli demo showcase --frames` renders golden stills at the start of every scene, checked with the existing SSIM bars (drawn types at their lower bars)
@@ -308,6 +330,21 @@ The scripted show above, the zoom ladder, split screen, typewriter, evolver scen
 - [ ] "Explore from here" works in every scene and leaves an editable document that saves and reloads as the same image
 - [ ] "Save as movie" writes a 1080p60 MP4 of the whole Showcase when `ffmpeg` is installed, PNG frames otherwise
 - [ ] A content review confirms every bundled scene, formula, L-system and palette is original or public mathematics
+- [ ] The Notes panel toggles with N and the control bar, shows each scene's notes as the scene starts, keeps live values current (unit test of the brace substitution; screenshot `docs/screenshots/m7-notes-panel.png`), and does not change the show's timing (frame log with and without it)
+- [ ] Attract mode starts after the idle time only when every idle rule holds (unit tests per rule with a fake clock), loops, and any input ends it with the document and panels restored exactly and that input swallowed
+
+### M7d Record a demo
+
+File > Record demo… turns what the user does into a `.ffdemo` file and its `.par` scene library.
+
+- While recording, a red dot and timer show in the status bar. Each settled view change (the same 400 ms rule History uses) becomes a step: a `load` for the first view, then `camera` moves between views with the time the user took (capped and eased), plus color changes as `look` and `animate` tracks, cycling as `cycle`, and type changes as new scenes.
+- Pressing Cmd/Ctrl+Shift+M (Mark) adds a step boundary; afterwards a simple editor lists the steps, where the user can rename them, type captions and notes, change durations, reorder or delete steps, and pick Tour (each step waits for Next) or Showcase (timed).
+- Recording stores intent, not raw input: no mouse paths or key presses are saved, only the resulting views and settings, so a recording plays back the same on any screen size.
+- The file saves wherever the user chooses and opens in the Demo picker; it can be shared like a `.par` file.
+
+- [ ] A recorded session of zooms, a Julia toggle, a palette change and cycling plays back with each view matching the recorded one (document equality at each step's end) at two window sizes
+- [ ] Recorded files pass `ff-cli demo --check`, and editing a caption or duration in the editor round-trips through save and reload
+- [ ] Nothing outside the chosen file is written, and the file contains no local paths (test: recorded `.par` scenes embed their definitions instead of naming the user's folders)
 
 ## Risks
 
@@ -319,8 +356,9 @@ The scripted show above, the zoom ladder, split screen, typewriter, evolver scen
 | Flashing imagery | Harm to photosensitive viewers | Cycling caps, automated flash check, Calmer demos, macOS Reduce motion |
 | Density images (IFS, attractors) vary by GPU | Golden stills flaky | Use the attractor SSIM bars already in DECISIONS.md |
 
-## Open questions for the owner
+## Owner decisions (2026-12-13)
 
-1. Is about three minutes the right Showcase length, or would a 90-second cut be better for first impressions (the format makes a second cut cheap)?
-2. Should the Showcase also run as an "attract mode" when the app is idle for a while (off by default)?
-3. Later: record a user's own session as a demo (`File > Record demo`)? The format supports it; recording is not in M7.
+1. The Showcase stays about three minutes.
+2. Attract mode is wanted: the Showcase plays when the app is idle (on by default, see Attract mode).
+3. Recording a demo is wanted: M7d.
+4. A toggleable side panel explains what is happening during the Showcase: the Notes panel.

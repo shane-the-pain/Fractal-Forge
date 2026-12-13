@@ -318,7 +318,7 @@ flowchart LR
 - [ ] Every `.l` and `.ifs` entry in the test corpus renders
 - [ ] A 30 s 1080p zoom movie exports to MP4 when ffmpeg is installed
 
-**M7 Demos (v1.2, proposed 2026-12-13).** A guided Tour (interactive tutorial) and a hands-free Showcase, both run by one demo player from `.ffdemo` files. Full spec and acceptance criteria: [`docs/specs/demos.md`](docs/specs/demos.md). Built as three pull requests: M7a player and format, M7b Tour, M7c Showcase.
+**M7 Demos (v1.2, proposed 2026-12-13).** A guided Tour (interactive tutorial) and a hands-free Showcase, both run by one demo player from `.ffdemo` files. Full spec and acceptance criteria: [`docs/specs/demos.md`](docs/specs/demos.md). Built as four pull requests: M7a player and format, M7b Tour, M7c Showcase (with Notes panel and attract mode), M7d demo recording.
 
 ## Testing
 
