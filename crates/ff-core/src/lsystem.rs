@@ -343,9 +343,17 @@ impl Turtle {
         // `+` turns left (counter-clockwise on screen) unless reversed.
         // `turns` stays below `n`, so neither step can overflow.
         if left != s.reverse {
-            s.turns = if s.turns == 0 { self.n - 1 } else { s.turns - 1 };
+            s.turns = if s.turns == 0 {
+                self.n - 1
+            } else {
+                s.turns - 1
+            };
         } else {
-            s.turns = if s.turns + 1 >= self.n { 0 } else { s.turns + 1 };
+            s.turns = if s.turns + 1 >= self.n {
+                0
+            } else {
+                s.turns + 1
+            };
         }
     }
 

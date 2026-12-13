@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ff_color::{ColorSettings, Gradient, Palette};
 use ff_core::bigfix::{frac_limbs_for, frac_limbs_for_text};
+use ff_core::drawn::{location_for, Drawn};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
 use ff_core::{BigComplex, Complex, FeComplex, Location, PrecisionMode, View, DEFAULT_MAX_ITER};
 use ff_formats::save::{self, SaveState};
@@ -28,6 +29,9 @@ pub enum Source {
         /// Its definition as written, saved next to `.par` entries that use it.
         definition: Arc<str>,
     },
+    /// An L-system, IFS or attractor: drawn rather than iterated per pixel.
+    /// Its parameters are `params.p[0]` and `params.p[1]` (real, imaginary).
+    Drawn(Drawn),
 }
 
 impl PartialEq for Source {
@@ -46,6 +50,7 @@ impl PartialEq for Source {
                     ..
                 },
             ) => Arc::ptr_eq(a, b) && fa == fb,
+            (Source::Drawn(a), Source::Drawn(b)) => a == b,
             _ => false,
         }
     }
@@ -150,8 +155,28 @@ impl Document {
     pub fn builtin(&self) -> Option<&'static BuiltinType> {
         match self.source {
             Source::Builtin(t) => Some(t),
-            Source::Formula { .. } => None,
+            Source::Formula { .. } | Source::Drawn(_) => None,
         }
+    }
+
+    /// The L-system, IFS or attractor, if the source is one.
+    pub fn drawn(&self) -> Option<&Drawn> {
+        match &self.source {
+            Source::Drawn(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// A drawn fractal's four parameters.
+    pub fn drawn_params(&self) -> [f64; 4] {
+        let [a, b] = [self.params.p[0], self.params.p[1]];
+        [a.re, a.im, b.re, b.im]
+    }
+
+    /// Sets a drawn fractal's four parameters.
+    pub fn set_drawn_params(&mut self, v: [f64; 4]) {
+        self.params.p[0] = Complex::new(v[0], v[1]);
+        self.params.p[1] = Complex::new(v[2], v[3]);
     }
 
     /// The type or formula name, for display.
@@ -159,14 +184,19 @@ impl Document {
         match &self.source {
             Source::Builtin(t) => t.title.to_string(),
             Source::Formula { program, file, .. } => format!("{} ({file})", program.name),
+            Source::Drawn(d) => d.title(),
         }
     }
 
-    /// The program to run, `fn` slots unbound.
+    /// The program to run, `fn` slots unbound. Drawn fractals have none:
+    /// they get the Mandelbrot set as a stand-in that nothing runs.
     pub fn program(&self) -> Arc<Program> {
         match &self.source {
             Source::Builtin(t) => t.program(&self.params.fns),
             Source::Formula { program, .. } => Arc::clone(program),
+            Source::Drawn(_) => builtins::find("mandel")
+                .expect("mandel is built in")
+                .program(&self.params.fns),
         }
     }
 
@@ -175,6 +205,7 @@ impl Document {
         match &self.source {
             Source::Builtin(t) => t.fns,
             Source::Formula { program, .. } => usize::from(program.fn_slots),
+            Source::Drawn(_) => 0,
         }
     }
 
@@ -182,7 +213,7 @@ impl Document {
     pub fn effective_params(&self) -> ProgramParams {
         let mut p = match self.source {
             Source::Builtin(t) => t.effective_params(&self.params),
-            Source::Formula { .. } => self.params.clone(),
+            Source::Formula { .. } | Source::Drawn(_) => self.params.clone(),
         };
         p.max_iter = self.max_iter();
         self.colors.apply_tracks(&mut p);
@@ -288,6 +319,23 @@ impl Document {
                     .ends_with(".frm")
                     .then(|| file.clone()),
             ),
+            Source::Drawn(d) => (d.type_name().to_string(), None, None),
+        };
+        let file_args = match &self.source {
+            Source::Drawn(d) => ff_formats::DrawnFractal {
+                drawn: d.clone(),
+                params: self.drawn_params(),
+            }
+            .file_args(),
+            _ => Vec::new(),
+        };
+        let params = match &self.source {
+            Source::Drawn(_) => {
+                let mut all = [0.0; 10];
+                all[..4].copy_from_slice(&self.drawn_params());
+                all
+            }
+            _ => save::params_array(&self.params),
         };
         let colors = match &self.palette_map {
             Some((name, p)) if *p == self.palette => format!("@{name}"),
@@ -299,7 +347,7 @@ impl Document {
             formula_name,
             formula_file,
             functions: save::function_names(&self.params, self.fn_count()),
-            params: save::params_array(&self.params),
+            params,
             location: self.location(),
             center_text: self.center_text(),
             max_iter: self.max_iter(),
@@ -316,7 +364,7 @@ impl Document {
                 .unwrap_or(save::DEFAULT_PROXIMITY),
             cycle_range: self.colors.cycle_range,
             colors: Some(colors),
-            file_args: Vec::new(),
+            file_args,
         }
     }
 
@@ -342,6 +390,7 @@ impl Document {
             } if !definition.trim().is_empty() => {
                 Some(save::Definition::formula(&program.name, definition))
             }
+            Source::Drawn(d) => save::Definition::for_drawn(d),
             _ => None,
         };
         (entry, formula)
@@ -362,6 +411,9 @@ impl Document {
                 let base = match &self.source {
                     Source::Builtin(t) => t.name.to_string(),
                     Source::Formula { program, .. } => program.name.clone(),
+                    Source::Drawn(Drawn::LSystem { system, .. }) => system.name.clone(),
+                    Source::Drawn(Drawn::Ifs { system, .. }) => system.name.clone(),
+                    Source::Drawn(Drawn::Attractor(t)) => t.name.to_string(),
                 };
                 ff_formats::par::clean_entry_name(&format!("{base}_view"))
             }
@@ -435,10 +487,82 @@ impl Document {
         .view();
     }
 
+    /// Switches to an L-system, IFS or attractor with its default
+    /// parameters, framed to fit. Lines and per-map colors use Fractint's
+    /// palette; densities keep a gradient.
+    pub fn set_drawn(&mut self, drawn: Drawn) {
+        self.origin = None;
+        self.frame_terms = PLAIN_TERMS;
+        self.params = ProgramParams::default();
+        self.set_drawn_params(drawn.default_params());
+        self.params.max_iter = self.base_max_iter;
+        self.view = location_for(drawn.frame(self.drawn_params())).view();
+        self.sync_precise_center();
+        self.use_drawn_colors(&drawn, self.drawn_params());
+        self.source = Source::Drawn(drawn);
+    }
+
+    /// The colors a drawn fractal opens with (see [`ColorSettings::drawn`]).
+    fn use_drawn_colors(&mut self, drawn: &Drawn, params: [f64; 4]) {
+        let inside_color = self.colors.inside_color;
+        if drawn.indexed(params) {
+            self.colors = ColorSettings::drawn(true);
+            if self.palette_name != "Fractint VGA" {
+                self.set_palette("Fractint VGA", Palette::vga());
+            }
+        } else {
+            self.colors = ColorSettings::drawn(false);
+            if self.palette_name == "Fractint VGA" {
+                self.set_gradient("Forge", Gradient::forge(), GRADIENT_ENTRIES);
+            }
+        }
+        self.colors.inside_color = inside_color;
+    }
+
+    /// Frames a drawn fractal to fit, as when it was opened.
+    pub fn refit_drawn(&mut self) {
+        if let Source::Drawn(d) = &self.source {
+            self.frame_terms = PLAIN_TERMS;
+            self.view = location_for(d.frame(self.drawn_params())).view();
+            self.sync_precise_center();
+        }
+    }
+
     /// Applies a resolved `.par` entry. The caller records where it came
     /// from in [`Self::origin`] (see [`Self::loaded_from`]).
     pub fn apply_resolved(&mut self, r: &ff_formats::Resolved) {
         self.origin = None;
+        if let Some(d) = &r.drawn {
+            self.params = ProgramParams::default();
+            self.set_drawn_params(d.params);
+            self.params.max_iter = r.params.max_iter;
+            self.view = r.location.view();
+            self.frame_terms = PLAIN_TERMS;
+            if let Location::CenterMag {
+                xmag,
+                rotation,
+                skew,
+                ..
+            } = r.location
+            {
+                self.frame_terms = [xmag, rotation, skew];
+            }
+            self.precise_center = BigComplex::from_complex(self.view.center, self.center_limbs());
+            self.base_max_iter = r.params.max_iter;
+            self.auto_max_iter = false;
+            self.use_drawn_colors(&d.drawn, d.params);
+            let c = &r.coloring;
+            if let Some(range) = c.cycle_range {
+                self.colors.cycle_range = range;
+            }
+            match (&c.palette, &c.map_name) {
+                (Some(p), Some(name)) => self.set_map_palette(name, Palette::new(p.clone())),
+                (Some(p), None) => self.set_palette("inline colors", Palette::new(p.clone())),
+                (None, _) => {}
+            }
+            self.source = Source::Drawn(d.drawn.clone());
+            return;
+        }
         self.source = match r.builtin {
             Some(t) => Source::Builtin(t),
             None => Source::Formula {
@@ -730,6 +854,65 @@ fn same_value(a: &BigComplex, b: &BigComplex) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bush() -> Drawn {
+        let text = "Bush {\n Angle 16\n Axiom ++++F\n F=FF-[-F+F+F]+[+F-F-F]\n}";
+        let system = ff_formats::lsys::find(text, "Bush")
+            .unwrap()
+            .system
+            .unwrap();
+        Drawn::LSystem {
+            system: Arc::new(system),
+            file: "mine.l".into(),
+        }
+    }
+
+    /// Saves `doc` as a `.par` entry and loads it back the way the Library
+    /// does (embedded definitions first).
+    fn saved_and_loaded(doc: &Document) -> Document {
+        let text = doc.par_text("Test", &[]);
+        let par = ff_formats::ParFile::parse(Some("t.par"), &text);
+        let view = par.entries[0].view();
+        let r = ff_formats::resolve_drawn(&view, &par.embedded, &mut |n| {
+            Err(format!("{n} is not here"))
+        })
+        .expect("a drawn type")
+        .unwrap_or_else(|e| panic!("{e}: {text}"));
+        let mut back = Document::default();
+        back.apply_resolved(&r);
+        back
+    }
+
+    #[test]
+    fn drawn_types_open_framed_and_save_back() {
+        let mut doc = Document::default();
+        doc.set_drawn(bush());
+        assert!(doc.builtin().is_none());
+        assert_eq!(doc.fn_count(), 0);
+        assert_eq!(doc.drawn_params(), [2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            doc.palette_name, "Fractint VGA",
+            "lines use Fractint's colors"
+        );
+        assert!(doc.title().starts_with("Bush"));
+        doc.set_drawn_params([4.0, 0.0, 0.0, 0.0]);
+        let back = saved_and_loaded(&doc);
+        assert_eq!(back.drawn().map(Drawn::type_name), Some("lsystem"));
+        assert_eq!(back.drawn_params()[0], 4.0);
+        assert_eq!(back.save_state().file_args, doc.save_state().file_args);
+
+        let lorenz = ff_core::attractor::find("lorenz").unwrap();
+        doc.set_drawn(Drawn::Attractor(lorenz));
+        assert_eq!(doc.palette_name, "Forge", "densities go back to a gradient");
+        doc.set_drawn_params([0.01, 5.0, 15.0, 1.0]);
+        let back = saved_and_loaded(&doc);
+        assert_eq!(back.drawn_params(), [0.01, 5.0, 15.0, 1.0]);
+        assert_eq!(back.view, doc.view, "attractors keep their place");
+        assert!(!back.differs_from(&back.clone()));
+        // A new type takes the canvas back to iterating.
+        doc.set_builtin(builtins::find("mandel").unwrap());
+        assert!(doc.drawn().is_none());
+    }
     use ff_core::Complex;
 
     #[test]

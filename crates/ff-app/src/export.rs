@@ -16,8 +16,8 @@ use ff_color::{ColorFrame, ColorPass};
 use ff_core::{FeComplex, PrecisionMode};
 use ff_formats::{image_out, png_meta};
 use ff_render::{
-    read_output_rgba, Band, BatchSizer, FormulaParams, FormulaPass, PerturbParams, PerturbPass,
-    RenderTarget,
+    read_output_rgba, Band, BatchSizer, FormulaParams, FormulaPass, GeometryPass, PerturbParams,
+    PerturbPass, RenderTarget, Scene,
 };
 
 use crate::document::Document;
@@ -207,6 +207,67 @@ fn to_u16(v: f32) -> u16 {
     (v.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
+/// Draws an L-system, IFS or attractor in one piece (densities are scaled
+/// to the densest pixel of the whole image, so it cannot come in strips) and
+/// hands the pixels to `emit`.
+fn render_drawn(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    doc: &Document,
+    drawn: &ff_core::drawn::Drawn,
+    map: &ff_core::PixelMap,
+    (rows_done, cancel): (&AtomicU32, &AtomicBool),
+    emit: StripSink,
+) -> Result<(), String> {
+    let [w, h] = map.size;
+    let max_pixels = RenderTarget::max_pixels(&device.limits());
+    if u64::from(w) * u64::from(h) > max_pixels {
+        return Err(format!(
+            "L-systems, IFS and attractors export in one piece, up to {} megapixels on this GPU; choose a smaller size",
+            max_pixels / 1_000_000
+        ));
+    }
+    let target = RenderTarget::new(device, w, h);
+    let geometry = GeometryPass::new(device);
+    let mut color = ColorPass::new(device, queue, &doc.palette);
+    let (scene, _) = Scene::for_drawn(drawn, doc.drawn_params(), doc.max_iter());
+    let mut job = geometry.start(device, queue, &target, map, &scene);
+    while !job.is_done() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        let start = Instant::now();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("export drawn batch"),
+        });
+        let units = job.encode_batch(&geometry, queue, &mut encoder, None);
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        job.record(units, start.elapsed().as_secs_f64() * 1e3);
+        rows_done.store((job.progress() * h as f32) as u32, Ordering::Relaxed);
+    }
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("export color"),
+    });
+    color.encode(
+        device,
+        queue,
+        &mut encoder,
+        target.records(),
+        target.output_view(),
+        target.generation(),
+        [w, h],
+        &doc.colors,
+        &ColorFrame::DRAWN,
+        None,
+    );
+    queue.submit([encoder.finish()]);
+    let pixels = read_output_rgba(device, queue, &target, w, h);
+    emit(&pixels)?;
+    rows_done.store(h, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Renders `doc` at `size` strip by strip and hands each strip's pixels
 /// (sRGB-encoded RGBA, rows top to bottom) to `emit`.
 fn render_strips(
@@ -220,6 +281,17 @@ fn render_strips(
 ) -> Result<(), String> {
     let [w, h] = size;
     let full = doc.formula_params(size);
+    if let Some(drawn) = doc.drawn() {
+        return render_drawn(
+            device,
+            queue,
+            doc,
+            drawn,
+            &full.map,
+            (rows_done, cancel),
+            emit,
+        );
+    }
     let max_pixels = RenderTarget::max_pixels(&device.limits()).min(strip_pixels);
     let rows_per_strip = strip_rows(w, h, max_pixels);
     let target = RenderTarget::new(device, w, rows_per_strip);
@@ -603,6 +675,19 @@ mod tests {
             .filter(|(p, q)| p.0.iter().zip(q.0).any(|(x, y)| x.abs_diff(y) > 2))
             .count();
         n as f64 / f64::from(a.width() * a.height())
+    }
+
+    #[test]
+    fn drawn_types_export_in_one_piece() {
+        let Some(ctx) = gpu() else { return };
+        let mut doc = Document::default();
+        let lorenz = ff_core::attractor::find("lorenz").unwrap();
+        doc.set_drawn(ff_core::drawn::Drawn::Attractor(lorenz));
+        // Strip budgets do not apply: the image is drawn whole.
+        let img = export(&ctx, &doc, [120, 90], 120 * 10, "lorenz");
+        let first = img.get_pixel(0, 0);
+        let lit = img.pixels().filter(|p| *p != first).count();
+        assert!(lit > 500, "only {lit} pixels drawn");
     }
 
     #[test]
