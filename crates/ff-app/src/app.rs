@@ -12,7 +12,9 @@ use ff_core::{Location, PrecisionMode, Viewport};
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer};
 use crate::colors::ColorTools;
 use crate::document::{Document, Source};
-use crate::library::Library;
+use crate::library::{Library, LibraryAction, Message};
+use crate::saving::{save_image_dialog, SaveDialog};
+use crate::settings::Settings;
 use crate::theme;
 
 /// The dockable panels.
@@ -55,6 +57,10 @@ pub struct ForgeApp {
     gpu_error: Option<String>,
     canvas: CanvasInfo,
     colors: ColorTools,
+    settings: Settings,
+    save: SaveDialog,
+    /// Show the first-run question about a Fractint folder.
+    welcome: bool,
 }
 
 impl std::fmt::Debug for ForgeApp {
@@ -94,20 +100,122 @@ impl ForgeApp {
         if let Some(r) = &renderer {
             log::info!("GPU: {}", r.adapter_summary());
         }
+        let settings = Settings::load();
+        let mut library = Library::default();
+        for folder in &settings.library_folders {
+            library.add_folder(folder.clone());
+        }
         let mut app = Self {
             dock: default_dock(),
             doc: Document::default(),
-            library: Library::default(),
+            library,
             renderer,
             gpu_error,
             canvas: CanvasInfo::default(),
             colors: ColorTools::default(),
+            welcome: !settings.asked_for_fractint_folder,
+            settings,
+            save: SaveDialog::default(),
         };
         if let Some(file) = file {
-            app.library
-                .open_and_apply(&file, entry.as_deref(), &mut app.doc);
+            match entry {
+                Some(entry) => app
+                    .library
+                    .open_and_apply(&file, Some(&entry), &mut app.doc),
+                None => app.library.open_file(&file, &mut app.doc),
+            }
         }
         app
+    }
+
+    /// Asks for a folder and adds it to the Library and the settings.
+    fn add_folder_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Choose a folder of Fractint files")
+            .pick_folder();
+        if let Some(dir) = picked {
+            self.add_folder(dir);
+        }
+    }
+
+    fn add_folder(&mut self, dir: PathBuf) {
+        self.library.add_folder(dir.clone());
+        if !self.settings.library_folders.contains(&dir) {
+            self.settings.library_folders.push(dir);
+        }
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save() {
+            log::warn!("could not save settings: {e}");
+        }
+    }
+
+    fn library_action(&mut self, action: LibraryAction) {
+        match action {
+            LibraryAction::None => {}
+            LibraryAction::AddFolder => self.add_folder_dialog(),
+            LibraryAction::Reindex(dir) => {
+                self.library.folders.retain(|f| f.root != dir);
+                self.library.add_folder(dir);
+            }
+            LibraryAction::RemoveFolder(dir) => {
+                self.library.folders.retain(|f| f.root != dir);
+                self.settings.library_folders.retain(|f| *f != dir);
+                self.save_settings();
+            }
+        }
+    }
+
+    /// The first-run question: where is the user's Fractint folder?
+    fn welcome_window(&mut self, ctx: &egui::Context) {
+        if !self.welcome {
+            return;
+        }
+        let mut answered = None;
+        egui::Window::new("Welcome to Fractal Forge")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Do you have a Fractint or Iterated Dynamics folder? Fractal Forge \
+                     lists every .par, .frm, .map, .l and .ifs file in it in the Library, \
+                     so your old images are a click away.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("📁 Choose my Fractint folder…").clicked() {
+                        answered = Some(true);
+                    }
+                    if ui.button("Not now").clicked() {
+                        answered = Some(false);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("You can add folders later from the Library panel.")
+                        .weak()
+                        .small(),
+                );
+            });
+        if let Some(choose) = answered {
+            self.welcome = false;
+            self.settings.asked_for_fractint_folder = true;
+            self.save_settings();
+            if choose {
+                self.add_folder_dialog();
+            }
+        }
+    }
+
+    fn save_image(&mut self) {
+        let message = save_image_dialog(&self.doc, self.renderer.as_ref(), &mut self.settings);
+        if let Some(m) = message {
+            self.library.message = Some(Message::Info(m));
+        }
     }
 
     fn reset_view(&mut self) {
@@ -126,7 +234,14 @@ impl ForgeApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path().to_path_buf();
-            self.library.open(&path);
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            if path.is_dir() {
+                self.add_folder(path);
+            } else {
+                self.library.open_file(&path, &mut self.doc);
+            }
         }
     }
 
@@ -137,12 +252,15 @@ impl ForgeApp {
 
     fn open_dialog(&mut self) {
         let picked = rfd::FileDialog::new()
-            .set_title("Open a Fractint file")
-            .add_filter("Fractint files", &["par", "frm", "PAR", "FRM"])
+            .set_title("Open a Fractint file or a saved image")
+            .add_filter(
+                "Fractint files and images",
+                &["par", "frm", "map", "png", "PAR", "FRM", "MAP", "PNG"],
+            )
             .add_filter("All files", &["*"])
             .pick_file();
         if let Some(path) = picked {
-            self.library.open(&path);
+            self.library.open_file(&path, &mut self.doc);
         }
     }
 
@@ -159,6 +277,26 @@ impl ForgeApp {
             {
                 self.open_dialog();
             }
+            ui.menu_button("💾 Save", |ui| {
+                if ui
+                    .button("Parameters (.par)…")
+                    .on_hover_text("Save this image as a .par entry (Ctrl/Cmd+S)")
+                    .clicked()
+                {
+                    self.save.open_for(&self.doc, &self.settings);
+                    ui.close();
+                }
+                if ui
+                    .button("Image (PNG)…")
+                    .on_hover_text(
+                        "Save the canvas as a PNG with its parameters inside (Ctrl/Cmd+Shift+S)",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.save_image();
+                }
+            });
             if ui
                 .button("⟲ Reset view")
                 .on_hover_text("Back to the default view (Home)")
@@ -260,6 +398,18 @@ impl eframe::App for ForgeApp {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.open_dialog();
         }
+        let shift_command = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        if ui.input_mut(|i| i.consume_key(shift_command, egui::Key::S)) {
+            self.save_image();
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            self.save.open_for(&self.doc, &self.settings);
+        }
+        if self.library.poll() {
+            // Indexing runs in the background: look again soon.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(egui::Key::Home)) {
                 self.reset_view();
@@ -282,9 +432,15 @@ impl eframe::App for ForgeApp {
             .show(ui, |ui| self.status_bar(ui));
 
         self.colors.editor_window(ui.ctx(), &mut self.doc);
+        if let Some(m) = self.save.ui(ui.ctx(), &mut self.doc, &mut self.settings) {
+            self.library.message = Some(Message::Info(m));
+        }
+        self.welcome_window(ui.ctx());
+        let mut library_action = LibraryAction::None;
         let mut viewer = Viewer {
             doc: &mut self.doc,
             library: &mut self.library,
+            library_action: &mut library_action,
             renderer: self.renderer.as_mut(),
             gpu_error: self.gpu_error.as_deref(),
             canvas: &mut self.canvas,
@@ -299,12 +455,14 @@ impl eframe::App for ForgeApp {
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut viewer);
         });
+        self.library_action(library_action);
     }
 }
 
 struct Viewer<'a> {
     doc: &'a mut Document,
     library: &'a mut Library,
+    library_action: &'a mut LibraryAction,
     renderer: Option<&'a mut CanvasRenderer>,
     gpu_error: Option<&'a str>,
     canvas: &'a mut CanvasInfo,
@@ -328,7 +486,12 @@ impl TabViewer for Viewer<'_> {
                 *self.canvas =
                     canvas_ui(ui, self.doc, self.renderer.as_deref_mut(), self.gpu_error);
             }
-            Tab::Library => self.library.ui(ui, self.doc),
+            Tab::Library => {
+                let action = self.library.ui(ui, self.doc);
+                if action != LibraryAction::None {
+                    *self.library_action = action;
+                }
+            }
             Tab::Inspector => {
                 self.library.message_ui(ui);
                 inspector_ui(ui, self.doc, self.colors);

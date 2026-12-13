@@ -1,0 +1,47 @@
+; M3 test file for Fractal Forge: reading and writing .par files.
+; Written for this project (GPL-3.0-or-later); every entry is original.
+
+RotatedJulia       { ; A Julia set, rotated and skewed
+                     ; second comment line, with a } brace inside
+  reset=2004 type=julia* passes=1 center-mag=+0.00290330359295909/\
+  -0.10000000000000000001/1.75/1.25/30/-5 params=-0.8/0.156 float=y
+  maxiter=400 inside=bof61 outside=summ periodicity=0 decomp=256
+  cyclerange=2/254
+  colors=000<30>0z0<30>zz0<30>z00<30>z0z<30>00z\
+  <30>0zz<30>zzz<37>000
+  }
+
+ThirdCorner { ; corners with a third corner
+  RESET=2004 Type=Mandel corners=-2.25/0.75/-1.25/1.25/-2.5/-1.0
+  MaxIter:=1000 bailout=16 bailoutest=manr inside=atan outside=real
+  sound=off proximity=0.25
+  }
+
+EmbeddedRing { type=formula formulafile=missing.frm formulaname=Ring
+  params=0.25/0.5/2/0 function=sin/cosxx center-mag=0/0/0.8
+  colors=@fixture.map
+  }
+
+frm:Ring { ; a formula that only this file holds
+  z = pixel, c = p1:
+  z = fn1(z) * fn2(z) + c
+  |z| <= p2
+  }
+
+Leftovers { type=mandel maxiter=1 inside=nope bailout=0 potential=255/820/0
+  logmap=yes biomorph=15 symmetry=xaxis distest=0/0/0/0
+  }
+
+lsys:Triangle { ; an L-system for M6
+  Angle 6
+  Axiom F--F--F
+  F=F+F--F+F
+  }
+
+ifs:Halves { ; an IFS for M6: three half-size copies
+  0.5 0 0 0.5 0    0    0.33
+  0.5 0 0 0.5 0.5  0    0.33
+  0.5 0 0 0.5 0.25 0.5  0.34
+  }
+
+NoValues { type=newton params=3 symmetry= float }

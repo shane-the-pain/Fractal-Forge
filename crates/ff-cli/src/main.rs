@@ -11,7 +11,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use ff_cli::cpu::{render_cpu, CpuPrecision};
 use ff_cli::{
-    parse_center_mag, BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, RenderRequest,
+    parse_center_mag, BenchResult, CycleBenchResult, Fractal, HeadlessRenderer, ParOrigin,
+    RenderRequest,
 };
 use ff_color::{ColorMode, Palette};
 use ff_core::coloring::{InsideMode, OutsideMode};
@@ -30,8 +31,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Render to a PNG: a .par entry (`ff-cli render file.par entry`), a
-    /// built-in type (`--type julia`), or the Mandelbrot set by default.
+    /// Render to a PNG: a .par entry (`ff-cli render file.par entry`), a PNG
+    /// saved by Fractal Forge (`ff-cli render image.png`), a built-in type
+    /// (`--type julia`), or the Mandelbrot set by default. The PNG carries
+    /// the image's parameters as `.par` text.
     Render {
         #[command(flatten)]
         image: ImageArgs,
@@ -41,6 +44,24 @@ enum Command {
         /// Render on the CPU with the formula interpreter instead of the GPU.
         #[arg(long, value_parser = ["f32", "f64"])]
         cpu: Option<String>,
+        /// Leave the parameters out of the PNG.
+        #[arg(long)]
+        no_metadata: bool,
+        /// Entry name for the parameters of an image that is not from a .par entry.
+        #[arg(long, default_value = "ff_cli_render")]
+        name: String,
+    },
+    /// Print the .par text stored in a PNG saved by Fractal Forge.
+    ParFromPng {
+        /// The PNG file.
+        png: PathBuf,
+    },
+    /// Read .par files and write them back, reporting any entry whose
+    /// settings would change (M3 round-trip check).
+    CheckPar {
+        /// The .par files.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Time the iterate and color passes (M0 target: 1920×1080 under 16 ms).
     Bench {
@@ -113,9 +134,9 @@ enum Command {
 /// What to render.
 #[derive(Debug, Args)]
 struct FractalArgs {
-    /// A .par file to take the image from.
+    /// A .par file (or a PNG saved by Fractal Forge) to take the image from.
     par: Option<PathBuf>,
-    /// The entry in the .par file.
+    /// The entry in the .par file (the first one if not given).
     entry: Option<String>,
     /// A built-in type instead of a .par entry (see `ff-cli types`).
     #[arg(long = "type", conflicts_with = "par")]
@@ -140,18 +161,25 @@ struct FractalArgs {
 impl FractalArgs {
     /// A `.par` entry, rendered as Fractint shows it, if one was named.
     fn par_request(&self, width: u32, height: u32) -> Result<Option<RenderRequest>> {
+        Ok(self.par_origin(width, height)?.map(|(req, _)| req))
+    }
+
+    /// A `.par` entry (the first, if none was named) and where it came from.
+    fn par_origin(&self, width: u32, height: u32) -> Result<Option<(RenderRequest, ParOrigin)>> {
         let Some(par) = &self.par else {
             return Ok(None);
         };
-        let Some(entry) = self.entry.as_deref() else {
-            bail!("name the entry to render after the .par file");
-        };
-        let r = ff_formats::disk::load_par_entry(par, entry, &self.formula_dirs)
+        let loaded = ff_formats::disk::load_entry(par, self.entry.as_deref(), &self.formula_dirs)
             .map_err(anyhow::Error::msg)?;
-        for w in &r.warnings {
+        for w in &loaded.resolved.warnings {
             eprintln!("warning: {}: {w}", par.display());
         }
-        Ok(Some(RenderRequest::from_resolved(r, width, height)))
+        let req = RenderRequest::from_resolved(loaded.resolved, width, height);
+        let origin = ParOrigin {
+            entry: loaded.entry,
+            loaded: req.save_state(),
+        };
+        Ok(Some((req, origin)))
     }
 
     /// The fractal and its default location and iteration limit.
@@ -295,12 +323,19 @@ impl ColorArgs {
 
 impl ImageArgs {
     fn request(&self) -> Result<RenderRequest> {
+        Ok(self.request_with_origin()?.0)
+    }
+
+    /// The image to render, and the `.par` entry it came from (if any).
+    fn request_with_origin(&self) -> Result<(RenderRequest, Option<ParOrigin>)> {
         if self.width == 0 || self.height == 0 {
             bail!("width and height must be at least 1");
         }
         let mut req = RenderRequest::default_view(self.width, self.height);
-        if let Some(par) = self.fractal.par_request(self.width, self.height)? {
+        let mut origin = None;
+        if let Some((par, o)) = self.fractal.par_origin(self.width, self.height)? {
             req = par;
+            origin = Some(o);
         } else if let Some((fractal, location, max_iter)) = self.fractal.fractal()? {
             req.fractal = fractal;
             req.location = location;
@@ -316,7 +351,7 @@ impl ImageArgs {
         if req.max_iter() < 2 {
             bail!("the iteration limit must be at least 2");
         }
-        Ok(req)
+        Ok((req, origin))
     }
 
     fn renderer(&self) -> Result<HeadlessRenderer> {
@@ -343,8 +378,14 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Render { image, output, cpu } => {
-            let req = image.request()?;
+        Command::Render {
+            image,
+            output,
+            cpu,
+            no_metadata,
+            name,
+        } => {
+            let (req, origin) = image.request_with_origin()?;
             let img = match cpu.as_deref() {
                 Some(p) => render_cpu(
                     &req,
@@ -360,8 +401,17 @@ fn run(cli: Cli) -> Result<()> {
                 std::fs::create_dir_all(dir)
                     .with_context(|| format!("creating {}", dir.display()))?;
             }
-            img.save(&output)
-                .with_context(|| format!("writing {}", output.display()))?;
+            let png = output
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if png {
+                let par = (!no_metadata).then(|| req.par_text(origin.as_ref(), &name));
+                ff_cli::write_png(&img, &output, par.as_deref().map(|p| (p, &req.palette)))
+                    .map_err(anyhow::Error::msg)?;
+            } else {
+                img.save(&output)
+                    .with_context(|| format!("writing {}", output.display()))?;
+            }
             println!(
                 "wrote {} ({}, {}×{}, max_iter {})",
                 output.display(),
@@ -425,6 +475,14 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::CheckFrm { files, verbose } => check_frm(&files, verbose)?,
+        Command::ParFromPng { png } => {
+            let bytes =
+                std::fs::read(&png).with_context(|| format!("reading {}", png.display()))?;
+            let text = ff_formats::png_meta::png_par_text(&bytes)
+                .with_context(|| format!("{} has no Fractal Forge parameters", png.display()))?;
+            print!("{text}");
+        }
+        Command::CheckPar { files } => check_par(&files)?,
         Command::Types => {
             for t in BUILTIN_TYPES {
                 let fns = if t.fns > 0 {
@@ -496,6 +554,49 @@ fn check_frm(files: &[PathBuf], verbose: bool) -> Result<()> {
     );
     if failed > 0 && !verbose {
         println!("(run with --verbose to see each error with its line and column)");
+    }
+    Ok(())
+}
+
+/// Reads each `.par` file, writes every entry's settings and reads them back;
+/// fails if any entry changes.
+fn check_par(files: &[PathBuf]) -> Result<()> {
+    let (mut entries, mut changed) = (0, 0);
+    for path in files {
+        let text = ff_formats::disk::read_text(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let file = ff_formats::ParFile::parse(None, &text);
+        for e in &file.entries {
+            entries += 1;
+            let view = e.view();
+            for w in &view.warnings {
+                eprintln!("{}: {}: {w}", path.display(), e.name);
+            }
+            let written = ff_formats::ParEntry {
+                args: view.to_args(),
+                ..e.clone()
+            };
+            let back = ff_formats::ParFile::parse(None, &written.to_text());
+            let same = back
+                .entries
+                .first()
+                .is_some_and(|b| b.view().normalized() == view.normalized());
+            if !same {
+                changed += 1;
+                eprintln!(
+                    "{}: {}: settings change when written",
+                    path.display(),
+                    e.name
+                );
+            }
+        }
+    }
+    println!(
+        "{} files, {entries} entries, {changed} change when written back",
+        files.len()
+    );
+    if changed > 0 {
+        bail!("{changed} entries do not round-trip");
     }
     Ok(())
 }

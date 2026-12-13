@@ -43,9 +43,14 @@ insta = "1"
 half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
+# PNG text chunks for embedded parameters (MIT/Apache-2.0; already used by `image`).
+png = "0.18"
 pollster = "1"
 # Native file dialogs (MIT). Default features: XDG portal on Linux, no GTK.
 rfd = "0.18"
+# Settings file (MIT/Apache-2.0).
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

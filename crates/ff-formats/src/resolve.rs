@@ -34,6 +34,9 @@ pub struct Resolved {
     pub builtin: Option<&'static BuiltinType>,
     /// For a formula: the file it came from.
     pub formula_file: Option<String>,
+    /// For a formula: its definition as written (without an `frm:` prefix),
+    /// so a saved entry can carry it along.
+    pub formula_source: Option<String>,
     /// The entry's coloring settings.
     pub coloring: ParColoring,
     /// Settings that were ignored.
@@ -149,6 +152,7 @@ pub fn resolve_builtin(t: &'static BuiltinType, view: &ParView) -> Resolved {
         }),
         builtin: Some(t),
         formula_file: None,
+        formula_source: None,
         coloring,
         warnings,
     }
@@ -172,22 +176,25 @@ pub fn resolve(
     let name = view.formula_name.as_deref().ok_or_else(|| {
         ResolveError::MissingFormula("`type=formula` needs `formulaname=`".into())
     })?;
-    let (program, source) = if embedded.find(name).is_some() {
-        let p = embedded
-            .compile_named(name)
-            .map_err(ResolveError::Formula)?;
+    let (program, source, definition) = if let Some(entry) = embedded.find(name) {
+        let p = embedded.compile(entry).map_err(ResolveError::Formula)?;
         (
             p,
             embedded
                 .file_name
                 .clone()
                 .unwrap_or_else(|| "this file".to_string()),
+            embedded.definition(entry).to_string(),
         )
     } else {
         let file_name = view.formula_file.as_deref().unwrap_or("fractint.frm");
         let file = open_frm(file_name).map_err(ResolveError::MissingFormula)?;
         let p = file.compile_named(name).map_err(ResolveError::Formula)?;
-        (p, file_name.to_string())
+        let definition = file
+            .find(name)
+            .map(|e| file.definition(e).to_string())
+            .unwrap_or_default();
+        (p, file_name.to_string(), definition)
     };
 
     let mut warnings = Vec::new();
@@ -214,6 +221,7 @@ pub fn resolve(
         }),
         builtin: None,
         formula_file: Some(source),
+        formula_source: Some(definition),
         coloring,
         warnings,
     })
@@ -287,6 +295,10 @@ frm:Squarer { z = pixel: z = sqr(z) + p1, |z| <= 4 }
     fn formulas_come_from_the_file_or_a_formula_file() {
         let e = get("Embedded").unwrap();
         assert_eq!(e.title, "Squarer (t.par)");
+        assert_eq!(
+            e.formula_source.as_deref(),
+            Some("Squarer { z = pixel: z = sqr(z) + p1, |z| <= 4 }")
+        );
         assert_eq!(e.formula_file.as_deref(), Some("t.par"));
         assert_eq!(e.params.p[1], Complex::new(3.0, 0.0));
         let x = get("External").unwrap();

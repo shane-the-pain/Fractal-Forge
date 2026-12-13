@@ -8,6 +8,7 @@ use std::time::Instant;
 use ff_color::{ColorFrame, ColorPass, ColorSettings, Palette};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
 use ff_core::{Location, PixelRecord, View, DEFAULT_MAX_ITER};
+use ff_formats::save::{self, SaveState};
 use ff_formula::builtins::{self, BuiltinType};
 use ff_render::{
     read_output_rgba, read_records, BackendChoice, CodegenError, FormulaParams, FormulaPass,
@@ -25,6 +26,19 @@ pub struct Fractal {
     /// Parameters with the type's rules applied. `max_iter` is replaced by
     /// [`RenderRequest::max_iter`].
     pub params: ProgramParams,
+    /// The built-in type, unless this is a formula.
+    pub builtin: Option<&'static BuiltinType>,
+    /// For a formula: the file it came from and its definition as written.
+    pub formula: Option<(String, String)>,
+}
+
+/// The `.par` entry an image was rendered from, for writing it back.
+#[derive(Clone, Debug)]
+pub struct ParOrigin {
+    /// The entry as written.
+    pub entry: ff_formats::ParEntry,
+    /// The image the entry gives before any command-line changes.
+    pub loaded: SaveState,
 }
 
 impl Fractal {
@@ -35,6 +49,8 @@ impl Fractal {
             title: t.name.to_string(),
             program: t.program(&params.fns),
             params,
+            builtin: Some(t),
+            formula: None,
         }
     }
 
@@ -106,10 +122,78 @@ impl RenderRequest {
                 title: r.title,
                 program: r.program,
                 params: r.params,
+                builtin: r.builtin,
+                formula: r.builtin.is_none().then(|| {
+                    (
+                        r.formula_file.unwrap_or_default(),
+                        r.formula_source.unwrap_or_default(),
+                    )
+                }),
             },
             colors,
             palette,
         }
+    }
+
+    /// The image in the terms a `.par` entry can say.
+    pub fn save_state(&self) -> SaveState {
+        let f = &self.fractal;
+        let (fractal_type, formula_name, formula_file) = match f.builtin {
+            Some(t) => (t.name.to_string(), None, None),
+            None => (
+                "formula".to_string(),
+                Some(f.program.name.clone()),
+                f.formula
+                    .as_ref()
+                    .map(|(file, _)| file.clone())
+                    .filter(|file| file.to_ascii_lowercase().ends_with(".frm")),
+            ),
+        };
+        let fn_count = f.builtin.map_or(usize::from(f.program.fn_slots), |t| t.fns);
+        SaveState {
+            fractal_type,
+            formula_name,
+            formula_file,
+            functions: save::function_names(&f.params, fn_count),
+            params: save::params_array(&f.params),
+            location: self.location,
+            max_iter: self.max_iter(),
+            bailout: f.params.bailout,
+            bailout_test: f.params.bailout_test,
+            inside: self.colors.inside,
+            outside: self.colors.outside,
+            proximity: self
+                .colors
+                .proximity
+                .to_string()
+                .parse()
+                .unwrap_or(save::DEFAULT_PROXIMITY),
+            cycle_range: self.colors.cycle_range,
+            colors: Some(ff_formats::colors::encode_inline(
+                self.palette.resized(256).colors(),
+            )),
+        }
+    }
+
+    /// The `.par` text for this image, as PNG files carry it: the entry it
+    /// came from with any changes applied (or a new entry named `name`),
+    /// followed by the formula it uses as an `frm:` definition.
+    pub fn par_text(&self, origin: Option<&ParOrigin>, name: &str) -> String {
+        let now = self.save_state();
+        let entry = match origin {
+            Some(o) => {
+                let view = o.entry.view().updated(&o.loaded, &now);
+                save::entry_for(&o.entry.name, &o.entry.comments, &view)
+            }
+            None => save::entry_for(name, &[], &now.to_view()),
+        };
+        let formula = self
+            .fractal
+            .formula
+            .as_ref()
+            .map(|(_, d)| d.as_str())
+            .filter(|d| !d.trim().is_empty());
+        save::entry_text(&entry, formula)
     }
 
     /// The effective iteration limit.
