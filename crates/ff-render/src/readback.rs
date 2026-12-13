@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Copying results back to the CPU (tests, PNG export, benchmarks).
+//! Copying results back to the CPU (tests, PNG export, benchmarks), and
+//! records back in (an image moved from one device to another).
 
 use ff_core::record::RECORD_SIZE;
 use ff_core::PixelRecord;
@@ -47,6 +48,13 @@ pub fn read_records(
     queue.submit([encoder.finish()]);
     let bytes = map_and_copy(device, &staging);
     bytemuck::pod_collect_to_vec(&bytes)
+}
+
+/// Writes `records` to the start of `target`'s records (as [`read_records`]
+/// read them, row stride the image's width); the copy runs with the next
+/// submission to `queue`.
+pub fn write_records(queue: &wgpu::Queue, target: &RenderTarget, records: &[PixelRecord]) {
+    queue.write_buffer(target.records(), 0, bytemuck::cast_slice(records));
 }
 
 /// Reads the top-left `width × height` pixels of the output texture (blocking).

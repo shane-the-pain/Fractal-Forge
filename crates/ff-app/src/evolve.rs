@@ -320,7 +320,7 @@ impl Evolver {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
-        let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        let (device, queue) = crate::worker_gpu::of(rs);
         let spawned = std::thread::Builder::new()
             .name("evolver".into())
             .spawn(move || render_thumbnails(&device, &queue, &docs, &cancel, &tx));

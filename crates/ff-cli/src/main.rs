@@ -106,16 +106,86 @@ enum Command {
         #[arg(long)]
         markdown: bool,
     },
-    /// Check a demo: a bundled one by id (`sample`, `tour`, `showcase`) or a
-    /// .ffdemo file, whose scene library is read from beside it. Errors are
-    /// printed with file, line and column, and the command fails.
-    /// Example: `ff-cli demo my.ffdemo --check`
+    /// Check or render a demo: a bundled one by id (`sample`, `tour`,
+    /// `showcase`) or a .ffdemo file, whose scene library is read from
+    /// beside it. `--check` validates it (errors are printed with file,
+    /// line and column, and the command fails); `--frames` renders stills
+    /// into the folder `-o` names; otherwise `-o` gets the whole Showcase
+    /// as a movie (MP4 or GIF through ffmpeg, or a folder of PNG frames).
+    /// Examples: `ff-cli demo my.ffdemo --check`,
+    /// `ff-cli demo showcase --frames 0,12.5,40 -o stills/`,
+    /// `ff-cli demo showcase -o showcase.mp4 --size 1920x1080 --fps 60`
     Demo {
         /// A bundled demo's id, or a .ffdemo file.
         demo: String,
         /// Only check the demo and its scenes.
         #[arg(long)]
         check: bool,
+        /// Render stills at these times, in seconds (`0,12.5,40`).
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        frames: Vec<f64>,
+        /// Render a still of every scene, once its transition is over.
+        #[arg(long)]
+        scenes: bool,
+        /// A folder for stills, or the movie: a .mp4 or .gif file, or a
+        /// folder for numbered PNG frames.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Frame size in pixels, as WIDTHxHEIGHT.
+        #[arg(long, default_value = "1920x1080")]
+        size: String,
+        /// Frames per second of the movie.
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Fraction of full resolution the fractals render at.
+        #[arg(long, default_value_t = 1.0)]
+        quality: f32,
+        /// Render only from this many seconds in.
+        #[arg(long, default_value_t = 0.0)]
+        from: f64,
+        /// Render only up to this many seconds in.
+        #[arg(long)]
+        until: Option<f64>,
+        /// Check the frames for flashing (WCAG 2.3.1: at most three flashes
+        /// in any second) and fail if they flash; without -o, frames are
+        /// rendered for the check only.
+        #[arg(long)]
+        flash_check: bool,
+        /// MP4 quality as x264's constant rate factor.
+        #[arg(long, default_value_t = 18)]
+        crf: u32,
+        /// After writing a movie, check it with ffprobe and fail unless it
+        /// has every frame at the right size and length.
+        #[arg(long)]
+        verify: bool,
+        /// Include the Notes panel beside the stage, as in the app.
+        #[arg(long)]
+        notes: bool,
+        /// Calmer demos: the show at half speed, crossfades for cuts.
+        #[arg(long)]
+        calmer: bool,
+        /// Check a frame log the app wrote (FF_DEMO_LOG) against the demo:
+        /// its length on the clock, the longest gap between frames and
+        /// the deepest magnification reached.
+        #[arg(long, value_name = "CSV")]
+        timing_log: Option<PathBuf>,
+        /// With --timing-log: the longest gap between presented frames
+        /// allowed, in milliseconds.
+        #[arg(long, default_value_t = 250.0)]
+        max_gap_ms: f64,
+        /// With --timing-log: how far the show's length may differ from the
+        /// demo's, in seconds.
+        #[arg(long, default_value_t = 10.0)]
+        tolerance: f64,
+        /// With --timing-log: the magnification the show must reach.
+        #[arg(long)]
+        min_mag: Option<f64>,
+        /// GPU backend: auto, vulkan, metal, dx12 or gl.
+        #[arg(long, default_value = "auto")]
+        backend: BackendChoice,
+        /// Also print the result as Markdown (for CI job summaries).
+        #[arg(long)]
+        markdown: bool,
     },
     /// Print the .par text stored in a PNG saved by Fractal Forge.
     ParFromPng {
@@ -718,10 +788,322 @@ fn movie(image: &ImageArgs, output: &std::path::Path, args: MovieArgs) -> Result
 }
 
 /// `ff-cli demo`: checks a demo and its scenes.
-fn check_demo(demo: &str, check: bool) -> Result<()> {
-    if !check {
-        bail!("nothing to do: pass --check");
+/// What `ff-cli demo` renders.
+struct DemoArgs {
+    frames: Vec<f64>,
+    scenes: bool,
+    output: Option<PathBuf>,
+    size: [u32; 2],
+    fps: u32,
+    quality: f32,
+    from: f64,
+    until: Option<f64>,
+    flash_check: bool,
+    crf: u32,
+    verify: bool,
+    notes: bool,
+    calmer: bool,
+    backend: BackendChoice,
+    markdown: bool,
+}
+
+/// Checks a frame log the app wrote while playing `demo` (`FF_DEMO_LOG`):
+/// the show's length on the clock, the longest gap between presented
+/// frames, and the deepest magnification reached.
+fn check_timing(
+    demo: &str,
+    log: &std::path::Path,
+    max_gap_ms: f64,
+    tolerance: f64,
+    min_mag: Option<f64>,
+    markdown: bool,
+) -> Result<()> {
+    use ff_cli::demo::FrameLog;
+    let text =
+        std::fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
+    let summary = FrameLog::parse(&text).map_err(anyhow::Error::msg)?;
+    let (loaded, _, _) = ff_formats::demo::open(demo).map_err(|e| {
+        anyhow::anyhow!(
+            "{}",
+            e.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    })?;
+    let expected = loaded.seconds();
+    let verdict = summary.verdict(expected, tolerance, max_gap_ms, min_mag);
+    let pass = verdict.is_empty();
+    println!(
+        "{demo}: played {:.1} s (demo {:.1} s ± {tolerance:.0}), {} frames, longest gap {:.0} ms \
+         at {:.1} s (limit {max_gap_ms:.0}), deepest 10^{:.1}, slowest stage {:.1} ms, \
+         warm-up {:.2} s ({} frames): {}",
+        summary.played,
+        expected,
+        summary.frames,
+        summary.max_gap_ms,
+        summary.max_gap_at,
+        summary.max_mag.log10(),
+        summary.max_stage_ms,
+        summary.warm_up,
+        summary.warm_frames,
+        if pass { "pass" } else { "FAIL" }
+    );
+    // Where the longest gaps were, and what their frames did: the first
+    // thing to look at when a run fails.
+    let gaps = &summary.gaps[..summary.gaps.len().min(5)];
+    if !markdown {
+        for gap in gaps {
+            println!("  gap {gap}");
+        }
     }
+    if markdown {
+        println!();
+        println!("| Played | Demo | Frames | Longest gap | Deepest | Warm-up | Result |");
+        println!("| --- | --- | --- | --- | --- | --- | --- |");
+        println!(
+            "| {:.1} s | {:.1} s ± {tolerance:.0} | {} | {:.0} ms at {:.1} s | 10^{:.1} | {:.2} s | {} |",
+            summary.played,
+            expected,
+            summary.frames,
+            summary.max_gap_ms,
+            summary.max_gap_at,
+            summary.max_mag.log10(),
+            summary.warm_up,
+            if pass { "pass" } else { "FAIL" }
+        );
+        if !gaps.is_empty() {
+            println!();
+            println!("| Gap | Clock | Show (step) | Stage | Ladder | Next step's shaders | Held |");
+            println!("| --- | --- | --- | --- | --- | --- | --- |");
+            let ms = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.1} ms"));
+            for g in gaps {
+                println!(
+                    "| {:.0} ms | {:.1} s | {} | {:.1} ms | {} | {} | {} |",
+                    g.ms,
+                    g.at,
+                    g.show
+                        .map_or("–".to_string(), |(s, i)| format!("{s:.1} s ({i})")),
+                    g.stage_ms,
+                    ms(g.ladder_ms),
+                    ms(g.warm_ms),
+                    match g.held {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "–",
+                    }
+                );
+            }
+        }
+    }
+    if !pass {
+        bail!("{}", verdict.join("; "));
+    }
+    Ok(())
+}
+
+/// `WIDTHxHEIGHT`.
+fn parse_size(text: &str) -> Result<[u32; 2]> {
+    let (w, h) = text
+        .split_once(['x', 'X', '×'])
+        .context("--size is WIDTHxHEIGHT, such as 1920x1080")?;
+    let parse = |v: &str| -> Result<u32> {
+        let n: u32 = v.trim().parse().context("--size is WIDTHxHEIGHT")?;
+        if n == 0 || n > ff_formats::video::MAX_SIDE {
+            bail!("--size sides must be 1 to {}", ff_formats::video::MAX_SIDE);
+        }
+        Ok(n)
+    };
+    Ok([parse(w)?, parse(h)?])
+}
+
+/// Renders a demo's stills, or its movie, or checks it for flashing.
+fn demo_frames(demo: &str, args: DemoArgs) -> Result<()> {
+    use ff_app::demo::frames::FrameOptions;
+    use ff_cli::demo::{movie, still_name, DemoFrames};
+    use ff_formats::video::{self, VideoFormat, VideoSettings};
+
+    if args.fps == 0 || args.fps > 240 {
+        bail!("--fps must be 1 to 240");
+    }
+    if !(args.quality > 0.0 && args.quality <= 1.0) {
+        bail!("--quality must be above 0 and at most 1");
+    }
+    let gpu = ff_render::GpuContext::new_headless(args.backend)
+        .with_context(|| format!("GPU setup failed (backend {})", args.backend))?;
+    let options = FrameOptions {
+        size: args.size,
+        quality: args.quality,
+        frame_seconds: 1.0 / f64::from(args.fps),
+        notes: args.notes,
+        calmer: args.calmer,
+    };
+    let mut frames = DemoFrames::new(gpu, demo, options).map_err(anyhow::Error::msg)?;
+    eprintln!("GPU: {}", frames.adapter());
+    let stills = !args.frames.is_empty() || args.scenes;
+    if stills {
+        let dir = args
+            .output
+            .clone()
+            .context("-o must name a folder for the stills")?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let mut times: Vec<(Option<String>, f64)> =
+            args.frames.iter().map(|&t| (None, t)).collect();
+        if args.scenes {
+            times.extend(
+                frames
+                    .maker
+                    .scene_stills()
+                    .into_iter()
+                    .map(|(name, t)| (Some(name), t)),
+            );
+        }
+        for (scene, t) in times {
+            let path = dir.join(still_name(demo, t, scene.as_deref()));
+            let started = std::time::Instant::now();
+            frames.still(t, &path).map_err(anyhow::Error::msg)?;
+            println!(
+                "wrote {} ({:.0} ms)",
+                path.display(),
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if !args.flash_check {
+            return Ok(());
+        }
+    }
+    let target = match (&args.output, stills) {
+        (Some(path), false) => {
+            let format = VideoFormat::from_path(path).map_err(anyhow::Error::msg)?;
+            let ffmpeg = video::find_ffmpeg();
+            if format.needs_ffmpeg() && ffmpeg.is_none() {
+                bail!(
+                    "{} needs ffmpeg, which was not found on the PATH (or in FF_FFMPEG). {}",
+                    format.label(),
+                    video::install_hint()
+                );
+            }
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            }
+            let settings = VideoSettings {
+                size: args.size,
+                fps: args.fps,
+                crf: args.crf,
+                ffmpeg,
+            };
+            Some((path.clone(), format, settings))
+        }
+        _ => None,
+    };
+    let started = std::time::Instant::now();
+    let mut next_note = 0.0;
+    let mut progress = |done: u64, total: u64| {
+        let elapsed = started.elapsed().as_secs_f64();
+        if done == total || elapsed >= next_note {
+            let left = elapsed / done as f64 * (total - done) as f64;
+            eprintln!(
+                "frame {done}/{total} ({:.0}%), {elapsed:.1} s so far, about {left:.0} s left",
+                100.0 * done as f64 / total as f64
+            );
+            next_note = elapsed + 10.0;
+        }
+    };
+    let report = movie(
+        &mut frames,
+        target.as_ref().map(|(p, f, s)| (p.as_path(), *f, s)),
+        args.fps,
+        args.from,
+        args.until,
+        args.flash_check,
+        &mut progress,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let [w, h] = args.size;
+    if let Some((_, format, settings)) = &target {
+        println!(
+            "wrote {}: {} frames of {w}×{h} at {} fps ({:.1} s), {}, in {:.1} s ({:.0} ms a frame) on {}",
+            report.path.display(),
+            report.frames,
+            args.fps,
+            report.seconds,
+            report.encoder.as_deref().unwrap_or("png"),
+            report.elapsed,
+            report.elapsed * 1e3 / report.frames as f64,
+            frames.adapter(),
+        );
+        let ffmpeg = settings.ffmpeg.as_deref().filter(|_| format.needs_ffmpeg());
+        if let (true, Some(ffmpeg)) = (args.verify, ffmpeg) {
+            let info = video::probe(&report.path, ffmpeg).map_err(anyhow::Error::msg)?;
+            println!(
+                "ffprobe: {}, {}×{}, {} frames, {:.2} s",
+                info.codec, info.size[0], info.size[1], info.frames, info.seconds
+            );
+            let even = args.size.map(|v| v + v % 2);
+            let size_ok = info.size == args.size || info.size == even;
+            let tolerance = if *format == VideoFormat::Gif {
+                0.1 * report.seconds
+            } else {
+                1.5 / f64::from(args.fps)
+            };
+            if info.frames != report.frames
+                || !size_ok
+                || (info.seconds - report.seconds).abs() > tolerance
+            {
+                bail!(
+                    "the movie is not as written: expected {} frames of {w}×{h} lasting {:.2} s",
+                    report.frames,
+                    report.seconds
+                );
+            }
+            if args.markdown {
+                println!(
+                    "\n| Movie | Frames | Size | fps | Length | Encoder | Time | Checked |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| {demo} | {} | {w}×{h} | {} | {:.1} s | {} | {:.0} s on {} | ffprobe: {} frames, {:.2} s |",
+                    report.frames,
+                    args.fps,
+                    report.seconds,
+                    report.encoder.as_deref().unwrap_or("png"),
+                    report.elapsed,
+                    frames.adapter(),
+                    info.frames,
+                    info.seconds
+                );
+            }
+        }
+    }
+    if let Some(f) = report.flashes {
+        let verdict = if f.passes() { "pass" } else { "FAIL" };
+        println!(
+            "flash check: at most {} flashes in any second (limit {}), worst second from {:.2} s, over {} frames at {} fps: {verdict}",
+            f.max_per_second,
+            ff_cli::demo::MAX_FLASHES_PER_SECOND,
+            f.worst_at,
+            f.frames,
+            args.fps,
+        );
+        if args.markdown {
+            println!(
+                "\n| Demo | Frames | fps | Most flashes in a second | Limit | Result |\n| --- | --- | --- | --- | --- | --- |\n| {demo} | {} | {} | {} | {} | {verdict} |",
+                f.frames,
+                args.fps,
+                f.max_per_second,
+                ff_cli::demo::MAX_FLASHES_PER_SECOND
+            );
+        }
+        if !f.passes() {
+            bail!(
+                "{demo} flashes {} times in the second from {:.2} s; at most {} are allowed",
+                f.max_per_second,
+                f.worst_at,
+                ff_cli::demo::MAX_FLASHES_PER_SECOND
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_demo(demo: &str) -> Result<()> {
     match ff_formats::demo::open(demo) {
         Ok((d, library, warnings)) => {
             for w in &warnings {
@@ -943,7 +1325,65 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::CheckFrm { files, verbose } => check_frm(&files, verbose)?,
-        Command::Demo { demo, check } => check_demo(&demo, check)?,
+        Command::Demo {
+            demo,
+            check,
+            frames,
+            scenes,
+            output,
+            size,
+            fps,
+            quality,
+            from,
+            until,
+            flash_check,
+            crf,
+            verify,
+            notes,
+            calmer,
+            timing_log,
+            max_gap_ms,
+            tolerance,
+            min_mag,
+            backend,
+            markdown,
+        } => {
+            if check {
+                check_demo(&demo)?;
+            }
+            if let Some(log) = &timing_log {
+                check_timing(&demo, log, max_gap_ms, tolerance, min_mag, markdown)?;
+            }
+            let render = !frames.is_empty() || scenes || output.is_some() || flash_check;
+            if !render && !check && timing_log.is_none() {
+                bail!(
+                    "nothing to do: pass --check, --frames, --scenes, --flash-check, \
+                     --timing-log or -o"
+                );
+            }
+            if render {
+                demo_frames(
+                    &demo,
+                    DemoArgs {
+                        frames,
+                        scenes,
+                        output,
+                        size: parse_size(&size)?,
+                        fps,
+                        quality,
+                        from,
+                        until,
+                        flash_check,
+                        crf,
+                        verify,
+                        notes,
+                        calmer,
+                        backend,
+                        markdown,
+                    },
+                )?;
+            }
+        }
         Command::ParFromPng { png } => {
             let bytes =
                 std::fs::read(&png).with_context(|| format!("reading {}", png.display()))?;

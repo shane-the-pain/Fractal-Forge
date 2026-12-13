@@ -235,6 +235,10 @@ pub struct Step {
     pub look: Option<Look>,
     /// Seconds before the next step (showcases).
     pub duration: Option<f64>,
+    /// Seconds over which the image appears: a formula sharpens from a
+    /// quarter of full resolution, an L-system, IFS or attractor fills in
+    /// point by point (showcases).
+    pub reveal: Option<f64>,
     /// What the step waits for (tours).
     pub until: Option<Condition>,
     /// Coach-mark title.
@@ -467,11 +471,11 @@ impl Target {
             _ => {
                 if let Some(n) = name.strip_prefix("params.p") {
                     let k: usize = n.parse().ok()?;
-                    return (1..=5).contains(&k).then_some(Target::Param(k - 1));
+                    return k.checked_sub(1).filter(|&i| i < 5).map(Target::Param);
                 }
                 if let Some(n) = name.strip_prefix("fn") {
                     let k: usize = n.parse().ok()?;
-                    return (1..=4).contains(&k).then_some(Target::Function(k - 1));
+                    return k.checked_sub(1).filter(|&i| i < 4).map(Target::Function);
                 }
                 return None;
             }
@@ -647,6 +651,51 @@ impl Track {
             0.0
         };
         Some((i, i + 1, smoothstep(u)))
+    }
+
+    /// Whether this is a number track that steps (one with `every`, such
+    /// as an L-system's order going 1, 2, 3...) rather than gliding.
+    pub fn steps(&self) -> bool {
+        self.every.is_some() && !matches!(self.to, Some(TrackValue::Names(_)))
+    }
+
+    /// A stepping number track's value at `t` (see [`Track::steps`]): whole
+    /// steps from `from` (the scene's `scene` if absent) to `to`, each held
+    /// for `every` seconds and blending into the next over its last `blend`
+    /// seconds. Returns the value shown, the next one, and how far (0 to 1)
+    /// the blend into the next one has gone.
+    pub fn steps_at(&self, t: f64, scene: f64) -> (f64, f64, f64) {
+        let from = match &self.from {
+            Some(TrackValue::Number(v)) => *v,
+            _ => scene,
+        };
+        let to = match &self.to {
+            Some(TrackValue::Number(v)) => *v,
+            _ => from,
+        };
+        let span = (to - from).abs().round();
+        let n = if span.is_finite() {
+            span.min(1e6) as usize + 1
+        } else {
+            1
+        };
+        let dir = if to < from { -1.0 } else { 1.0 };
+        let value = |i: usize| from + dir * i as f64;
+        let every = self.every.filter(|e| *e > 0.0).unwrap_or(1.0);
+        let local = (t - self.start).max(0.0);
+        let k = (local / every).floor();
+        let i = (k.min(1e9) as usize).min(n - 1);
+        if i + 1 >= n {
+            return (value(n - 1), value(n - 1), 0.0);
+        }
+        let blend = self.blend.unwrap_or(0.0).clamp(0.0, every);
+        let into = local - k * every;
+        let u = if blend > 0.0 {
+            ((into - (every - blend)) / blend).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (value(i), value(i + 1), smoothstep(u))
     }
 
     /// The names a list track steps through.
@@ -1151,6 +1200,13 @@ pub const BUNDLED: &[Bundled] = &[
         text: include_str!("../../demos/tour.ffdemo"),
         par_file: "tour.par",
         par_text: include_str!("../../demos/tour.par"),
+    },
+    Bundled {
+        id: "showcase",
+        file: "showcase.ffdemo",
+        text: include_str!("../../demos/showcase.ffdemo"),
+        par_file: "showcase.par",
+        par_text: include_str!("../../demos/showcase.par"),
     },
     Bundled {
         id: "sample",

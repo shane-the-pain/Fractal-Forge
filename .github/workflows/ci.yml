@@ -200,7 +200,69 @@ jobs:
               --seconds 1 --fps 10 --width 320 --height 180 -o out/zoom-frames-dx12
             test "$(ls out/zoom-frames-dx12 | wc -l)" -eq 10
           fi
+      - name: Showcase (M7c targets 3:10 ± 10 s with no frame gap over 250 ms down to 1e40, no flashing, Save as movie)
+        # A show that stops (as the zoom ladder once made it) must fail the
+        # job, not hold the runner for hours.
+        timeout-minutes: 120
+        run: |
+          if [ "${{ matrix.backend }}" = "metal" ]; then
+            # The runner has Reduce motion on, and the app follows it with
+            # Calmer demos (the show at half speed). The targets are for the
+            # show at full speed, so its settings turn Calmer off.
+            export FF_CONFIG_DIR="$RUNNER_TEMP/ff-settings"
+            mkdir -p "$FF_CONFIG_DIR"
+            echo 'calmer_demos = false' > "$FF_CONFIG_DIR/settings.toml"
+            # Every check runs, into the job summary; the step fails at the
+            # end if any of them did.
+            failed=""
+            check() {
+              "$@" | tee -a "$GITHUB_STEP_SUMMARY" || failed="$failed; $*"
+            }
+            say() {
+              echo "$@" | tee -a "$GITHUB_STEP_SUMMARY"
+            }
+            # The app plays the Showcase in a window at the default size and
+            # logs every frame it presents, without and then with the Notes
+            # panel (which must not change the timing).
+            FF_DEMO_LOG=out/showcase-frames.csv ./target/release/fractal-forge \
+              --demo showcase --quit-after-demo --window 1440x900 || failed="$failed; the app"
+            FF_DEMO_LOG=out/showcase-frames-notes.csv ./target/release/fractal-forge \
+              --demo showcase --quit-after-demo --window 1440x900 --notes \
+              || failed="$failed; the app with Notes"
+            say
+            say "On the macOS M1 runner (paravirtual GPU), not the reference MacBook."
+            check ./target/release/ff-cli demo showcase --timing-log out/showcase-frames.csv \
+              --min-mag 1e40 --markdown
+            say
+            say "With the Notes panel:"
+            check ./target/release/ff-cli demo showcase --timing-log out/showcase-frames-notes.csv \
+              --min-mag 1e40 --markdown
+            if [ -n "$failed" ]; then
+              # The show's first frames, for a failure at the start.
+              head -n 40 out/showcase-frames.csv || true
+            fi
+            say
+            # Photosensitivity: every frame of a 30 fps pass, with and
+            # without Calmer demos. The first pass is also the whole show
+            # saved as a movie (the app's default is 1080p60; deep frames
+            # take seconds each on this runner, so CI makes a smaller one).
+            check ./target/release/ff-cli demo showcase --flash-check --fps 30 --size 640x360 \
+              -o out/showcase-360p30.mp4 --verify --markdown
+            say
+            check ./target/release/ff-cli demo showcase --flash-check --fps 30 --size 640x360 \
+              --calmer --markdown
+            if [ -n "$failed" ]; then
+              echo "Failed:${failed#;}"
+              exit 1
+            fi
+          else
+            # Software GPUs: a still of every scene.
+            ./target/release/ff-cli demo showcase --scenes --size 480x270 -o out/showcase-stills
+            test "$(ls out/showcase-stills | wc -l)" -eq 12
+          fi
       - uses: actions/upload-artifact@v6
+        # Also after a failed check: its frame logs and pictures say why.
+        if: ${{ !cancelled() }}
         with:
           name: render-${{ matrix.backend }}
           path: out/

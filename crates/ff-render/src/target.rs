@@ -38,7 +38,10 @@ impl RenderTarget {
         let records = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pixel records"),
             size: Self::records_bytes(width, height),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            // COPY_DST: an image rendered on another device is copied in.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let output = device.create_texture(&wgpu::TextureDescriptor {

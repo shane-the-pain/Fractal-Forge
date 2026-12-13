@@ -19,12 +19,13 @@ use ff_core::ir::Func;
 use ff_core::movie::{Keyframe, ZoomPath};
 use ff_core::{BigComplex, Complex};
 use ff_formats::demo::{
-    Camera, Demo, DemoKind, SceneLibrary, Step, Target, Track, MAX_DEMO_CYCLE_SPEED,
+    Camera, Demo, DemoKind, EvolverStep, SceneLibrary, Step, Target, Track, MAX_DEMO_CYCLE_SPEED,
 };
 
 use super::scene::{apply_look, blend_presets, scene_doc};
 use crate::colors::wrap_cycle;
 use crate::document::Document;
+use crate::evolve::{self, Genes};
 use crate::movie::keyframe_of;
 
 /// Which parts of the app a step shows.
@@ -48,6 +49,85 @@ pub struct CycleRun {
     pub start: f32,
 }
 
+/// What a step shows besides one document filling the stage.
+#[derive(Clone, Debug, Default)]
+pub enum Special {
+    /// One document fills the stage.
+    #[default]
+    None,
+    /// Two scenes side by side: `left` stays still, and the plan's document
+    /// (which the step's tracks move) is on the right.
+    Split {
+        /// The left scene.
+        left: Box<Document>,
+        /// Seconds before the step ends that the right side starts sliding
+        /// over to fill the stage.
+        expand: Option<f64>,
+    },
+    /// An evolver grid: generation `g` shows from `g × interval` seconds.
+    Evolver {
+        /// Cells per side.
+        grid: u32,
+        /// Seconds per generation.
+        interval: f64,
+        /// Each generation's cells: its parent first, then variations.
+        generations: Vec<Vec<Document>>,
+        /// The cell picked in each generation, the next one's parent.
+        picks: Vec<usize>,
+    },
+    /// A formula typed in before its image appears.
+    Typewriter {
+        /// The formula's text.
+        text: String,
+        /// Seconds into the step typing starts.
+        start: f64,
+        /// Characters per second.
+        chars_per_second: f64,
+        /// Seconds into the step typing ends and the image appears.
+        done_at: f64,
+    },
+}
+
+/// Seconds at the end of each evolver generation that its pick is shown.
+pub const PICK_SECONDS: f64 = 1.0;
+
+impl Special {
+    /// For an evolver: the generation showing `t` seconds into the step,
+    /// and the cell picked from it once its pick is shown.
+    pub fn evolver_at(&self, t: f64) -> Option<(usize, Option<usize>)> {
+        let Special::Evolver {
+            interval,
+            generations,
+            picks,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let n = generations.len().max(1);
+        let k = (t.max(0.0) / interval.max(1e-3)).floor();
+        let g = (k.min(1e9) as usize).min(n - 1);
+        let end = (g as f64 + 1.0) * interval;
+        let picking = t >= end - PICK_SECONDS.min(interval * 0.5) || k as usize >= n;
+        Some((g, picking.then(|| picks[g])))
+    }
+
+    /// For a typewriter: the characters typed `t` seconds into the step.
+    pub fn typed(&self, t: f64) -> Option<(&str, usize)> {
+        let Special::Typewriter {
+            text,
+            start,
+            chars_per_second,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let n = ((t - start).max(0.0) * chars_per_second).floor();
+        Some((text, (n.min(1e9) as usize).min(text.chars().count())))
+    }
+}
+
 /// One step, worked out ahead.
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -64,6 +144,8 @@ pub struct Plan {
     pub caption_at: Vec<f64>,
     /// What the step shows of the app.
     pub ui: UiState,
+    /// A split screen, an evolver grid or a formula being typed.
+    pub special: Special,
 }
 
 /// Every step of a demo, worked out ahead.
@@ -71,7 +153,18 @@ pub struct Plan {
 pub struct Timeline {
     /// One plan per step.
     pub plans: Vec<Plan>,
+    /// Calmer demos: the show plays at [`CALM_SPEED`] and cuts become
+    /// crossfades of [`CALM_CROSSFADE`] seconds (show time).
+    pub calmer: bool,
 }
+
+/// How fast a calmer show plays: every camera move, palette cycle and
+/// morph at half speed.
+pub const CALM_SPEED: f64 = 0.5;
+
+/// Seconds of show time a calmer show crossfades where it would cut (twice
+/// that on the clock).
+pub const CALM_CROSSFADE: f64 = 1.0;
 
 /// Fastest cycling a demo can ask for, by its sign.
 fn capped(speed: f32, direction: f32) -> f32 {
@@ -100,6 +193,38 @@ impl Timeline {
             }
             if let Some(look) = &step.look {
                 apply_look(&mut doc, look);
+            }
+            let mut special = Special::None;
+            if let (Some(split), true) = (&step.split, showcase) {
+                let scene = |name: &str| -> Result<Document, String> {
+                    let mut d = scene_doc(scenes, name)?;
+                    d.colors.cycle = doc.colors.cycle;
+                    if let Some(look) = &step.look {
+                        apply_look(&mut d, look);
+                    }
+                    Ok(d)
+                };
+                let left = scene(&split.left.name)?;
+                doc = scene(&split.right.name)?;
+                special = Special::Split {
+                    left: Box::new(left),
+                    expand: split.expand,
+                };
+            }
+            if let (Some(e), true) = (&step.evolver, showcase) {
+                special = evolver_plan(e, &doc, demo.seed, plans.len());
+            }
+            if let (Some(tw), true) = (&step.typewriter, showcase) {
+                let text = scenes
+                    .formula_text(&tw.formula.name)
+                    .ok_or_else(|| format!("no formula `{}` to type", tw.formula.name))?;
+                let text = text.trim().to_string();
+                special = Special::Typewriter {
+                    done_at: tw.done_at(&text),
+                    start: tw.start,
+                    chars_per_second: tw.chars_per_second,
+                    text,
+                };
             }
             if let Some(u) = &step.ui {
                 if let Some(p) = u.panels {
@@ -139,6 +264,7 @@ impl Timeline {
                 cycle,
                 caption_at: Vec::new(),
                 ui,
+                special,
             };
             plan.caption_at = step
                 .captions
@@ -153,12 +279,52 @@ impl Timeline {
             doc = plan.doc_at(step, duration);
             plans.push(plan);
         }
-        Ok(Self { plans })
+        Ok(Self {
+            plans,
+            calmer: false,
+        })
     }
 
     /// The document `t` seconds into step `i` of `demo`.
     pub fn doc_at(&self, demo: &Demo, i: usize, t: f64) -> Document {
         self.plans[i].doc_at(&demo.steps[i], t)
+    }
+
+    /// Show seconds per second on the clock (below 1 when calmer).
+    pub fn speed(&self) -> f64 {
+        if self.calmer {
+            CALM_SPEED
+        } else {
+            1.0
+        }
+    }
+
+    /// The whole demo's length in seconds of show time (a Tour's is 0); on
+    /// the clock, divide by [`Timeline::speed`].
+    pub fn total(&self) -> f64 {
+        self.plans.iter().map(|p| p.duration).sum()
+    }
+
+    /// Seconds from the demo's start to step `i`'s start.
+    pub fn start_of(&self, i: usize) -> f64 {
+        self.plans[..i.min(self.plans.len())]
+            .iter()
+            .map(|p| p.duration)
+            .sum()
+    }
+
+    /// The step and the time into it `t` seconds after the demo starts
+    /// (the end of the last step after the end).
+    pub fn locate(&self, t: f64) -> (usize, f64) {
+        let mut left = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let last = self.plans.len().saturating_sub(1);
+        for (i, p) in self.plans.iter().enumerate() {
+            if left < p.duration || i == last {
+                return (i, left.min(p.duration));
+            }
+            left -= p.duration;
+        }
+        (0, 0.0)
     }
 }
 
@@ -170,6 +336,17 @@ impl Plan {
         } else {
             0.0
         };
+        if let Some((g, pick)) = self.special.evolver_at(t) {
+            if let Special::Evolver { generations, .. } = &self.special {
+                let cell = pick.unwrap_or(0).min(generations[g].len() - 1);
+                let mut d = generations[g][cell].clone();
+                if let Some(run) = self.cycle {
+                    d.colors.cycle = run.start + run.speed * t as f32;
+                    wrap_cycle(&mut d.colors, d.palette.len());
+                }
+                return d;
+            }
+        }
         let mut d = self.start.clone();
         if let Some((path, seconds)) = &self.camera {
             let u = if *seconds > 0.0 { t / seconds } else { 1.0 };
@@ -190,7 +367,7 @@ impl Plan {
 
     /// When the camera first reaches magnification `mag` (the step's end if
     /// it never does).
-    fn time_of_mag(&self, mag: f64) -> f64 {
+    pub fn time_of_mag(&self, mag: f64) -> f64 {
         let Some((path, seconds)) = &self.camera else {
             return 0.0;
         };
@@ -203,6 +380,47 @@ impl Plan {
             }
         }
         self.duration
+    }
+}
+
+/// Sets an L-system's order (its first parameter) and fits the view to it.
+pub fn set_order(d: &mut Document, order: f64) {
+    let mut p = d.drawn_params();
+    p[0] = order.round().clamp(0.0, 30.0);
+    d.set_drawn_params(p);
+    d.refit_drawn();
+}
+
+/// Breeds an evolver step's generations from `parent`. Every choice comes
+/// from the demo's seed and the step's place, so it is the same every time.
+fn evolver_plan(e: &EvolverStep, parent: &Document, seed: u64, index: usize) -> Special {
+    let grid = e.grid.clamp(2, 6);
+    let cells = (grid * grid) as usize;
+    let mut rng = seed ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut next = move || {
+        // SplitMix64, as the evolver's own generator.
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut parent = parent.clone();
+    let mut generations = Vec::new();
+    let mut picks = Vec::new();
+    for _ in 0..e.generations.max(1) {
+        let cells = evolve::generation(&parent, cells, Genes::default(), e.strength, next());
+        // A variation, never the parent itself.
+        let pick = 1 + (next() % (cells.len() as u64 - 1)) as usize;
+        parent = cells[pick].clone();
+        generations.push(cells);
+        picks.push(pick);
+    }
+    Special::Evolver {
+        grid,
+        interval: e.interval,
+        generations,
+        picks,
     }
 }
 
@@ -273,10 +491,14 @@ fn apply_track(d: &mut Document, scene: &Document, track: &Track, t: f64, durati
             }
         }
         Target::DrawnOrder => {
-            let order = track
-                .number_at(t, duration, d.drawn_params()[0])
-                .round()
-                .clamp(0.0, 30.0);
+            let scene_order = scene.drawn_params()[0];
+            let order = if track.steps() {
+                track.steps_at(t, scene_order).0
+            } else {
+                track.number_at(t, duration, scene_order)
+            }
+            .round()
+            .clamp(0.0, 30.0);
             let mut p = d.drawn_params();
             p[0] = order;
             d.set_drawn_params(p);

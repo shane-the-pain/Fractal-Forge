@@ -17,7 +17,11 @@ use crate::actions::{self, Action, Menu, ACTIONS};
 use crate::bookmarks::{BookmarkAction, Bookmarks, BOOKMARK_SIZE};
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer, CanvasState};
 use crate::colors::ColorTools;
+use crate::demo::attract::{self, Activity, Attract, Decision};
+use crate::demo::live::LiveStage;
+use crate::demo::notes::{self, NOTES_WIDTH};
 use crate::demo::picker::{DemoPicker, PickerAction};
+use crate::demo::save_movie::ShowcaseMovie;
 use crate::demo::{self, anchors, Command, Exit, Player, Stage, Then};
 use crate::document::Document;
 use crate::evolve::Evolver;
@@ -30,6 +34,7 @@ use crate::preview::{julia_doc, JuliaPreview};
 use crate::saving::{encode_image, save_image_dialog, SaveDialog};
 use crate::scrub::scrub_label;
 use crate::settings::Settings;
+use crate::system;
 use crate::theme;
 
 /// The demo player's view of the app (see [`demo::Host`]): the fields a
@@ -199,7 +204,20 @@ pub struct ForgeApp {
     /// The demo playing, if any, and where it came from.
     player: Option<Player>,
     player_source: Option<demo::Source>,
+    /// A Showcase's stage, rendered in place of the canvas while it plays.
+    live: Option<LiveStage>,
+    /// Close the window once the demo started with the app ends (timing
+    /// runs: `--quit-after-demo`).
+    quit_after_demo: bool,
+    /// Attract mode: the Showcase plays when the app is idle.
+    attract: Attract,
+    /// Until when attract mode explains itself (the first time it plays).
+    attract_caption: Option<Instant>,
+    /// The system asks for less motion (macOS Reduce motion), read at start.
+    reduce_motion: bool,
     demo_picker: DemoPicker,
+    /// Save as movie for a Showcase (from its card in the picker).
+    showcase_movie: ShowcaseMovie,
     /// What the app did since the Tour last looked (`until` events).
     demo_events: Vec<demo::Event>,
     /// Where settings are saved (none in tests).
@@ -211,11 +229,24 @@ pub struct ForgeApp {
     /// test does the GPU's part).
     #[cfg(test)]
     test_gpu: bool,
+    /// Tests: what the battery check says, instead of asking the system.
+    #[cfg(test)]
+    test_on_battery: Option<Option<bool>>,
 }
 
 /// The bundled Tour's id.
 const TOUR: &str = "tour";
 
+/// The bundled Showcase's id.
+const SHOWCASE: &str = "showcase";
+
+/// Seconds the Notes panel takes to slide in or out.
+const NOTES_SLIDE: f32 = 0.25;
+
+#[cfg(test)]
+mod harness;
+#[cfg(test)]
+mod showcase_tests;
 #[cfg(test)]
 mod tour_tests;
 
@@ -228,16 +259,33 @@ impl std::fmt::Debug for ForgeApp {
     }
 }
 
+/// What the app does as it starts (the command line).
+#[derive(Debug, Default)]
+pub struct Launch {
+    /// A file to open.
+    pub file: Option<PathBuf>,
+    /// The entry in that file to show.
+    pub entry: Option<String>,
+    /// A demo to play (a bundled demo's id or a `.ffdemo` file) and the
+    /// step to start at.
+    pub demo: Option<(String, usize)>,
+    /// Close the window when that demo ends: a Showcase at its end card,
+    /// a Tour when it is left (timing runs in CI).
+    pub quit_after_demo: bool,
+    /// Show the Notes panel beside that demo, as N does.
+    pub notes: bool,
+}
+
 impl ForgeApp {
-    /// Builds the app on eframe's wgpu device, opening `file` (and its entry
-    /// `entry`) if given, and playing `demo` (a bundled demo's id or a
-    /// `.ffdemo` file) from the given step if given.
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        file: Option<PathBuf>,
-        entry: Option<String>,
-        demo: Option<(String, usize)>,
-    ) -> Self {
+    /// Builds the app on eframe's wgpu device and does what `launch` asks.
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
+        let Launch {
+            file,
+            entry,
+            demo,
+            quit_after_demo,
+            notes,
+        } = launch;
         theme::install(&cc.egui_ctx);
         // Cmd/Ctrl +/- zoom the fractal, not the interface.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -283,6 +331,7 @@ impl ForgeApp {
             Bookmarks::load(),
             (renderer, preview, gpu_error),
         );
+        app.reduce_motion = system::reduce_motion();
         if let Some(file) = file {
             match entry {
                 Some(entry) => app
@@ -292,7 +341,11 @@ impl ForgeApp {
             }
         }
         if let Some((arg, step)) = demo {
+            if notes {
+                app.settings.demo_notes = true;
+            }
             app.start_demo_at(demo::Source::from_arg(&arg), step);
+            app.quit_after_demo = quit_after_demo;
         }
         app
     }
@@ -338,13 +391,21 @@ impl ForgeApp {
             stats: FrameStats::default(),
             player: None,
             player_source: None,
+            live: None,
+            quit_after_demo: false,
+            attract: Attract::default(),
+            attract_caption: None,
+            reduce_motion: false,
             demo_picker: DemoPicker::default(),
+            showcase_movie: ShowcaseMovie::default(),
             demo_events: Vec::new(),
             settings_path,
             #[cfg(test)]
             test_clock: None,
             #[cfg(test)]
             test_gpu: false,
+            #[cfg(test)]
+            test_on_battery: None,
         }
     }
 
@@ -388,12 +449,25 @@ impl ForgeApp {
             })
         });
         match started {
-            Ok(player) => {
+            Ok(mut player) => {
+                player.set_calmer(self.settings.calmer(self.reduce_motion));
                 self.demo_picker.open = false;
                 self.show_keyboard = false;
                 self.show_settings = false;
                 self.type_picker = None;
                 self.welcome = false;
+                if player.is_showcase() {
+                    self.live = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| LiveStage::new(r.render_state()));
+                    if self.live.is_some() {
+                        // The clock waits at the start until the stage has
+                        // warmed up; from then on the stage sets the limit
+                        // every frame.
+                        player.set_limit(Some(0.0));
+                    }
+                }
                 self.player = Some(player);
                 self.player_source = Some(source);
                 self.demo_events.clear();
@@ -415,6 +489,11 @@ impl ForgeApp {
         };
         let tour = self.player_source.take() == Some(demo::Source::Bundled(TOUR));
         let resume = player.resume_step();
+        if let Some(mut live) = self.live.take() {
+            if let Some(r) = &self.renderer {
+                live.release(r.render_state());
+            }
+        }
         player.finish(&mut host!(self), exit);
         self.demo_events.clear();
         // Help offers to resume a Tour left part way.
@@ -468,6 +547,192 @@ impl ForgeApp {
                 self.end_demo(exit, then);
             }
         }
+    }
+
+    /// Whether the demo playing can show the Notes panel: a Showcase on
+    /// the live stage with notes in it (attract mode shows none).
+    fn notes_offered(&self) -> bool {
+        !self.attract.playing()
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.is_showcase() && p.has_notes())
+    }
+
+    /// Whether a job is running that attract mode must not interrupt.
+    fn busy(&self) -> bool {
+        let rendering = self.renderer.as_ref().is_some_and(|r| {
+            r.progress.is_some() || r.deep_status.as_ref().is_some_and(|d| !d.finished)
+        });
+        rendering
+            || self.export.busy()
+            || self.movie.busy()
+            || self.showcase_movie.busy()
+            || self.colors.cycling.playing
+            || self.pending_bookmark.is_some()
+    }
+
+    /// Whether a window or question is open over the canvas.
+    fn dialog_open(&self) -> bool {
+        self.show_settings
+            || self.show_keyboard
+            || self.type_picker.is_some()
+            || self.demo_picker.open
+            || self.welcome
+            || self.save.is_open()
+            || self.export.open
+            || self.movie.open
+            || self.showcase_movie.open
+            || self.evolver.open
+            || self.colors.editor_open
+    }
+
+    /// Attract mode's part of a frame: starts the Showcase when the app has
+    /// been idle long enough, and ends it on any input (`input`, seen
+    /// before the Showcase swallowed it).
+    fn attract_frame(&mut self, ctx: &egui::Context, input: bool) {
+        if !self.has_gpu() {
+            return;
+        }
+        let (minimized, occluded) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.minimized.unwrap_or(false), v.occluded.unwrap_or(false))
+        });
+        let activity = Activity {
+            input,
+            busy: self.busy(),
+            dialog: self.dialog_open(),
+            visible: !minimized && !occluded,
+            demo: self.player.is_some(),
+        };
+        let now = self.now();
+        #[cfg(test)]
+        let test_battery = self.test_on_battery;
+        let mut on_battery = || {
+            #[cfg(test)]
+            if let Some(b) = test_battery {
+                return b;
+            }
+            system::on_battery()
+        };
+        match self
+            .attract
+            .update(now, activity, &self.settings, &mut on_battery)
+        {
+            Decision::Start => self.start_attract(),
+            Decision::Stop => {
+                self.attract_caption = None;
+                self.end_demo(Exit::Restore, Then::Nothing);
+            }
+            Decision::Wait => {}
+        }
+        if let Some(wake) = self.attract.wake_in(now, &self.settings) {
+            ctx.request_repaint_after(wake);
+        }
+    }
+
+    /// Plays the Showcase round and round for attract mode.
+    fn start_attract(&mut self) {
+        let explain = !self.settings.attract_explained;
+        if explain {
+            // Before the demo's snapshot, so it is kept.
+            self.settings.attract_explained = true;
+            self.save_settings();
+        }
+        self.start_demo(demo::Source::Bundled(SHOWCASE));
+        if let Some(player) = self.player.as_mut() {
+            player.set_looping(true);
+            if explain {
+                self.attract_caption =
+                    Some(self.now() + std::time::Duration::from_secs_f64(attract::EXPLAIN_SECONDS));
+            }
+        }
+    }
+
+    /// The first attract mode's explanation, at the top of the stage.
+    fn attract_caption_ui(&mut self, ctx: &egui::Context) {
+        let Some(until) = self.attract_caption else {
+            return;
+        };
+        let left = until.saturating_duration_since(self.now()).as_secs_f64();
+        if left <= 0.0 || !self.attract.playing() {
+            self.attract_caption = None;
+            return;
+        }
+        let alpha = (left / 0.5).min(1.0) as f32;
+        let canvas = self.canvas.rect.unwrap_or(ctx.content_rect());
+        egui::Area::new(egui::Id::unique("ff-attract-caption"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(egui::pos2(canvas.center().x, canvas.top() + 16.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
+                egui::Frame::new()
+                    .fill(egui::Color32::from_black_alpha(170))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(attract::EXPLANATION)
+                                .color(egui::Color32::from_gray(230))
+                                .size(14.0),
+                        );
+                    });
+            });
+    }
+
+    /// The Notes panel beside a Showcase's stage, sliding in and out (the
+    /// stage shrinks beside it rather than being covered).
+    fn notes_panel(&mut self, ui: &mut egui::Ui, stage: bool) {
+        let on = stage && self.settings.demo_notes && self.notes_offered();
+        let open = ui.ctx().animate_bool_with_time(
+            egui::Id::unique("ff-demo-notes-open"),
+            on,
+            NOTES_SLIDE,
+        );
+        let Some(player) = &self.player else {
+            return;
+        };
+        if open <= 0.0 || !stage {
+            return;
+        }
+        let values = match &self.live {
+            Some(live) => live.values(self.stats.ui_ms),
+            None => self.live_values(),
+        };
+        if ui.ctx().content_rect().width() < notes::NARROW_WINDOW {
+            // Over the stage (what the bars leave), see-through, at its
+            // right edge.
+            let stage = ui.available_rect_before_wrap();
+            let width = (open * NOTES_WIDTH).min(stage.width());
+            let size = egui::vec2(NOTES_WIDTH - 36.0, stage.height() - 32.0);
+            egui::Area::new(egui::Id::unique("ff-demo-notes-over"))
+                .fixed_pos(egui::pos2(stage.right() - width, stage.top()))
+                .order(egui::Order::Middle)
+                .show(ui.ctx(), |ui| {
+                    ui.set_clip_rect(stage);
+                    let r = notes::overlay_frame().show(ui, |ui| {
+                        ui.set_min_size(size);
+                        ui.set_max_size(size);
+                        notes::contents(ui, player, &values);
+                    });
+                    anchors::record(ui.ctx(), "demo:notes", r.response.rect);
+                });
+            return;
+        }
+        egui::Panel::right("demo-notes")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(open * NOTES_WIDTH)
+            .frame(notes::frame())
+            .show(ui, |ui| {
+                // Laid out at full width as it slides, so the text does
+                // not reflow.
+                ui.set_min_width(NOTES_WIDTH - 36.0);
+                notes::contents(ui, player, &values);
+                anchors::record(ui.ctx(), "demo:notes", ui.max_rect());
+            });
     }
 
     /// The values demo text can show, as they are now.
@@ -795,6 +1060,7 @@ impl ForgeApp {
     fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut chosen = None;
         let mut tour = false;
+        let mut showcase = false;
         egui::MenuBar::new().ui(ui, |ui| {
             for menu in Menu::ALL {
                 let shown = ui.menu_button(menu.title(), |ui| {
@@ -838,6 +1104,16 @@ impl ForgeApp {
                             ui.close();
                             tour = true;
                         }
+                        if ui
+                            .button("Play the showcase")
+                            .on_hover_text(
+                                "A hands-free show of what the engine can do, about 3 minutes",
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            showcase = true;
+                        }
                     }
                 });
                 anchors::record(
@@ -849,6 +1125,9 @@ impl ForgeApp {
         });
         if tour {
             self.take_tour();
+        }
+        if showcase {
+            self.start_demo(demo::Source::Bundled(SHOWCASE));
         }
         chosen
     }
@@ -943,6 +1222,10 @@ impl ForgeApp {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mono = |s: String| RichText::new(s).monospace();
         let ctx = ui.ctx().clone();
+        if let (Some(live), Some(r)) = (&self.live, &self.renderer) {
+            showcase_status_bar(ui, live, r, &self.stats);
+            return;
+        }
         ui.horizontal_centered(|ui| {
             let r = match self.canvas.cursor {
                 Some(c) => ui.label(mono(format!("x {:+.10}  y {:+.10}", c.re, c.im))),
@@ -1119,9 +1402,66 @@ impl ForgeApp {
                         });
                         ui.end_row();
                         ui.label("Demos");
-                        changed |= ui
-                            .checkbox(&mut self.settings.offer_tour, "Offer the tour on first run")
-                            .changed();
+                        ui.vertical(|ui| {
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.offer_tour,
+                                    "Offer the tour on first run",
+                                )
+                                .changed();
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.attract,
+                                        "Play the showcase when idle for",
+                                    )
+                                    .on_hover_text(
+                                        "Attract mode: after this long with no input, no job \
+                                         running and no window open, the showcase plays until \
+                                         you touch the mouse or keyboard. Not on battery power.",
+                                    )
+                                    .changed();
+                                let mut minutes = self.settings.attract_minutes.clamp(1, 60);
+                                if ui
+                                    .add_enabled(
+                                        self.settings.attract,
+                                        egui::DragValue::new(&mut minutes)
+                                            .range(1..=60)
+                                            .suffix(" min"),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.attract_minutes = minutes;
+                                    changed = true;
+                                }
+                            });
+                            let mut calmer = self.settings.calmer(self.reduce_motion);
+                            if ui
+                                .checkbox(&mut calmer, "Calmer demos")
+                                .on_hover_text(
+                                    "The showcase at half speed: slower camera moves and color \
+                                     cycling, and crossfades instead of cuts. On by default when \
+                                     the system's Reduce motion is on.",
+                                )
+                                .changed()
+                            {
+                                self.settings.calmer_demos = Some(calmer);
+                                changed = true;
+                            }
+                            if self.settings.calmer_demos.is_none() && self.reduce_motion {
+                                ui.label(
+                                    RichText::new("On because Reduce motion is on")
+                                        .weak()
+                                        .small(),
+                                );
+                            }
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.demo_notes,
+                                    "Notes beside the showcase (N)",
+                                )
+                                .changed();
+                        });
                         ui.end_row();
                         ui.label("Undo history");
                         let mut len = self.settings.history_len();
@@ -1408,10 +1748,14 @@ impl ForgeApp {
             });
         }
         let dt = ui.input(|i| i.stable_dt);
+        let input = ctx.input(user_input);
         if let Some(player) = self.player.as_mut().filter(|p| p.is_showcase()) {
             // A Showcase owns the keys: nothing reaches the app underneath.
+            // In attract mode any input only ends the show (below).
             let commands = player.showcase_keys(&ctx);
-            self.demo_commands(commands);
+            if !self.attract.playing() {
+                self.demo_commands(commands);
+            }
         } else {
             // Esc closes the keyboard sheet or the settings window before
             // it does anything else.
@@ -1476,6 +1820,7 @@ impl ForgeApp {
                 .exact_size(26.0)
                 .show(ui, |ui| self.status_bar(ui));
         }
+        self.notes_panel(ui, stage);
         // While a Showcase plays, the menus and toolbar are only a picture.
         if let Some(a) = chosen.filter(|_| !showcase) {
             self.run(a);
@@ -1510,11 +1855,29 @@ impl ForgeApp {
             self.keyboard_window(&ctx);
             self.settings_window(&ctx);
             self.type_window(&ctx);
-            match self.demo_picker.ui(&ctx) {
+            let notes = self.settings.demo_notes;
+            let gpu = self.renderer.as_ref().map(CanvasRenderer::render_state);
+            match self
+                .demo_picker
+                .ui(&ctx, &mut self.settings.demo_notes, gpu)
+            {
                 PickerAction::None => {}
                 PickerAction::Start(source) => self.start_demo(source),
                 PickerAction::OpenFile => self.open_demo_dialog(),
+                PickerAction::SaveMovie(source, title, seconds) => {
+                    self.showcase_movie.show(source, &title, seconds);
+                }
             }
+            if self.settings.demo_notes != notes {
+                self.save_settings();
+            }
+            let calmer = self.settings.calmer(self.reduce_motion);
+            self.showcase_movie.ui(
+                &ctx,
+                self.renderer.as_ref().map(CanvasRenderer::render_state),
+                &mut self.settings,
+                calmer,
+            );
         }
 
         let mut library_action = LibraryAction::None;
@@ -1522,13 +1885,22 @@ impl ForgeApp {
         let mut history_pick = None;
         if stage {
             egui::CentralPanel::no_frame().show(ui, |ui| {
-                self.canvas = canvas_ui(
-                    ui,
-                    &mut self.doc,
-                    self.renderer.as_mut(),
-                    self.gpu_error.as_deref(),
-                    &mut self.view,
-                );
+                let live = match (self.live.as_mut(), &self.renderer, self.player.as_mut()) {
+                    (Some(live), Some(r), Some(player)) => Some((live, r, player)),
+                    _ => None,
+                };
+                self.canvas = match live {
+                    Some((live, r, player)) => {
+                        live_stage_ui(ui, live, r, player, self.view.quality.scale())
+                    }
+                    None => canvas_ui(
+                        ui,
+                        &mut self.doc,
+                        self.renderer.as_mut(),
+                        self.gpu_error.as_deref(),
+                        &mut self.view,
+                    ),
+                };
             });
         } else {
             let bookmark_hits: Vec<(String, PathBuf)> = if self.library.search.trim().is_empty() {
@@ -1589,11 +1961,25 @@ impl ForgeApp {
             player.observe(&events, &host);
         }
         if self.player.is_some() {
-            let stage = Stage {
-                canvas: self.canvas.rect,
-                canvas_px: self.view.size,
-                doc: &self.doc,
-                values: self.live_values(),
+            let stage = match self.live.as_ref().filter(|_| stage) {
+                Some(live) => Stage {
+                    canvas: self.canvas.rect,
+                    canvas_px: live.size().0,
+                    doc: &self.doc,
+                    values: live.values(self.stats.ui_ms),
+                    picture: Some(live.picture()),
+                    quality: live.size().1,
+                    notes: self.notes_offered().then_some(self.settings.demo_notes),
+                },
+                None => Stage {
+                    canvas: self.canvas.rect,
+                    canvas_px: self.view.size,
+                    doc: &self.doc,
+                    values: self.live_values(),
+                    picture: None,
+                    quality: 1.0,
+                    notes: self.notes_offered().then_some(self.settings.demo_notes),
+                },
             };
             let mut commands = Vec::new();
             if let Some(player) = self.player.as_mut() {
@@ -1602,10 +1988,125 @@ impl ForgeApp {
                     commands.extend(player.tour_keys(&ctx));
                 }
             }
+            if self.attract.playing() {
+                commands.clear();
+            }
             self.demo_commands(commands);
         }
+        self.attract_caption_ui(&ctx);
+        self.attract_frame(&ctx, input);
         self.housekeeping(&ctx);
+        if self.quit_after_demo && self.player.as_ref().is_none_or(Player::is_finished) {
+            self.quit_after_demo = false;
+            if let Some(live) = self.live.as_mut() {
+                live.flush_log();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.stats.record(frame_start.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// Whether this frame has mouse, keyboard or trackpad input.
+fn user_input(i: &egui::InputState) -> bool {
+    i.pointer.delta() != egui::Vec2::ZERO
+        || i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key { .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::PointerMoved(_)
+                    | egui::Event::MouseMoved(_)
+                    | egui::Event::PointerButton { .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Zoom(_)
+                    | egui::Event::Touch { .. }
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+            )
+        })
+}
+
+/// The status bar while a Showcase plays: what the stage shows and what it
+/// took (nothing to click; the show owns the window).
+fn showcase_status_bar(
+    ui: &mut egui::Ui,
+    live: &LiveStage,
+    renderer: &CanvasRenderer,
+    stats: &FrameStats,
+) {
+    let mono = |s: String| RichText::new(s).monospace();
+    let ctx = ui.ctx().clone();
+    let v = live.values(stats.ui_ms);
+    ui.horizontal_centered(|ui| {
+        let r = ui.label(mono(format!(
+            "mag 10^{}",
+            demo::rich::mag_exponent(v.mag.max(f64::MIN_POSITIVE))
+        )));
+        anchors::record(&ctx, "status:mag", r.rect);
+        ui.separator();
+        let r = ui.label(mono(format!("iter {}", v.iterations)));
+        anchors::record(&ctx, "status:iterations", r.rect);
+        ui.separator();
+        let r = ui.label(mono(v.precision.clone()));
+        anchors::record(&ctx, "status:precision", r.rect);
+        ui.separator();
+        let r = ui.label(mono(format!(
+            "stage {:.1} ms · frame {:.1} ms",
+            live.stage_ms,
+            stats.ui_ms.max(0.0)
+        )));
+        anchors::record(&ctx, "status:render", r.rect);
+        ui.separator();
+        let ([w, h], quality) = live.size();
+        let shown = |v: u32| (v as f32 * quality).round() as u32;
+        ui.label(mono(format!("{}×{}", shown(w), shown(h))));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(mono(format!("GPU: {}", renderer.adapter_summary())));
+        });
+    });
+}
+
+/// A Showcase's stage in place of the canvas: the live stage's image,
+/// filling the space (input only brings up the control bar).
+fn live_stage_ui(
+    ui: &mut egui::Ui,
+    live: &mut LiveStage,
+    renderer: &CanvasRenderer,
+    player: &mut Player,
+    quality: f32,
+) -> CanvasInfo {
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, egui::Sense::click_and_drag());
+    let ppp = ui.ctx().pixels_per_point();
+    let px = [
+        (rect.width() * ppp).round().max(1.0) as u32,
+        (rect.height() * ppp).round().max(1.0) as u32,
+    ];
+    let painter = ui.painter_at(rect);
+    match live.frame(renderer.render_state(), player, px, quality) {
+        Some(id) => {
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(id, rect, uv, egui::Color32::WHITE);
+        }
+        None => {
+            painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+        }
+    }
+    if let Some(e) = &live.error {
+        painter.text(
+            rect.left_bottom() + egui::vec2(12.0, -12.0),
+            egui::Align2::LEFT_BOTTOM,
+            e,
+            egui::FontId::proportional(13.0),
+            theme::colors::ACCENT2,
+        );
+    }
+    anchors::record(ui.ctx(), "canvas", rect);
+    CanvasInfo {
+        rect: Some(rect),
+        ..CanvasInfo::default()
     }
 }
 

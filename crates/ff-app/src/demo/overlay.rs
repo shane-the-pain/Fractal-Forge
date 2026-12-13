@@ -10,7 +10,9 @@ use eframe::egui::{
 use ff_core::Complex;
 use ff_formats::demo::{parse_text, Readout, TransitionKind};
 
+use super::picture::Picture;
 use super::rich::{self, LiveValues, Style};
+use super::stage::{layer_size, positioned};
 use super::{anchors, button_label, Command, Exit, Player, State};
 use crate::document::Document;
 use crate::navigate::{to_pixel, LocalFrame};
@@ -26,6 +28,22 @@ pub struct Stage<'a> {
     pub doc: &'a Document,
     /// Live values for the text.
     pub values: LiveValues,
+    /// A Showcase's picture this frame.
+    pub picture: Option<&'a Picture>,
+    /// The fraction of full resolution the stage renders at.
+    pub quality: f32,
+    /// Whether the Notes panel shows (`None`: the demo has no notes, or
+    /// they cannot show now).
+    pub notes: Option<bool>,
+}
+
+impl std::fmt::Debug for Stage<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stage")
+            .field("canvas", &self.canvas)
+            .field("canvas_px", &self.canvas_px)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Width of a coach mark's text.
@@ -48,11 +66,16 @@ pub fn draw(
     if player.is_showcase() {
         catch_clicks(ctx, screen, &mut out);
     }
-    fade(player, ctx, canvas);
+    if !player.is_showcase() {
+        // A Showcase's fades are part of its stage image.
+        fade(player, ctx, canvas);
+    }
     let finished = player.state == State::Finished;
     if !finished {
         mark(player, ctx, stage);
         if player.is_showcase() {
+            picture_marks(player, ctx, stage);
+            typewriter(ctx, stage, canvas);
             readouts(player, ctx, canvas, values);
             captions(player, ctx, canvas, values);
         } else {
@@ -65,7 +88,7 @@ pub fn draw(
         if player.state == State::Finished {
             end_card(player, ctx, canvas, &mut out);
         } else if player.controls_visible() {
-            control_bar(player, ctx, canvas, &mut out);
+            control_bar(player, ctx, canvas, stage.notes, &mut out);
         }
         // Keep the clock running for fades and the bar's timeout.
         ctx.request_repaint();
@@ -74,6 +97,105 @@ pub fn draw(
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
     out
+}
+
+/// Draws a Showcase frame's overlays without controls, for a saved movie
+/// or `ff-cli`: the same pieces [`draw`] shows over the stage.
+pub fn draw_offline(player: &Player, ctx: &egui::Context, stage: &Stage, values: &LiveValues) {
+    let canvas = stage.canvas.unwrap_or(ctx.content_rect());
+    if player.state == State::Finished {
+        end_card(player, ctx, canvas, &mut Vec::new());
+        return;
+    }
+    picture_marks(player, ctx, stage);
+    typewriter(ctx, stage, canvas);
+    readouts(player, ctx, canvas, values);
+    captions(player, ctx, canvas, values);
+}
+
+/// Where point `z` of the plane is on layer `index` of the picture.
+fn layer_point(stage: &Stage, index: usize, z: Complex) -> Option<Pos2> {
+    let canvas = stage.canvas?;
+    let layer = stage.picture?.layers.get(index)?;
+    let px = layer_size(layer, stage.canvas_px, stage.quality);
+    let doc = positioned(&layer.doc, layer.center_at, px);
+    let map = LocalFrame::new(px, doc.view.mag, doc.frame_terms).map();
+    let (x, y) = to_pixel(&map, z - doc.view.center)?;
+    let [x0, y0, x1, y1] = layer.rect;
+    let rect = Rect::from_min_max(
+        canvas.lerp_inside(Vec2::new(x0, y0)),
+        canvas.lerp_inside(Vec2::new(x1, y1)),
+    );
+    let p = Pos2::new(
+        rect.min.x + (x / f64::from(px[0])) as f32 * rect.width(),
+        rect.min.y + (y / f64::from(px[1])) as f32 * rect.height(),
+    );
+    rect.contains(p).then_some(p)
+}
+
+/// The split screen's glowing point and the evolver's picked cell.
+fn picture_marks(player: &Player, ctx: &egui::Context, stage: &Stage) {
+    let (Some(pic), Some(canvas)) = (stage.picture, stage.canvas) else {
+        return;
+    };
+    let painter = ctx.layer_painter(layer("picture"));
+    if let Some((index, z)) = pic.glow {
+        if let Some(p) = layer_point(stage, index, z) {
+            let pulse = 0.5 + 0.5 * (player.clock * 4.0).sin() as f32;
+            for (r, a) in [(16.0, 40u8), (10.0, 90), (6.0, 170)] {
+                painter.circle_filled(
+                    p,
+                    r + 3.0 * pulse,
+                    Color32::from_rgba_unmultiplied(255, 230, 150, a),
+                );
+            }
+            painter.circle_filled(p, 3.0, Color32::WHITE);
+        }
+    }
+    if let Some([x0, y0, x1, y1]) = pic.highlight {
+        let rect = Rect::from_min_max(
+            canvas.lerp_inside(Vec2::new(x0, y0)),
+            canvas.lerp_inside(Vec2::new(x1, y1)),
+        );
+        painter.rect_stroke(
+            rect.expand(3.0),
+            6.0,
+            Stroke::new(4.0, theme::colors::ACCENT),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+/// The formula being typed, in a code panel on the left.
+fn typewriter(ctx: &egui::Context, stage: &Stage, canvas: Rect) {
+    let Some((text, typed)) = stage.picture.and_then(|p| p.typed.as_ref()) else {
+        return;
+    };
+    let shown: String = text.chars().take(*typed).collect();
+    let done = *typed >= text.chars().count();
+    let painter = ctx.layer_painter(layer("typewriter"));
+    let font = FontId::monospace((canvas.height() / 34.0).clamp(12.0, 28.0));
+    let mut body = shown;
+    if !done {
+        body.push('▌');
+    } else if let Some(doc) = stage.picture.and_then(Picture::main_doc) {
+        if text.contains("fn1") {
+            body.push_str(&format!("\n\nfn1 = {}", doc.params.fns[0].name()));
+        }
+    }
+    let galley = painter.layout(
+        body,
+        font,
+        Color32::from_rgb(220, 235, 255),
+        canvas.width() * 0.4,
+    );
+    let pos = Pos2::new(
+        canvas.left() + canvas.width() * 0.05,
+        canvas.center().y - galley.size().y / 2.0,
+    );
+    let bg = Rect::from_min_size(pos, galley.size()).expand(18.0);
+    painter.rect_filled(bg, 12.0, Color32::from_black_alpha(185));
+    painter.galley(pos, galley, Color32::WHITE);
 }
 
 /// In a Showcase the window is a stage: a click anywhere shows the control
@@ -519,9 +641,16 @@ fn clock_text(seconds: f64) -> String {
 
 /// The Showcase's control bar: scenes, pause, previous and next, Explore
 /// from here, Exit, and a time bar.
-fn control_bar(player: &Player, ctx: &egui::Context, canvas: Rect, out: &mut Vec<Command>) {
-    let total = player.demo.seconds().max(1e-6);
-    let elapsed = player.elapsed();
+fn control_bar(
+    player: &Player,
+    ctx: &egui::Context,
+    canvas: Rect,
+    notes: Option<bool>,
+    out: &mut Vec<Command>,
+) {
+    let total = player.clock_total().max(1e-6);
+    let elapsed = player.clock_elapsed();
+    let speed = player.timeline().speed();
     egui::Area::new(Id::unique("ff-demo-controls"))
         .order(Order::Foreground)
         .pivot(Align2::CENTER_BOTTOM)
@@ -581,6 +710,15 @@ fn control_bar(player: &Player, ctx: &egui::Context, canvas: Rect, out: &mut Vec
                             .monospace(),
                         );
                         ui.add_space(8.0);
+                        if let Some(on) = notes {
+                            let button = ui
+                                .selectable_label(on, "Notes")
+                                .on_hover_text("What's happening, beside the show (N)");
+                            anchors::record(ui.ctx(), "demo:notes-button", button.rect);
+                            if button.clicked() {
+                                out.push(Command::ToggleNotes);
+                            }
+                        }
                         if ui
                             .button("Explore from here")
                             .on_hover_text("Keep this image and explore it yourself (E)")
@@ -611,7 +749,7 @@ fn control_bar(player: &Player, ctx: &egui::Context, canvas: Rect, out: &mut Vec
                     painter.rect_filled(done, 1.5, theme::colors::ACCENT);
                     for i in 1..player.demo.steps.len() {
                         let x = track.min.x
-                            + track.width() * (player.demo.step_start(i) / total) as f32;
+                            + track.width() * (player.demo.step_start(i) / speed / total) as f32;
                         painter.line_segment(
                             [
                                 Pos2::new(x, track.min.y - 1.0),
@@ -647,6 +785,11 @@ fn end_card(player: &Player, ctx: &egui::Context, canvas: Rect, out: &mut Vec<Co
                                 .clicked()
                             {
                                 out.push(Command::Leave(Exit::Keep));
+                            }
+                            if player.demo.kind != ff_formats::demo::DemoKind::Tour
+                                && ui.button("Take the tour").clicked()
+                            {
+                                out.push(Command::Button("demo:tour".into()));
                             }
                             if ui
                                 .button("Replay")

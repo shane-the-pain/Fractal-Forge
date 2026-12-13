@@ -16,8 +16,8 @@ use ff_color::{ColorFrame, ColorPass};
 use ff_core::{FeComplex, PrecisionMode};
 use ff_formats::{image_out, png_meta};
 use ff_render::{
-    read_output_rgba, Band, BatchSizer, FormulaParams, FormulaPass, GeometryPass, PerturbParams,
-    PerturbPass, RenderTarget, Scene,
+    read_output_rgba, Band, BatchSizer, FormulaParams, FormulaPass, GeometryJob, GeometryPass,
+    PerturbParams, PerturbPass, RenderTarget, Scene,
 };
 
 use crate::document::Document;
@@ -120,6 +120,35 @@ pub fn export_image(
         (rows_done, cancel),
         STRIP_PIXELS,
     )
+}
+
+/// `doc` rendered whole at `size` (small images: thumbnails, tests), as
+/// 8-bit sRGB RGBA rows.
+pub fn render_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    doc: &Document,
+    size: [u32; 2],
+) -> Result<Vec<u8>, String> {
+    let mut renderer = Renderer::new(device, queue, &doc.palette);
+    let mut out = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+    renderer.render(
+        device,
+        queue,
+        doc,
+        size,
+        (&AtomicU32::new(0), &AtomicBool::new(false)),
+        u64::MAX,
+        &mut |strip: &[[f32; 4]]| {
+            out.extend(
+                strip
+                    .iter()
+                    .flat_map(|p| p.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)),
+            );
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 /// [`export_image`] with strips of at most `strip_pixels` pixels.
@@ -226,17 +255,122 @@ pub struct Renderer {
     palette: ff_color::Palette,
     geometry: Option<GeometryPass>,
     sizer: BatchSizer,
+    /// The image being made, which [`Renderer::swap_image`] trades for
+    /// another so one set of passes serves several images.
+    image: ImageState,
+    /// Iterate passes (and drawings started) so far.
+    passes: u64,
+}
+
+/// An image on the GPU and how it was made: what a [`Renderer`] needs to
+/// recolor it or draw more of it later.
+#[derive(Default)]
+pub struct ImageState {
     /// The render target and its size in pixels.
     target: Option<([u32; 2], RenderTarget)>,
     /// The image size whose records the target holds whole, after an image
     /// rendered in one piece.
     whole: Option<[u32; 2]>,
+    /// A drawing filled part way for the demo stage, to go on with.
+    drawing: Option<Drawing>,
+}
+
+impl std::fmt::Debug for ImageState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageState")
+            .field("size", &self.target.as_ref().map(|(s, _)| *s))
+            .field("whole", &self.whole)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImageState {
+    /// The image, once one was rendered.
+    pub fn output(&self) -> Option<&RenderTarget> {
+        self.target.as_ref().map(|(_, t)| t)
+    }
+
+    /// The size of a whole image it holds (rendered in one piece).
+    pub fn whole(&self) -> Option<[u32; 2]> {
+        self.whole
+    }
+
+    /// Copies a whole image's records to the CPU (blocking), to move the
+    /// image to another device. `None` for a drawing (it keeps its points
+    /// on the GPU) or an image that is not whole.
+    pub fn to_records(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<ImageRecords> {
+        let size = self.whole?;
+        let (s, target) = self.target.as_ref()?;
+        if *s != size || self.drawing.is_some() {
+            return None;
+        }
+        let records = ff_render::read_records(device, queue, target, size[0], size[1]);
+        Some(ImageRecords { size, records })
+    }
+
+    /// The image `records` holds, on `device`, ready to recolor (its colors
+    /// are not drawn until then).
+    pub fn from_records(device: &wgpu::Device, queue: &wgpu::Queue, image: &ImageRecords) -> Self {
+        let [w, h] = image.size;
+        let target = RenderTarget::new(device, w, h);
+        ff_render::write_records(queue, &target, &image.records);
+        Self {
+            target: Some((image.size, target)),
+            whole: Some(image.size),
+            drawing: None,
+        }
+    }
+}
+
+/// A whole image's records on the CPU, on the way from one device to
+/// another (see [`ImageState::to_records`]).
+pub struct ImageRecords {
+    size: [u32; 2],
+    records: Vec<ff_core::PixelRecord>,
+}
+
+impl std::fmt::Debug for ImageRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageRecords")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An L-system, IFS or attractor being drawn on a fixed schedule.
+struct Drawing {
+    /// The document it draws, colors aside.
+    key: Document,
+    size: [u32; 2],
+    job: GeometryJob,
+    /// Units per batch.
+    units: u64,
+    /// How far it was before its last batch.
+    before_last: f32,
+}
+
+/// Batches a demo stage's drawing is split into, the same every time, so a
+/// fill gives the same image whether it is drawn at once or frame by frame.
+const STAGE_BATCHES: u64 = 48;
+
+/// `doc` without its colors: two documents with the same key make the same
+/// image apart from coloring.
+pub fn image_key(doc: &Document) -> Document {
+    let mut d = doc.clone();
+    let blank = Document::default();
+    d.colors = blank.colors;
+    d.palette = blank.palette;
+    d.palette_name = blank.palette_name;
+    d.gradient = blank.gradient;
+    d.palette_map = blank.palette_map;
+    d.origin = None;
+    d
 }
 
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Renderer")
-            .field("whole", &self.whole)
+            .field("image", &self.image)
             .finish_non_exhaustive()
     }
 }
@@ -251,9 +385,175 @@ impl Renderer {
             palette: palette.clone(),
             geometry: None,
             sizer: BatchSizer::default(),
-            target: None,
-            whole: None,
+            image: ImageState::default(),
+            passes: 0,
         }
+    }
+
+    /// Splits renders into batches of about `target_ms` on the GPU, deep
+    /// ones included, for a renderer working in the background on a GPU
+    /// that also draws a window: one long dispatch would hold the window's
+    /// frames back until it ended.
+    pub fn share_gpu(&mut self, target_ms: f64) {
+        self.sizer = BatchSizer::new(target_ms);
+        self.perturb.share_gpu(target_ms);
+    }
+
+    /// Compiles the deep-zoom shaders now rather than on first use.
+    pub fn prepare_deep(&mut self, device: &wgpu::Device) -> Result<(), String> {
+        self.perturb.prepare(device).map_err(|e| e.to_string())
+    }
+
+    /// Iterate passes (and drawings started) so far: what a demo's
+    /// "re-renders" readout counts.
+    pub fn passes(&self) -> u64 {
+        self.passes
+    }
+
+    /// The image of the last render, on the GPU.
+    pub fn output(&self) -> Option<&RenderTarget> {
+        self.image.output()
+    }
+
+    /// Trades the image this renderer works on for `other`, keeping the
+    /// passes (and their compiled shaders and palette): several images can
+    /// take turns with one renderer.
+    pub fn swap_image(&mut self, other: &mut ImageState) {
+        std::mem::swap(&mut self.image, other);
+    }
+
+    /// Compiles the shader `doc` renders with at `size` ahead of time, so
+    /// its first image does not wait for it.
+    pub fn warm(&mut self, device: &wgpu::Device, doc: &Document, size: [u32; 2]) {
+        if doc.drawn().is_some() {
+            self.geometry
+                .get_or_insert_with(|| GeometryPass::new(device));
+            return;
+        }
+        let full = doc.formula_params(size);
+        let mode = doc
+            .precision
+            .filter(|m| *m != PrecisionMode::CpuBignum)
+            .unwrap_or_else(|| PrecisionMode::for_map(&full.map));
+        if mode == PrecisionMode::F32 {
+            let _ = self.iterate.shader(device, &doc.program(), &full.program);
+        }
+    }
+
+    /// Renders `doc` at `size` in one piece for the demo stage, leaving the
+    /// image on the GPU ([`Renderer::output`]) rather than reading it back.
+    /// An L-system, IFS or attractor is drawn up to `fill` (0 to 1) of its
+    /// points on a fixed schedule; a later call for the same drawing with a
+    /// larger fill only draws the rest, and one with a smaller fill (time
+    /// went back) draws it again from the start.
+    pub fn render_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        size: [u32; 2],
+        fill: f32,
+    ) -> Result<(), String> {
+        let size = [size[0].max(1), size[1].max(1)];
+        let max_pixels = RenderTarget::max_pixels(&device.limits());
+        if u64::from(size[0]) * u64::from(size[1]) > max_pixels {
+            return Err(format!(
+                "{}×{} is too large for one piece",
+                size[0], size[1]
+            ));
+        }
+        self.use_palette(queue, &doc.palette);
+        let full = doc.formula_params(size);
+        if let Some(drawn) = doc.drawn() {
+            let key = image_key(doc);
+            let fill = fill.clamp(0.0, 1.0);
+            // Drawn past `fill` if it was there before its last batch.
+            let same = matches!(&self.image.drawing, Some(d) if d.key == key
+                && d.size == size
+                && !(d.job.batches() > 1 && d.before_last >= fill));
+            if !same {
+                self.image.drawing = None;
+                let target = self.take_target(device, size);
+                let geometry = self
+                    .geometry
+                    .get_or_insert_with(|| GeometryPass::new(device));
+                let (scene, _) = Scene::for_drawn(drawn, doc.drawn_params(), doc.max_iter());
+                let job = geometry.start(device, queue, &target, &full.map, &scene);
+                self.image.target = Some((size, target));
+                self.passes += 1;
+                self.image.drawing = Some(Drawing {
+                    key,
+                    size,
+                    units: 0,
+                    job,
+                    before_last: 0.0,
+                });
+            }
+            let geometry = self
+                .geometry
+                .get_or_insert_with(|| GeometryPass::new(device));
+            let drawing = self.image.drawing.as_mut().expect("a drawing");
+            if drawing.units == 0 {
+                drawing.units = drawing.job.total().div_ceil(STAGE_BATCHES).max(1);
+            }
+            // At least one batch, which also clears the image.
+            while drawing.job.batches() == 0
+                || (!drawing.job.is_done() && drawing.job.progress() < fill)
+            {
+                drawing.before_last = drawing.job.progress();
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("stage drawn batch"),
+                });
+                drawing
+                    .job
+                    .encode_batch(geometry, queue, &mut encoder, Some(drawing.units));
+                queue.submit([encoder.finish()]);
+            }
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let (_, target) = self.image.target.take().expect("a target");
+            self.color_pass(device, queue, doc, &target, size, &ColorFrame::DRAWN);
+            self.image.target = Some((size, target));
+            self.image.whole = Some(size);
+            return Ok(());
+        }
+        self.image.drawing = None;
+        self.image.whole = None;
+        let target = self.take_target(device, size);
+        let none = (&AtomicU32::new(0), &AtomicBool::new(false));
+        let result = self.iterate_strips(device, queue, doc, &full, (&target, size[1]), none, None);
+        if result.is_ok() {
+            self.image.whole = Some(size);
+        }
+        self.image.target = Some((size, target));
+        self.passes += 1;
+        result
+    }
+
+    /// Colors the last stage image again with `doc`'s colors, without
+    /// iterating, when it was `size` (see [`Renderer::recolor`]). Returns
+    /// false, doing nothing, otherwise.
+    pub fn recolor_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc: &Document,
+        size: [u32; 2],
+    ) -> bool {
+        if self.image.whole != Some(size) {
+            return false;
+        }
+        let Some((_, target)) = self.image.target.take() else {
+            return false;
+        };
+        self.use_palette(queue, &doc.palette);
+        let frame = if doc.drawn().is_some() {
+            ColorFrame::DRAWN
+        } else {
+            ColorFrame::for_params(&doc.formula_params(size).program)
+        };
+        self.color_pass(device, queue, doc, &target, size, &frame);
+        self.image.target = Some((size, target));
+        true
     }
 
     fn use_palette(&mut self, queue: &wgpu::Queue, palette: &ff_color::Palette) {
@@ -265,7 +565,7 @@ impl Renderer {
 
     /// A target of `size`, reusing the last one when it fits exactly.
     fn take_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> RenderTarget {
-        match self.target.take() {
+        match self.image.target.take() {
             Some((s, t)) if s == size => t,
             _ => RenderTarget::new(device, size[0], size[1]),
         }
@@ -284,7 +584,7 @@ impl Renderer {
         strip_pixels: u64,
         emit: StripSink,
     ) -> Result<(), String> {
-        self.whole = None;
+        self.image.whole = None;
         self.use_palette(queue, &doc.palette);
         let full = doc.formula_params(size);
         let [w, h] = size;
@@ -314,13 +614,13 @@ impl Renderer {
                 &full,
                 (&target, rows_per_strip),
                 progress,
-                emit,
+                Some(emit),
             ),
         };
         if result.is_ok() && rows_per_strip == h {
-            self.whole = Some(size);
+            self.image.whole = Some(size);
         }
-        self.target = Some(([w, rows_per_strip], target));
+        self.image.target = Some(([w, rows_per_strip], target));
         result
     }
 
@@ -334,7 +634,7 @@ impl Renderer {
         full: &FormulaParams,
         (target, rows_per_strip): (&RenderTarget, u32),
         (rows_done, cancel): (&AtomicU32, &AtomicBool),
-        emit: StripSink,
+        mut emit: Option<StripSink>,
     ) -> Result<(), String> {
         let [w, h] = full.map.size;
         let frame = ColorFrame::for_params(&full.program);
@@ -418,8 +718,9 @@ impl Renderer {
                 }
             }
             self.color_pass(device, queue, doc, target, [w, sh], &frame);
-            let pixels = read_output_rgba(device, queue, target, w, sh);
-            emit(&pixels)?;
+            if let Some(emit) = emit.as_mut() {
+                emit(&read_output_rgba(device, queue, target, w, sh))?;
+            }
             y0 += sh;
             rows_done.store(y0, Ordering::Relaxed);
         }
@@ -437,10 +738,10 @@ impl Renderer {
         size: [u32; 2],
         emit: StripSink,
     ) -> Result<bool, String> {
-        if self.whole != Some(size) {
+        if self.image.whole != Some(size) {
             return Ok(false);
         }
-        let Some((_, target)) = self.target.take() else {
+        let Some((_, target)) = self.image.target.take() else {
             return Ok(false);
         };
         self.use_palette(queue, &doc.palette);
@@ -451,7 +752,7 @@ impl Renderer {
         };
         self.color_pass(device, queue, doc, &target, size, &frame);
         let pixels = read_output_rgba(device, queue, &target, size[0], size[1]);
-        self.target = Some((size, target));
+        self.image.target = Some((size, target));
         emit(&pixels)?;
         Ok(true)
     }
@@ -552,6 +853,11 @@ impl std::fmt::Debug for ExportDialog {
 }
 
 impl ExportDialog {
+    /// Whether a job is running.
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Opens the window.
     pub fn show(&mut self) {
         self.open = true;
@@ -709,7 +1015,7 @@ impl ExportDialog {
         let rows_done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        let (device, queue) = crate::worker_gpu::of(rs);
         let doc = doc.clone();
         let (size, format) = (self.size, self.format);
         let (rd, c, p) = (Arc::clone(&rows_done), Arc::clone(&cancel), path.clone());
@@ -803,6 +1109,79 @@ mod tests {
         let first = img.get_pixel(0, 0);
         let lit = img.pixels().filter(|p| *p != first).count();
         assert!(lit > 500, "only {lit} pixels drawn");
+    }
+
+    #[test]
+    fn a_stage_drawing_at_a_fill_is_the_same_however_it_got_there() {
+        let Some(ctx) = gpu() else { return };
+        let mut doc = Document::default();
+        let lorenz = ff_core::attractor::find("lorenz").unwrap();
+        doc.set_drawn(ff_core::drawn::Drawn::Attractor(lorenz));
+        let size = [96, 72];
+        let drawn_to = |fills: &[f32]| {
+            let mut r = Renderer::new(&ctx.device, &ctx.queue, &doc.palette);
+            for &fill in fills {
+                r.render_stage(&ctx.device, &ctx.queue, &doc, size, fill)
+                    .unwrap();
+            }
+            let target = r.output().expect("an image");
+            read_output_rgba(&ctx.device, &ctx.queue, target, size[0], size[1])
+        };
+        let at_once = drawn_to(&[0.5]);
+        // Frame by frame, and back from further on (Prev during a reveal).
+        assert!(drawn_to(&[0.1, 0.25, 0.5]) == at_once);
+        assert!(drawn_to(&[0.3, 0.9, 0.5]) == at_once);
+        assert!(
+            drawn_to(&[1.0]) != at_once,
+            "half the points is not all of them"
+        );
+    }
+
+    #[test]
+    fn a_whole_image_moved_to_another_device_recolors_the_same() {
+        let Some(ctx) = gpu() else { return };
+        // Background renders use a device of their own (`worker_gpu`).
+        let (device, queue) =
+            ff_render::request_worker_device(&ctx.adapter, &ctx.device).expect("a second device");
+        let mut doc = Document::default();
+        doc.view.mag = 3.0;
+        let size = [96, 72];
+        let mut worker = Renderer::new(&device, &queue, &doc.palette);
+        worker
+            .render_stage(&device, &queue, &doc, size, 1.0)
+            .unwrap();
+        let mut image = ImageState::default();
+        worker.swap_image(&mut image);
+        let records = image.to_records(&device, &queue).expect("a whole image");
+        let mut moved = ImageState::from_records(&ctx.device, &ctx.queue, &records);
+
+        let mut window = Renderer::new(&ctx.device, &ctx.queue, &doc.palette);
+        window
+            .render_stage(&ctx.device, &ctx.queue, &doc, size, 1.0)
+            .unwrap();
+        let read = |r: &Renderer| {
+            let target = r.output().expect("an image");
+            read_output_rgba(&ctx.device, &ctx.queue, target, size[0], size[1])
+        };
+        let direct = read(&window);
+        // In another palette, so the colors are really drawn again.
+        doc.palette = ff_color::Palette::vga();
+        window.swap_image(&mut moved);
+        assert!(window.recolor_stage(&ctx.device, &ctx.queue, &doc, size));
+        let other = read(&window);
+        assert!(other != direct, "the palette changed");
+        doc.palette = Document::default().palette;
+        assert!(window.recolor_stage(&ctx.device, &ctx.queue, &doc, size));
+        assert!(read(&window) == direct);
+        // Drawings keep their points on the GPU: they do not move.
+        let lorenz = ff_core::attractor::find("lorenz").unwrap();
+        doc.set_drawn(ff_core::drawn::Drawn::Attractor(lorenz));
+        worker
+            .render_stage(&device, &queue, &doc, size, 1.0)
+            .unwrap();
+        let mut drawing = ImageState::default();
+        worker.swap_image(&mut drawing);
+        assert!(drawing.to_records(&device, &queue).is_none());
     }
 
     #[test]
@@ -912,5 +1291,38 @@ mod tests {
         assert!(d < 0.08, "{:.2}% of pixels differ", d * 100.0);
         let first = whole.get_pixel(0, 0);
         assert!(whole.pixels().any(|p| p != first));
+    }
+
+    #[test]
+    fn a_shared_gpu_gets_the_same_deep_image_in_shorter_bands() {
+        let Some(ctx) = gpu() else { return };
+        let mut doc = Document::default();
+        doc.view.center = ff_core::Complex::new(-0.743_643_887_037_151, 0.131_825_904_205_33);
+        doc.view.mag = 1e10;
+        doc.sync_precise_center();
+        let size = [512, 96];
+        let palette = ff_color::Palette::default();
+        let records = |renderer: &mut Renderer| {
+            renderer
+                .render_stage(&ctx.device, &ctx.queue, &doc, size, 1.0)
+                .unwrap();
+            let target = renderer.output().expect("an image");
+            ff_render::read_records(&ctx.device, &ctx.queue, target, size[0], size[1])
+        };
+        let mut own = Renderer::new(&ctx.device, &ctx.queue, &palette);
+        let mut shared = Renderer::new(&ctx.device, &ctx.queue, &palette);
+        shared.share_gpu(ff_render::FRAME_BUDGET_MS);
+        shared.prepare_deep(&ctx.device).unwrap();
+        let whole = records(&mut own);
+        let banded = records(&mut shared);
+        // Bands share the image's reference orbit, so every pixel is the
+        // same however the rows are split.
+        assert!(whole == banded, "short bands changed the image");
+        assert!(whole.iter().any(|r| *r != whole[0]), "a flat image");
+        let (a, b) = (
+            own.perturb.dispatch_count(),
+            shared.perturb.dispatch_count(),
+        );
+        assert!(b > a, "{b} shared bands, {a} whole ones");
     }
 }

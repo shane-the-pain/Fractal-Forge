@@ -23,7 +23,7 @@ use ff_core::{FeComplex, InsideTrack, OutsideTrack, PixelMap, PixelRecord, Recor
 
 use crate::codegen::{validate, CodegenError, COMMON};
 use crate::readback::map_and_copy;
-use crate::{read_records, workgroups_for, RenderTarget};
+use crate::{read_records, workgroups_for, BatchSizer, RenderTarget};
 
 const PARAMS_WGSL: &str = include_str!("shaders/perturb_params.wgsl");
 const F32_WGSL: &str = include_str!("shaders/perturb_f32.wgsl");
@@ -41,6 +41,10 @@ const MAX_LEVELS: usize = 32;
 /// Rows per dispatch: small enough that one band stays well under a second
 /// even at 100,000 iterations on a laptop GPU.
 pub const BAND_ROWS: u32 = 64;
+
+/// Pixels in the first band of a shared GPU's render (see
+/// [`PerturbPass::share_gpu`]): a few rows, until the GPU's pace is known.
+const SHARED_FIRST_BAND: u64 = 1 << 13;
 
 /// The shader source: `floatexp` selects floatexp deltas instead of `f32`.
 pub fn perturb_source(floatexp: bool) -> String {
@@ -216,6 +220,9 @@ pub struct PerturbPass {
     upload_generation: u64,
     bind_group: Option<((u64, u64), wgpu::BindGroup)>,
     dispatches: u64,
+    /// Bands sized to a time on a GPU shared with a window (see
+    /// [`PerturbPass::share_gpu`]); `None` for bands of [`BAND_ROWS`].
+    band_sizer: Option<BatchSizer>,
 }
 
 fn new_storage(
@@ -287,7 +294,23 @@ impl PerturbPass {
             upload_generation: 0,
             bind_group: None,
             dispatches: 0,
+            band_sizer: None,
         }
+    }
+
+    /// Sizes [`PerturbPass::render`]'s bands to take about `target_ms` each
+    /// instead of [`BAND_ROWS`] rows, for work in the background on a GPU
+    /// that also draws a window: a long dispatch would hold the window's
+    /// frames back until it ends.
+    pub fn share_gpu(&mut self, target_ms: f64) {
+        self.band_sizer = Some(BatchSizer::starting_at(SHARED_FIRST_BAND, target_ms));
+    }
+
+    /// Compiles both shaders now rather than on first use.
+    pub fn prepare(&mut self, device: &wgpu::Device) -> Result<(), CodegenError> {
+        self.pipeline(device, false)?;
+        self.pipeline(device, true)?;
+        Ok(())
     }
 
     fn pipeline(
@@ -574,10 +597,15 @@ impl PerturbPass {
         params: &PerturbParams,
         only_glitched: bool,
     ) -> Result<(), CodegenError> {
-        let h = params.map.size[1];
+        let [w, h] = params.map.size;
         let mut row = 0;
         while row < h {
-            let end = (row + BAND_ROWS).min(h);
+            let rows = self
+                .band_sizer
+                .as_ref()
+                .map_or(BAND_ROWS, |s| s.rows(w).clamp(1, BAND_ROWS));
+            let end = (row + rows).min(h);
+            let started = Instant::now();
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("perturbation band"),
             });
@@ -595,6 +623,14 @@ impl PerturbPass {
             device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .expect("device poll failed");
+            // A correction pass skips most pixels: its pace says nothing
+            // about the next image's, so its bands keep the size they had.
+            if let Some(sizer) = self.band_sizer.as_mut().filter(|_| !only_glitched) {
+                sizer.record(
+                    u64::from(w) * u64::from(end - row),
+                    started.elapsed().as_secs_f64() * 1e3,
+                );
+            }
             row = end;
         }
         Ok(())

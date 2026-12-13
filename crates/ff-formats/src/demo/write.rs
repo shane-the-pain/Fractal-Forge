@@ -41,6 +41,20 @@ pub(super) fn number(v: f64) -> String {
     }
 }
 
+/// A TOML float that reads back as the same `f32`, as short as it can be
+/// (`2.37`, not `2.369999885559082`).
+pub(super) fn number32(v: f32) -> String {
+    if !v.is_finite() {
+        return "0.0".into();
+    }
+    let s = format!("{v:?}");
+    if s.contains(['.', 'e', 'E']) {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
 fn pair(p: [f64; 2]) -> String {
     format!("[{}, {}]", number(p[0]), number(p[1]))
 }
@@ -65,17 +79,17 @@ fn look(l: &Look) -> String {
         p.push(format!("mode = {}", quote(m)));
     }
     if let Some(d) = l.density {
-        p.push(format!("density = {}", number(f64::from(d))));
+        p.push(format!("density = {}", number32(d)));
     }
     if let Some(o) = l.offset {
-        p.push(format!("offset = {}", number(f64::from(o))));
+        p.push(format!("offset = {}", number32(o)));
     }
     if let Some(c) = l.inside_color {
         p.push(format!(
             "inside_color = [{}, {}, {}]",
-            number(f64::from(c[0])),
-            number(f64::from(c[1])),
-            number(f64::from(c[2]))
+            number32(c[0]),
+            number32(c[1]),
+            number32(c[2])
         ));
     }
     if let Some(e) = l.edge_shading {
@@ -268,6 +282,9 @@ fn step(out: &mut String, s: &Step) {
     if let Some(d) = s.duration {
         line("duration", number(d));
     }
+    if let Some(d) = s.reveal {
+        line("reveal", number(d));
+    }
     if let Some(u) = &s.until {
         line("until", condition(u));
     }
@@ -314,9 +331,9 @@ fn step(out: &mut String, s: &Step) {
         if !c.on {
             p.push("on = false".to_string());
         }
-        p.push(format!("speed = {}", number(f64::from(c.speed))));
+        p.push(format!("speed = {}", number32(c.speed)));
         if c.direction != 1.0 {
-            p.push(format!("direction = {}", number(f64::from(c.direction))));
+            p.push(format!("direction = {}", number32(c.direction)));
         }
         line("cycle", inline(&p));
     }

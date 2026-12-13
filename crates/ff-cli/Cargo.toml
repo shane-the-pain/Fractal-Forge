@@ -13,6 +13,7 @@ name = "ff-cli"
 path = "src/main.rs"
 
 [dependencies]
+ff-app.workspace = true
 ff-color.workspace = true
 ff-core.workspace = true
 ff-formats.workspace = true

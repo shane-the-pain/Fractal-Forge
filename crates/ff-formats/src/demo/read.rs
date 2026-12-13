@@ -157,6 +157,27 @@ impl Reader<'_> {
         Some(n)
     }
 
+    /// A number kept as an `f32`: it must not round to infinity.
+    fn number_f32(&mut self, v: &Val<'_>, what: &str) -> Option<f32> {
+        let n = self.number(v, what)? as f32;
+        if !n.is_finite() {
+            self.error(v.span(), format!("`{what}` is too large"));
+            return None;
+        }
+        Some(n)
+    }
+
+    /// A number more than 0 kept as an `f32`: it must not round to 0.
+    fn positive_f32(&mut self, v: &Val<'_>, what: &str) -> Option<f32> {
+        let wide = self.positive(v, what)?;
+        let n = self.number_f32(v, what)?;
+        if n <= 0.0 {
+            self.error(v.span(), format!("`{what}` is too small, not {wide}"));
+            return None;
+        }
+        Some(n)
+    }
+
     fn positive(&mut self, v: &Val<'_>, what: &str) -> Option<f64> {
         let n = self.number(v, what)?;
         if n <= 0.0 {
@@ -439,6 +460,9 @@ fn read_step(
     if let Some(v) = f.get("duration") {
         s.duration = r.positive(v, "duration");
     }
+    if let Some(v) = f.get("reveal") {
+        s.reveal = r.positive(v, "reveal");
+    }
     if let Some(v) = f.get("until") {
         s.until = read_condition(r, v);
     }
@@ -622,10 +646,10 @@ fn read_look(r: &mut Reader<'_>, v: &Val<'_>) -> Option<Look> {
         look.mode = r.one_of(x, "coloring mode", MODE_KEYS);
     }
     if let Some(x) = f.get("density") {
-        look.density = r.positive(x, "density").map(|d| d as f32);
+        look.density = r.positive_f32(x, "density");
     }
     if let Some(x) = f.get("offset") {
-        look.offset = r.number(x, "offset").map(|d| d as f32);
+        look.offset = r.number_f32(x, "offset");
     }
     if let Some(x) = f.get("inside_color") {
         if let Some(c) = r.numbers::<3>(x, "inside_color") {

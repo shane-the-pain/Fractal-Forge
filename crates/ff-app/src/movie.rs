@@ -245,6 +245,11 @@ impl std::fmt::Debug for MovieDialog {
 }
 
 impl MovieDialog {
+    /// Whether a job is running.
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Opens the window. The zoom starts as the whole fractal to this view.
     pub fn show(&mut self, doc: &Document) {
         self.open = true;
@@ -548,7 +553,7 @@ impl MovieDialog {
         let frames_done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        let (device, queue) = crate::worker_gpu::of(rs);
         let (fd, c) = (Arc::clone(&frames_done), Arc::clone(&cancel));
         let (frames, seconds) = (job.frames, job.seconds());
         let spawned = std::thread::Builder::new()

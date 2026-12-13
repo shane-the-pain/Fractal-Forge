@@ -1,0 +1,86 @@
+; Scenes for the Showcase (showcase.ffdemo). Every location, formula and
+; L-system here was written for Fractal Forge; the Barnsley fern is its
+; published mathematics. Free to copy and change.
+
+WholeSet {
+  ; The whole Mandelbrot set.
+  reset type=mandel center-mag=-0.6/0/0.75 maxiter=500
+}
+
+Valley {
+  ; The valley between the main cardioid and the period-2 bulb, where the
+  ; deep dive begins.
+  reset type=mandel center-mag=-0.7485/0.1155/210 maxiter=1500
+}
+
+DeepMinibrot {
+  ; A period-87 minibrot about 2.5e-41 across, found for Fractal Forge
+  ; beside a spiral centre (a Misiurewicz point of preperiod 26 and
+  ; period 3 near -0.7483760067833747/0.1164670616394606).
+  reset type=mandel maxiter=12000
+  center-mag=-0.74837600678337473192155928745301384155246463/0.1164670616394606318808207239034655175200754/2e40
+}
+
+Cardioid {
+  ; The Mandelbrot set beside its Julia sets.
+  reset type=mandel center-mag=-0.5/0/0.62 maxiter=300
+}
+
+JuliaMorph {
+  ; A Julia set whose constant the Showcase moves along the cardioid.
+  reset type=julia center-mag=0/0/0.56 params=0.2587/0.0048 maxiter=400
+}
+
+Sprout {
+  ; An original L-system plant, grown order by order.
+  reset type=lsystem lname=Sprout lfile=showcase.par params=1
+}
+
+Fern {
+  ; Barnsley's fern, assembling from random points.
+  reset type=ifs ifs=Fern ifsfile=showcase.par
+}
+
+Lorenz {
+  ; Lorenz's attractor with his classic constants (10, 28, 8/3).
+  reset type=lorenz params=0.01/10/28/2.6666667 corners=-36/36/-5/56
+}
+
+Cubic {
+  ; The formula the Showcase types, with fn1 to step through.
+  reset type=formula formulafile=showcase.par formulaname=Forge3
+  function=sin center-mag=-0.2/0/0.6 maxiter=250
+}
+
+Bloom {
+  ; A Julia set the evolver breeds variations of.
+  reset type=julia center-mag=0/0/0.95 params=-0.7269/0.1889 maxiter=500
+}
+
+Approach {
+  ; Where the end card's zoom out starts.
+  reset type=mandel center-mag=-0.745/0.11/30 maxiter=500
+}
+
+frm:Forge3 {
+  c = pixel, z = 0.6:
+  z = z*z*z + c*fn1(z),
+  |z| <= 16
+}
+
+lsys:Sprout {
+  ; Each bud grows a stem with four new buds, one shade further along the
+  ; palette; stems double in length each order.
+  Angle 16
+  Axiom ++++C100X
+  X=F[+<24X]F[-<24X][++<24X]-<24X
+  F=FF
+}
+
+ifs:Fern {
+  ; M. Barnsley's fern ("Fractals Everywhere", 1988). a b c d e f p
+     0     0     0  0.16  0  0     0.01
+  0.85  0.04 -0.04  0.85  0  1.6   0.85
+  0.20 -0.26  0.23  0.22  0  1.6   0.07
+ -0.15  0.28  0.26  0.24  0  0.44  0.07
+}

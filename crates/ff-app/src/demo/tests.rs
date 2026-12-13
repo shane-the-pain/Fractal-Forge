@@ -499,3 +499,184 @@ fn sources_find_bundled_demos_and_files() {
     let errors = Source::File(broken).load().unwrap_err();
     assert!(errors.iter().all(|e| e.line > 0), "{errors:?}");
 }
+
+/// `doc` rendered whole at `size` for export, as 8-bit sRGB RGBA.
+fn render(gpu: &ff_render::GpuContext, doc: &Document, size: [u32; 2]) -> Vec<u8> {
+    crate::export::render_rgba(&gpu.device, &gpu.queue, doc, size).unwrap()
+}
+
+/// M7c: "Explore from here" works in every scene and leaves an editable
+/// document that saves and reloads as the same image: early in each scene
+/// and late in it (deep in the dive, after the evolver has picked, once the
+/// formula is typed), E keeps the image on screen as the document, with the
+/// panels back and one History entry. That document saves as a PNG with its
+/// parameters (Save image) that opens as the same image, and as a `.par`
+/// entry that carries its formula or drawing rules, so it loads with no
+/// bundled file.
+#[test]
+fn explore_from_here_in_every_scene_saves_and_reloads() {
+    let gpu = crate::test_gpu::gpu();
+    let dir = std::env::temp_dir().join(format!("ff-explore-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let steps = format::open("showcase").unwrap().0.steps.len();
+    for i in 0..steps {
+        for late in [false, true] {
+            let mut world = World::lived_in();
+            let before = World::lived_in();
+            let mut player =
+                Player::start(format::open("showcase").unwrap(), &mut world.host(), 0).unwrap();
+            assert!(run(&mut player, &mut world, vec![Command::Seek(i)]).is_none());
+            let duration = player.timeline().plans[i].duration;
+            let into = if late { duration * 0.8 } else { 2.0 };
+            let mut t = 0.0;
+            while t + 1e-9 < into {
+                let dt = (into - t).min(0.25);
+                player.tick(&mut world.host(), dt);
+                t += dt;
+            }
+            let scene = format!("{} at {into:.1} s", player.current().name);
+            assert_eq!(player.position().0, i, "{scene}: still in the scene");
+            let shown = player.shown_doc();
+            let commands = press(&mut player, &[Key::E]);
+            let (exit, then) = run(&mut player, &mut world, commands).expect("E explores");
+            assert_eq!(then, Then::Nothing);
+            player.finish(&mut world.host(), exit);
+
+            // The image on screen is the document, one History entry on
+            // top of what was there, with the panels and settings back.
+            assert!(!world.doc.differs_from(&shown), "{scene}");
+            let last = world.history.entries().last().unwrap();
+            assert!(!last.doc.differs_from(&shown), "{scene}");
+            assert_eq!(
+                world.history.entries().len(),
+                before.history.entries().len(),
+                "{scene}"
+            );
+            assert_eq!(format!("{:?}", world.dock), format!("{:?}", before.dock));
+            assert_eq!(world.settings, before.settings, "{scene}");
+            let doc = world.doc.clone();
+            // Editable: a formula, L-system or IFS keeps its definition
+            // (attractors are built in).
+            let name = ff_formats::par::clean_entry_name(&doc.suggested_name());
+            let (entry, definition) = doc.par_entry(&name, &[]);
+            let defined = match doc.drawn() {
+                Some(d) => !matches!(d, ff_core::drawn::Drawn::Attractor(_)),
+                None => doc.builtin().is_none(),
+            };
+            assert_eq!(definition.is_some(), defined, "{scene}: its definition");
+
+            // Save parameters: the entry loads with nothing but itself.
+            let par = dir.join(format!("scene-{i}-{late}.par"));
+            let mut saved = doc.clone();
+            crate::saving::save_par(&mut saved, &par, &name, &[]).unwrap();
+            let mut lib = crate::library::Library::default();
+            let mut back = Document::default();
+            lib.open_and_apply(&par, Some(&entry.name), &mut back);
+            assert_eq!(lib.message, None, "{scene}");
+            assert_eq!(back.view, doc.view, "{scene}");
+            let (a, b) = (doc.save_state(), back.save_state());
+            assert_eq!(
+                (&a.fractal_type, &a.formula_name, a.params),
+                (&b.fractal_type, &b.formula_name, b.params),
+                "{scene}"
+            );
+            assert_eq!(back.max_iter(), doc.max_iter(), "{scene}");
+
+            // Save image: the PNG opens as the same image (its inline
+            // palette holds 6 bits per channel, as in Fractint).
+            let size = [96, 54];
+            let mut quantized = doc.clone();
+            if quantized.palette_map.is_none() {
+                let colors: Vec<[u8; 3]> = doc
+                    .palette
+                    .resized(256)
+                    .colors()
+                    .iter()
+                    .map(|c| c.map(|v| ff_color::six_to_eight(ff_color::eight_to_six(v))))
+                    .collect();
+                quantized.palette = ff_color::Palette::new(colors);
+            }
+            let pixels = match &gpu {
+                Some(gpu) => render(gpu, &quantized, size),
+                None => vec![0; (size[0] * size[1] * 4) as usize],
+            };
+            let png = dir.join(format!("scene-{i}-{late}.png"));
+            let bytes =
+                crate::saving::encode_image(&doc, &name, &[], size[0], size[1], &pixels).unwrap();
+            std::fs::write(&png, bytes).unwrap();
+            let mut lib = crate::library::Library::default();
+            let mut reopened = Document::default();
+            lib.open_and_apply(&png, Some(&entry.name), &mut reopened);
+            assert_eq!(lib.message, None, "{scene}");
+            assert_eq!(reopened.view, doc.view, "{scene}");
+            assert_eq!(reopened.colors, quantized.colors, "{scene}");
+            if let Some(gpu) = &gpu {
+                let again = render(gpu, &reopened, size);
+                let differ = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(again.as_chunks::<4>().0)
+                    .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 2))
+                    .count();
+                // Past f64 depths the saved center has 8 more digits than
+                // the magnification needs, a millionth of a pixel off,
+                // which moves a few pixels on the chaotic boundary.
+                let per_mille = if doc.view.mag > 1e12 { 10 } else { 1 };
+                assert!(
+                    differ * 1000 <= per_mille * (size[0] * size[1]) as usize,
+                    "{scene}: {differ} pixels differ after reopening"
+                );
+                let lit = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[..3] != pixels[..3])
+                    .count();
+                assert!(lit > 50, "{scene}: a blank image");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// M7c: the Notes panel's live values follow the show: `{mag}` and
+/// `{precision}` in the deep dive's notes read the image on screen as the
+/// dive goes deeper, with no braces left.
+#[test]
+fn notes_read_the_image_on_screen() {
+    let mut world = World::lived_in();
+    let mut player =
+        Player::start(format::open("showcase").unwrap(), &mut world.host(), 0).unwrap();
+    let dive = player
+        .demo
+        .steps
+        .iter()
+        .position(|s| s.name == "The deep dive")
+        .unwrap();
+    assert!(run(&mut player, &mut world, vec![Command::Seek(dive)]).is_none());
+    let notes = player.current().notes.clone().unwrap();
+    assert!(notes.contains("{mag}") && notes.contains("{precision}"));
+    let ctx = egui::Context::default();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        for _ in 0..40 {
+            player.tick(&mut world.host(), 0.25);
+        }
+        assert_eq!(player.position().0, dive);
+        let doc = player.shown_doc();
+        let mut values = LiveValues::of(&doc);
+        values.precision = super::frames::precision_text(&doc, [1920, 1080]);
+        let text = rich::plain(&ctx, &notes, &values);
+        assert!(!text.contains('{'), "{text}");
+        assert!(
+            text.contains(&rich::live_text(format::Live::Mag, &values)),
+            "{text}"
+        );
+        assert!(text.contains(&values.precision), "{text}");
+        seen.push(text);
+    }
+    seen.dedup();
+    assert_eq!(seen.len(), 3, "the values move with the dive: {seen:#?}");
+}
