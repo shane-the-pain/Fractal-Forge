@@ -84,7 +84,12 @@ fn fifty_corpus_entries_render() {
     if let Some(o) = &out {
         std::fs::create_dir_all(o).unwrap();
     }
-    let (mut rendered, mut skipped, mut total_ssim) = (0, 0, 0.0);
+    let (mut rendered, mut total_ssim) = (0, 0.0);
+    // Entries passed over: types Fractal Forge does not draw (by reason),
+    // drawn types (`tests/drawn.rs` covers those) and views too deep or too
+    // long for an f32 check against the CPU.
+    let mut not_loaded = std::collections::BTreeMap::<String, usize>::new();
+    let (mut drawn, mut deep) = (0, 0);
     let mut low = Vec::new();
     'files: for path in &files {
         let text = ff_formats::disk::read_text(path).unwrap();
@@ -95,21 +100,20 @@ fn fifty_corpus_entries_render() {
             }
             let loaded = match ff_formats::disk::load_entry(path, Some(&e.name), &formula_dirs) {
                 Ok(l) => l,
-                Err(_) => {
-                    // Types that arrive later (L-systems, IFS, Lyapunov, ...).
-                    skipped += 1;
+                Err(err) => {
+                    *not_loaded.entry(err).or_default() += 1;
                     continue;
                 }
             };
             if loaded.resolved.drawn.is_some() {
                 // Drawn types have no CPU reference; `tests/drawn.rs` covers them.
-                skipped += 1;
+                drawn += 1;
                 continue;
             }
             let req = RenderRequest::from_resolved(loaded.resolved, SIZE[0], SIZE[1]);
             // Deep views need M4's perturbation; keep to what f32 can show.
             if req.location.view().mag > 1e4 || req.max_iter() > 5000 {
-                skipped += 1;
+                deep += 1;
                 continue;
             }
             let img = gpu
@@ -139,10 +143,16 @@ fn fifty_corpus_entries_render() {
         }
     }
     let mean = total_ssim / rendered.max(1) as f64;
+    let unloaded: usize = not_loaded.values().sum();
     println!(
         "corpus: {rendered} entries rendered (GPU vs f64 CPU reference: mean SSIM {mean:.3}), \
-         {skipped} skipped (types or depths for later milestones)"
+         {} skipped: {unloaded} that do not load, {drawn} drawn types (see drawn.rs), \
+         {deep} too deep or too long for f32",
+        unloaded + drawn + deep
     );
+    for (reason, n) in &not_loaded {
+        println!("  {n} × {reason}");
+    }
     assert_eq!(
         rendered, ENTRIES,
         "too few renderable entries in the corpus"
