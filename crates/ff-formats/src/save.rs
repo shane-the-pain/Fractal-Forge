@@ -35,6 +35,9 @@ pub struct SaveState {
     pub params: [f64; 10],
     /// `center-mag=` or `corners=`.
     pub location: Location,
+    /// The centre as decimal text, for deep zooms where `location`'s `f64`
+    /// centre is too coarse.
+    pub center_text: Option<[String; 2]>,
     /// `maxiter=`.
     pub max_iter: u32,
     /// `bailout=`.
@@ -101,6 +104,7 @@ impl SaveState {
             functions: function_names(&r.params, fn_count),
             params: params_array(&r.params),
             location: r.location,
+            center_text: r.center_text.clone(),
             max_iter: r.params.max_iter,
             bailout: r.params.bailout,
             bailout_test: r.params.bailout_test,
@@ -123,6 +127,10 @@ impl SaveState {
             functions: self.functions.clone(),
             params: Some(self.params),
             location: Some(self.location),
+            center_text: match self.location {
+                Location::CenterMag { .. } => self.center_text.clone(),
+                Location::Corners { .. } => None,
+            },
             max_iter: Some(self.max_iter),
             bailout: Some(self.bailout),
             bailout_test: Some(self.bailout_test),
@@ -174,8 +182,12 @@ impl ParView {
         if now.params != then.params {
             v.params = Some(now.params);
         }
-        if now.location != then.location {
+        if now.location != then.location || now.center_text != then.center_text {
             v.location = Some(now.location);
+            v.center_text = match now.location {
+                Location::CenterMag { .. } => now.center_text.clone(),
+                Location::Corners { .. } => None,
+            };
         }
         if now.max_iter != then.max_iter {
             v.max_iter = Some(now.max_iter);

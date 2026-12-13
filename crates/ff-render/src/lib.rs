@@ -10,7 +10,9 @@
 //!
 //! The iterate pass runs any fractal type or formula: [`generate`] turns a
 //! program's IR into a WGSL compute shader, and [`FormulaPass`] compiles,
-//! caches and dispatches it.
+//! caches and dispatches it. Deep zooms of the `z^d + c` types use
+//! [`PerturbPass`] instead, which iterates each pixel's difference from a
+//! high-precision reference orbit.
 //!
 //! The crate works with a device it creates itself ([`GpuContext`], headless) or
 //! with one created by eframe; [`device_descriptor`] makes both ask for the same
@@ -19,6 +21,7 @@
 mod codegen;
 mod context;
 mod formula;
+mod perturb;
 mod readback;
 mod target;
 mod timer;
@@ -26,6 +29,7 @@ mod timer;
 pub use codegen::{f32_literal, generate, validate, CodegenError, ShaderOptions, PRELUDE};
 pub use context::{adapter_summary, device_descriptor, BackendChoice, GpuContext, GpuError};
 pub use formula::{shader_options, FormulaParams, FormulaPass, FormulaShader};
+pub use perturb::{perturb_source, DeepOutcome, PerturbParams, PerturbPass, BAND_ROWS};
 pub use readback::{read_output_rgba, read_records};
 pub use target::{RenderTarget, OUTPUT_FORMAT};
 pub use timer::{GpuTimer, TimerWrites};

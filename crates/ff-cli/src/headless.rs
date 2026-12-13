@@ -6,13 +6,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ff_color::{ColorFrame, ColorPass, ColorSettings, Palette};
+use ff_core::bigfix::{frac_limbs_for, BigComplex};
+use ff_core::deep::{DeepFormula, DeepSettings, PerturbOptions};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
-use ff_core::{Location, PixelRecord, View, DEFAULT_MAX_ITER};
+use ff_core::{
+    FeComplex, InsideTrack, Location, OutsideTrack, PixelMap, PixelRecord, PrecisionMode, View,
+    DEFAULT_MAX_ITER,
+};
 use ff_formats::save::{self, SaveState};
 use ff_formula::builtins::{self, BuiltinType};
 use ff_render::{
-    read_output_rgba, read_records, BackendChoice, CodegenError, FormulaParams, FormulaPass,
-    GpuContext, GpuError, GpuTimer, RenderTarget,
+    read_output_rgba, read_records, BackendChoice, CodegenError, DeepOutcome, FormulaParams,
+    FormulaPass, GpuContext, GpuError, GpuTimer, PerturbParams, PerturbPass, RenderTarget,
 };
 use image::RgbaImage;
 
@@ -77,6 +82,11 @@ pub struct RenderRequest {
     pub fractal: Fractal,
     /// Where to look.
     pub location: Location,
+    /// The centre as decimal text when it has more digits than `location`
+    /// holds (deep zooms from `.par` files or the command line).
+    pub center_text: Option<[String; 2]>,
+    /// Arithmetic to iterate with; `None` picks it from the depth.
+    pub precision: Option<PrecisionMode>,
     /// Iteration limit; `None` scales [`DEFAULT_MAX_ITER`] with depth like the GUI.
     pub max_iter: Option<u32>,
     /// Color pass settings.
@@ -93,6 +103,8 @@ impl RenderRequest {
             height,
             fractal: Fractal::mandel(),
             location: Location::from_view(View::MANDELBROT_DEFAULT),
+            center_text: None,
+            precision: None,
             max_iter: None,
             colors: ColorSettings::default(),
             palette: Palette::default(),
@@ -118,6 +130,8 @@ impl RenderRequest {
             height,
             max_iter: Some(r.params.max_iter),
             location: r.location,
+            center_text: r.center_text,
+            precision: None,
             fractal: Fractal {
                 title: r.title,
                 program: r.program,
@@ -157,6 +171,7 @@ impl RenderRequest {
             functions: save::function_names(&f.params, fn_count),
             params: save::params_array(&f.params),
             location: self.location,
+            center_text: self.center_text.clone(),
             max_iter: self.max_iter(),
             bailout: f.params.bailout,
             bailout_test: f.params.bailout_test,
@@ -223,6 +238,101 @@ impl RenderRequest {
         }
     }
 }
+
+/// Fraction limbs that keep every digit of `text`.
+fn frac_limbs_for_text(text: &str) -> usize {
+    let digits = ff_formats::par::significant_digits(text) as f64;
+    ((digits * std::f64::consts::LOG2_10 + 64.0) / 64.0).ceil() as usize
+}
+
+/// What a deep-zoom render needs (see [`RenderRequest::deep_plan`]).
+#[derive(Clone, Debug)]
+pub struct DeepPlan {
+    /// The formula and its settings.
+    pub settings: DeepSettings,
+    /// The image centre at full precision.
+    pub center: BigComplex,
+    /// Pixel steps.
+    pub map: PixelMap,
+    /// Delta arithmetic.
+    pub mode: PrecisionMode,
+    /// Smooth colouring degree, if smooth.
+    pub smooth_degree: Option<f64>,
+}
+
+impl DeepPlan {
+    /// The perturbation pass parameters (reference at the centre).
+    pub fn params(&self, options: PerturbOptions) -> PerturbParams {
+        PerturbParams {
+            settings: self.settings,
+            map: self.map,
+            offset: FeComplex::ZERO,
+            smooth_degree: self.smooth_degree,
+            options,
+            floatexp: self.mode == PrecisionMode::PerturbationFloatExp,
+        }
+    }
+}
+
+impl RenderRequest {
+    /// The arithmetic this image is iterated with.
+    pub fn precision(&self) -> PrecisionMode {
+        self.precision.unwrap_or_else(|| {
+            PrecisionMode::for_map(&self.location.pixel_map([self.width, self.height]))
+        })
+    }
+
+    /// The centre at full precision, with enough fraction limbs for the
+    /// pixel size and for every digit of the centre as written.
+    pub fn deep_center(&self) -> Result<BigComplex, String> {
+        let map = self.location.pixel_map([self.width, self.height]);
+        let mut frac = frac_limbs_for(map.pixel_step());
+        if let Some([x, y]) = &self.center_text {
+            frac = frac.max(frac_limbs_for_text(x)).max(frac_limbs_for_text(y));
+            BigComplex::parse(x, y, frac).ok_or_else(|| format!("`{x}/{y}` is not a centre"))
+        } else {
+            Ok(BigComplex::from_complex(map.center, frac))
+        }
+    }
+
+    /// How to render this image by perturbation, or `None` when `f32` is
+    /// enough. An error says why a view that needs perturbation cannot have
+    /// it (the image is then rendered in `f32`, losing detail).
+    pub fn deep_plan(&self) -> Result<Option<DeepPlan>, String> {
+        let mode = self.precision();
+        if matches!(mode, PrecisionMode::F32 | PrecisionMode::CpuBignum) {
+            return Ok(None);
+        }
+        let name = self.fractal.builtin.map_or("formula", |t| t.name);
+        let formula = DeepFormula::for_builtin(name).ok_or_else(|| {
+            format!("`{name}` has no deep-zoom mode yet (mandel, julia, mandel4 and julia4 do)")
+        })?;
+        let params = self.formula_params();
+        let p = &params.program;
+        if p.inside_track != InsideTrack::FinalZ || p.outside_track != OutsideTrack::FinalZ {
+            return Err(
+                "this inside= or outside= mode follows the whole orbit, which deep zoom does not keep"
+                    .into(),
+            );
+        }
+        Ok(Some(DeepPlan {
+            settings: DeepSettings {
+                formula,
+                p1: p.p[0],
+                max_iter: p.effective_max_iter(),
+                bailout: p.bailout,
+                bailout_test: p.bailout_test,
+            },
+            center: self.deep_center()?,
+            map: params.map,
+            mode,
+            smooth_degree: p.smooth_degree,
+        }))
+    }
+}
+
+/// Glitch-correction rounds allowed per deep image by default.
+pub const MAX_CORRECTIONS: u32 = 16;
 
 /// Summary statistics in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -293,14 +403,45 @@ pub struct CycleBenchResult {
     pub gpu_ms: Option<Stats>,
 }
 
+/// Deep-zoom benchmark outcome (M4 target: 1e-100 at 1920×1080 with
+/// 100,000 iterations in under 10 s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeepBenchResult {
+    /// "Adapter · Backend".
+    pub adapter: String,
+    /// Image size.
+    pub size: [u32; 2],
+    /// Iteration limit used.
+    pub max_iter: u32,
+    /// `log10` of the magnification.
+    pub depth: f64,
+    /// Delta arithmetic.
+    pub mode: PrecisionMode,
+    /// Timed runs.
+    pub runs: usize,
+    /// Whole image (reference orbits, iteration, colors), per run.
+    pub total_ms: Stats,
+    /// Reference orbits and approximation tables, per run.
+    pub reference_ms: Stats,
+    /// The last run's details.
+    pub last: DeepOutcome,
+}
+
 /// The iterate and color passes on a headless device.
 #[derive(Debug)]
 pub struct HeadlessRenderer {
     ctx: GpuContext,
     iterate: FormulaPass,
+    perturb: PerturbPass,
     color: ColorPass,
     palette: Option<Palette>,
     timer: Option<GpuTimer>,
+    /// How the last deep-zoom image went.
+    pub last_deep: Option<DeepOutcome>,
+    /// Refinements for deep zoom (tests switch them off).
+    pub perturb_options: PerturbOptions,
+    /// Glitch-correction rounds allowed per deep image.
+    pub max_corrections: u32,
 }
 
 impl HeadlessRenderer {
@@ -308,15 +449,20 @@ impl HeadlessRenderer {
     pub fn new(backend: BackendChoice) -> Result<Self, GpuError> {
         let ctx = GpuContext::new_headless(backend)?;
         let iterate = FormulaPass::new(&ctx.device);
+        let perturb = PerturbPass::new(&ctx.device);
         let palette = Palette::default();
         let color = ColorPass::new(&ctx.device, &ctx.queue, &palette);
         let timer = GpuTimer::new(&ctx.device, &ctx.queue);
         Ok(Self {
             ctx,
             iterate,
+            perturb,
             color,
             palette: Some(palette),
             timer,
+            last_deep: None,
+            perturb_options: PerturbOptions::default(),
+            max_corrections: MAX_CORRECTIONS,
         })
     }
 
@@ -344,12 +490,30 @@ impl HeadlessRenderer {
         timed: bool,
     ) -> Result<(), CodegenError> {
         self.use_palette(&req.palette);
+        let params = req.formula_params();
+        let deep = match req.deep_plan() {
+            Ok(plan) => plan,
+            Err(reason) => {
+                log::warn!("{reason}; iterating in f32, which loses detail at this depth");
+                None
+            }
+        };
+        if let Some(plan) = &deep {
+            let outcome = self.perturb.render(
+                &self.ctx.device,
+                &self.ctx.queue,
+                target,
+                &plan.center,
+                &plan.params(self.perturb_options),
+                self.max_corrections,
+            )?;
+            if outcome.glitched_left > 0 {
+                log::warn!("{} pixels still glitched", outcome.glitched_left);
+            }
+            self.last_deep = Some(outcome);
+        }
         let device = &self.ctx.device;
         let queue = &self.ctx.queue;
-        let params = req.formula_params();
-        let shader = self
-            .iterate
-            .shader(device, &req.fractal.program, &params.program)?;
         let mut encoder = device.create_command_encoder(&wgpu_encoder_desc());
         let writes = if timed {
             self.timer.as_mut().and_then(GpuTimer::frame_writes)
@@ -357,11 +521,17 @@ impl HeadlessRenderer {
             None
         };
         let (first, last) = match writes {
+            Some(w) if deep.is_some() => (None, Some(w.only)),
             Some(w) => (Some(w.first), Some(w.last)),
             None => (None, None),
         };
-        self.iterate
-            .encode(device, queue, &mut encoder, target, &shader, &params, first);
+        if deep.is_none() {
+            let shader = self
+                .iterate
+                .shader(device, &req.fractal.program, &params.program)?;
+            self.iterate
+                .encode(device, queue, &mut encoder, target, &shader, &params, first);
+        }
         self.color.encode(
             device,
             queue,
@@ -451,6 +621,50 @@ impl HeadlessRenderer {
 }
 
 impl HeadlessRenderer {
+    /// Renders the deep image `req` `runs` times (the first run also compiles
+    /// the shader, so it is left out when there are more), timing each whole
+    /// image from reference orbit to colors.
+    pub fn bench_deep(
+        &mut self,
+        req: &RenderRequest,
+        runs: usize,
+    ) -> Result<DeepBenchResult, String> {
+        let plan = req
+            .deep_plan()?
+            .ok_or("this view is shallow enough for f32; zoom in or pass --precision")?;
+        let target = RenderTarget::new(&self.ctx.device, req.width, req.height);
+        let mut total = Vec::new();
+        let mut reference = Vec::new();
+        for i in 0..runs.max(1) + usize::from(runs > 1) {
+            let start = Instant::now();
+            self.encode_and_submit(&target, req, false)
+                .map_err(|e| e.to_string())?;
+            self.ctx.wait_idle();
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            if runs > 1 && i == 0 {
+                continue;
+            }
+            total.push(ms);
+            reference.extend(self.last_deep.as_ref().map(|d| d.reference_ms));
+        }
+        Ok(DeepBenchResult {
+            adapter: self.adapter_summary(),
+            size: [req.width, req.height],
+            max_iter: plan.settings.max_iter,
+            depth: req.location.view().mag.log10(),
+            mode: plan.mode,
+            runs: total.len(),
+            total_ms: Stats::of(&total).expect("at least one run"),
+            reference_ms: Stats::of(&reference).unwrap_or(Stats {
+                min: 0.0,
+                median: 0.0,
+                p95: 0.0,
+                mean: 0.0,
+            }),
+            last: self.last_deep.clone().unwrap_or_default(),
+        })
+    }
+
     /// Iterates `req` once, then re-runs only the color pass `warmup +
     /// frames` times while advancing the cycling position by `step` palette
     /// entries per frame, timing the last `frames`. This is what color cycling

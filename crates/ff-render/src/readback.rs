@@ -8,7 +8,7 @@ use ff_core::PixelRecord;
 use crate::RenderTarget;
 
 /// Blocks until `buffer` is mapped for reading, then returns a copy of its bytes.
-fn map_and_copy(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+pub(crate) fn map_and_copy(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
         // The receiver only goes away if this function already returned.

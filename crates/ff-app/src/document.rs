@@ -234,6 +234,7 @@ impl Document {
             functions: save::function_names(&self.params, self.fn_count()),
             params: save::params_array(&self.params),
             location: self.location(),
+            center_text: None,
             max_iter: self.max_iter(),
             bailout: self.params.bailout,
             bailout_test: self.params.bailout_test,

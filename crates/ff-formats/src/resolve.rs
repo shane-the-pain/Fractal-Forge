@@ -30,6 +30,8 @@ pub struct Resolved {
     pub params: ProgramParams,
     /// Where to look.
     pub location: Location,
+    /// The centre as written, when it has more digits than `location` holds.
+    pub center_text: Option<[String; 2]>,
     /// The built-in type, unless this is a formula.
     pub builtin: Option<&'static BuiltinType>,
     /// For a formula: the file it came from.
@@ -146,6 +148,7 @@ pub fn resolve_builtin(t: &'static BuiltinType, view: &ParView) -> Resolved {
         title: t.name.to_string(),
         program: t.program(&params.fns),
         params,
+        center_text: view.center_text.clone(),
         location: view.location.unwrap_or(Location::Corners {
             corners: t.corners,
             third: None,
@@ -215,6 +218,7 @@ pub fn resolve(
         title: format!("{} ({source})", program.name),
         program: Arc::new(program),
         params,
+        center_text: view.center_text.clone(),
         location: view.location.unwrap_or(Location::Corners {
             corners: FORMULA_CORNERS,
             third: None,

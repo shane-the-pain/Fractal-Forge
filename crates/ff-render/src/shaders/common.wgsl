@@ -1,39 +1,15 @@
 // Fractal Forge, a GPU fractal explorer inspired by Fractint.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Prelude for generated formula shaders (see codegen.rs): parameters, records,
-// f32 elementary functions, complex math, random numbers and bailout helpers.
+// Shared by the iterate passes (formula and perturbation): records, f32
+// elementary functions, complex math, random numbers and record helpers. Each
+// pass supplies `params` (with size, max_iter, bailout and smooth_degree) and
+// the `records` binding.
 //
 // Everything here mirrors the f32 path of ff-formula operation for operation:
 // the f_* functions are ff_formula::fmath and the c_* functions are
 // ff_formula::cmath. Keep them in step; the GPU/CPU agreement tests and the
 // constant check in codegen.rs catch drift.
-
-struct Params {
-    size: vec2<u32>,          // active image size in pixels (row stride = size.x)
-    max_iter: u32,
-    options: u32,             // OPT_* bits
-    center: vec2<f32>,        // complex point at the middle of the image
-    step_x: vec2<f32>,        // complex step for one pixel to the right
-    step_y: vec2<f32>,        // complex step for one pixel up
-    bailout: f32,             // the bailout limit (Fractint's rqlim)
-    smooth_degree: f32,       // degree for smooth colouring
-    p1: vec2<f32>,
-    p2: vec2<f32>,
-    p3: vec2<f32>,
-    p4: vec2<f32>,
-    p5: vec2<f32>,
-    scrnmax: vec2<f32>,       // `scrnmax`
-    frame_center: vec2<f32>,  // `center`
-    magxmag: vec2<f32>,       // `magxmag`
-    rotskew: vec2<f32>,       // `rotskew`
-    rand_seed: u32,
-    ismand: f32,
-    proximity: f32,           // Fractint's closeprox (epscross, fmod)
-    closenuff: f32,           // periodicity tolerance (inside=period)
-    period_incr: u32,         // saves before the period check lengthens its interval
-    _pad: u32,
-}
 
 struct Record {
     iter: f32,            // smooth iteration count, negative = inside
@@ -44,6 +20,7 @@ struct Record {
 
 const FLAG_ESCAPED: u32 = 1u;
 const FLAG_MAX_ITER: u32 = 2u;
+const FLAG_GLITCH: u32 = 4u;
 const FLAG_PERIOD: u32 = 8u;
 const FLAG_INTERIOR_SHORTCUT: u32 = 16u;
 const ROOT_SHIFT: u32 = 5u;
@@ -56,8 +33,6 @@ const SMOOTH_EXTRA_STEPS: u32 = 6u;
 const SMOOTH_TARGET: f32 = 1e10f;
 const SMOOTH_LIMIT: f32 = 1e30f;
 
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> records: array<Record>;
 
 // ---- f32 elementary functions (ff_formula::fmath) ----
 
@@ -485,14 +460,6 @@ fn c_srand(a: vec2<f32>, state: ptr<function, u32>) -> vec2<f32> {
 }
 
 // ---- pixels and records ----
-
-// ff_core::PixelMap::pixel_f32
-fn pixel_coord(col: u32, row: u32) -> vec2<f32> {
-    let half_size = vec2<f32>(params.size) * 0.5;
-    let px = f32(col) + 0.5 - half_size.x;
-    let py = half_size.y - (f32(row) + 0.5);
-    return params.center + px * params.step_x + py * params.step_y;
-}
 
 fn in_cardioid_or_bulb(c: vec2<f32>) -> bool {
     let x = c.x - 0.25;

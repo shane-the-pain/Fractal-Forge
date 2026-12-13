@@ -15,9 +15,14 @@
 //!   "Formula compilation"), run by the GPU code generator and the CPU interpreter.
 //! * [`random`]: the per-pixel random numbers behind the formula variable `rand`.
 //! * [`coloring`]: Fractint's inside and outside coloring modes.
+//! * [`bigfix`], [`floatexp`] and [`deep`]: arbitrary precision, extended
+//!   range numbers and the perturbation algorithm behind deep zoom.
 
+pub mod bigfix;
 pub mod coloring;
 pub mod complex;
+pub mod deep;
+pub mod floatexp;
 pub mod ir;
 pub mod precision;
 pub mod random;
@@ -25,8 +30,10 @@ pub mod record;
 pub mod reference;
 pub mod view;
 
+pub use bigfix::{BigComplex, BigFix};
 pub use coloring::{InsideMode, InsideTrack, OutsideMode, OutsideTrack};
 pub use complex::Complex;
+pub use floatexp::{FeComplex, FloatExp};
 pub use ir::{BailoutTest, Func, Predef, Program, ProgramParams, Symmetry};
 pub use precision::PrecisionMode;
 pub use record::{PixelRecord, RecordFlags};
