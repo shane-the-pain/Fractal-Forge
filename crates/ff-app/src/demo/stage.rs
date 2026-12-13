@@ -740,8 +740,8 @@ pub fn read_rgba8(
     if let Ok(data) = staging.get_mapped_range(..) {
         for row in 0..h as usize {
             let start = row * padded as usize;
-            for px in data[start..start + unpadded as usize].chunks_exact(2) {
-                let v = half::f16::from_le_bytes([px[0], px[1]]).to_f32();
+            for px in data[start..start + unpadded as usize].as_chunks::<2>().0 {
+                let v = half::f16::from_le_bytes(*px).to_f32();
                 out.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
             }
         }

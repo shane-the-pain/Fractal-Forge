@@ -229,7 +229,7 @@ impl FlashMeter {
         let mut counts = [[0u32; GRID]; GRID];
         for (y, row) in rgba.chunks_exact(w * 4).take(h).enumerate() {
             let ty = (y * GRID / h).min(GRID - 1);
-            for (x, px) in row.chunks_exact(4).enumerate() {
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
                 let tx = (x * GRID / w).min(GRID - 1);
                 let l = 0.2126 * self.linear[px[0] as usize]
                     + 0.7152 * self.linear[px[1] as usize]

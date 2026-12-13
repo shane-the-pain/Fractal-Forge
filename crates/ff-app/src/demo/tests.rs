@@ -614,8 +614,10 @@ fn explore_from_here_in_every_scene_saves_and_reloads() {
             if let Some(gpu) = &gpu {
                 let again = render(gpu, &reopened, size);
                 let differ = pixels
-                    .chunks_exact(4)
-                    .zip(again.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(again.as_chunks::<4>().0)
                     .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 2))
                     .count();
                 // Past f64 depths the saved center has 8 more digits than
@@ -627,7 +629,9 @@ fn explore_from_here_in_every_scene_saves_and_reloads() {
                     "{scene}: {differ} pixels differ after reopening"
                 );
                 let lit = pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|p| p[..3] != pixels[..3])
                     .count();
                 assert!(lit > 50, "{scene}: a blank image");

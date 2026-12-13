@@ -376,7 +376,9 @@ mod tests {
     /// Mean brightness, 0 to 255.
     fn mean(rgba: &[u8]) -> f64 {
         let sum: f64 = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2]))
             .sum();
         sum / (rgba.len() / 4 * 3) as f64
