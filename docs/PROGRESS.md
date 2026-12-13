@@ -15,8 +15,9 @@ Each milestone is one squash commit on `main`, so any of them can be checked out
 | M4 Deep zoom | `989b01f` | [#5](https://github.com/shane-the-pain/Fractal-Forge/pull/5) |
 | M5 GUI polish and v1.0 | `cd1ef24` | [#6](https://github.com/shane-the-pain/Fractal-Forge/pull/6) |
 | M6 Extended types (v1.1) | `e2660e4` | [#7](https://github.com/shane-the-pain/Fractal-Forge/pull/7) |
+| M7a Demos: player and format | `548b630` | [#10](https://github.com/shane-the-pain/Fractal-Forge/pull/10) |
 
-To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`) can be added by the owner; this repository's automation cannot push tags.
+To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`, then `m7a` and so on) can be added by the owner; this repository's automation cannot push tags.
 
 ## Left for the owner
 
@@ -27,6 +28,7 @@ Every milestone is merged. These need a person, a machine or an account that aut
 - **M5: a signed and notarized `.dmg`.** Needs an Apple Developer ID; see `packaging/macos/build-dmg.sh`.
 - **M6: Fractint GIF import** (a P2 item) was deferred; see DECISIONS.md.
 - **Movies need ffmpeg** for MP4 and GIF (`brew install ffmpeg`); without it the app saves PNG frames.
+- **M7b: the Tour's hallway test.** A new user should finish the Tour in under 10 minutes without help; note who, how long and where they got stuck under M7b below.
 
 ## M0 Skeleton
 
@@ -211,3 +213,27 @@ Scope (`docs/specs/demos.md`): demo format reader and validation, timeline evalu
   - Evidence: `fuzz/fuzz_targets/demo.rs` parses, writes back and parses again; CI's fuzz job runs it for 60 s, seeded with the bundled demos and the test fixtures. `ff-formats/tests/no_panic.rs` `mutated_demo_files_never_panic` runs 4,000 mutations of the bundled demos on every test run.
 - [x] `ff-cli demo <file> --check` passes for bundled demos and fails with a located message for a broken fixture
   - Evidence: `ff-cli/tests/cli.rs` `demo_check_passes_bundled_demos_and_locates_mistakes`: `ff-cli demo sample --check` succeeds; the broken fixture fails with `broken.ffdemo:10:` (`no command `Fly``) and `broken.ffdemo:11:10: unknown anchor `tab:Colours``.
+
+## M7b Demos: the Tour
+
+Scope (`docs/specs/demos.md`): the twelve-step tutorial, with events, Show me for each step, resume, and the bookmark clean-up.
+
+| Scope item | Evidence |
+| --- | --- |
+| Twelve steps | `crates/ff-formats/demos/tour.ffdemo` and `tour.par`, written for this project: Welcome, Zoom, Zoom box, Pan, Undo and History, Julia sets, Back again, Parameters, Color, Other fractals, Keep it, Where next. Shortcuts in the text are key chips read from the command table, so each platform sees its own. `ff-cli demo tour --check`: "tour: "Tour", tour (12 steps), 12 steps, 3 scenes: ok" |
+| Events and `until` conditions | `ff-app` `demo/progress.rs` watches the document and the app's events: commands run (menu, toolbar, keys), a zoom box applied, History used, a bookmark made. Magnification and pan count from the step's start; pans are measured in view widths at full precision, so they work deep; being in a Julia set or cycling counts as soon as it is true. Tests `demo::progress::tests::*` (`zooms_and_pans_count_from_the_steps_start`, `deep_pans_are_measured_at_full_precision`, `julia_toggles_are_states_and_not_type_changes`, `colors_parameters_and_events`) |
+| Show me | `ff-app` `demo/show.rs` plays a step's `show_me` items one after another: camera glides, a zoom box drawn and then applied, a parameter scrubbed, a palette, a scene, the Julia preview with a pointer, highlights and pauses. Commands go through the app's own command table, so they count as if the user ran them, and one that is already on or not available is skipped. Tests `demo::show::tests::*` and the per-step tests below |
+| Done, then the next step | A met step shows "✔ Done" and moves on after 1.5 s; Back to a done step stays there. Test `steps_done_early_pass_and_back_does_not_bounce` |
+| Resume | Leaving the Tour part way, with Esc or Skip, remembers the step in the settings file; Help > "Resume the tour" starts there, and finishing forgets it. Test `a_tour_left_part_way_resumes_there` |
+| Bookmark clean-up | Show me's bookmark is named on the following cards with a "Remove it" button that deletes it; the user's own bookmarks are never offered. Test `show_me_offers_to_remove_its_bookmark` |
+| Welcome window and Help menu | The first-run Welcome window has "▶ Take the tour (8 min)" (Settings > Demos > "Offer the tour on first run" turns it off); Help > "Take the tour". Test `the_welcome_window_offers_the_tour` |
+| For demo authors | `fractal-forge --demo tour --demo-step N` starts at step N, and `--window WxH` sets the window's size at start (used for the screenshots below) |
+
+- [x] Each step's `until` condition is met by a simulated user action and by its Show me (unit test per step, driving the player with synthetic events)
+  - Evidence: `app::tour_tests::tour_step_2_zoom`, `tour_step_3_zoom_box`, `tour_step_4_pan`, `tour_step_5_undo`, `tour_step_6_julia`, `tour_step_7_back_again`, `tour_step_8_parameters`, `tour_step_9_color`, `tour_step_10_other_fractals` and `tour_step_11_keep_it`, one for each step that waits for something. Each drives the whole app through egui's input (no window or GPU, a clock that moves one frame at a time) twice: once doing what the card says with synthetic events (a pinch, a dragged zoom box, a right-drag, Cmd/Ctrl+Z after a settled zoom, hovering with the preview on and pressing Space, Space again, dragging the Max iterations label, a palette and C, T then typing a type name and Enter, Cmd/Ctrl+D), and once pressing Show me. Both times the step is not met before, is met after, and moves on to the next step. Steps 1 and 12 wait for Next and for a button: `the_first_step_waits_for_next_and_the_last_ends_with_its_buttons`.
+- [x] Every anchor in the tour resolves to a visible widget at window sizes 1280×800 and 2560×1600 (screenshots in `docs/screenshots/m7-tour-*.png`)
+  - Evidence: `app::tour_tests::every_tour_anchor_is_visible_at_both_window_sizes`: at both sizes and at every step, each anchor and Show me highlight is drawn, at least 4 points across and wholly on screen; fields and tabs lie inside the Inspector, History and Bookmarks inside the Library; the coach mark is on screen and never covers what it points at (each anchor of a step in turn). Screenshots of all twelve steps in the app on Linux (Xvfb, lavapipe), started with `--demo tour --demo-step N --window WxH`: `docs/screenshots/m7-tour-1280x800.png` and `docs/screenshots/m7-tour-2560x1600.png`, and step 8 at full size, `docs/screenshots/m7-tour-parameters.png` (the card beside Max iterations, its ring on the field).
+- [x] The app stays fully usable during the tour, and Skip/Esc work at every step
+  - Evidence: `app::tour_tests::the_app_stays_usable_during_the_tour` (tool keys, zoom keys, dragging the view, the keyboard sheet and its Esc all work during a step; only an Esc nothing else wants leaves) and `skip_and_esc_leave_at_every_step_and_put_everything_back`: at each of the twelve steps, after the user zoomed and started cycling, both Esc and Skip end the Tour and the document, History, dock layout, Inspector tab and settings equal what they were before it started (the step to resume at is the one setting that changes).
+- [ ] Owner check: a new user finishes the tour in under 10 minutes without help (hallway test, recorded in PROGRESS.md)
+  - Left for the owner (see "Left for the owner" above).

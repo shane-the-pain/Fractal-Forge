@@ -207,7 +207,7 @@ impl Plan {
 }
 
 /// The camera move of a step that starts at `doc`.
-fn camera_path(
+pub(crate) fn camera_path(
     c: &Camera,
     doc: &Document,
     scenes: &SceneLibrary,

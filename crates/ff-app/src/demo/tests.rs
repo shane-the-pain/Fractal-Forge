@@ -22,6 +22,7 @@ struct World {
     view: CanvasState,
     cycling: Cycling,
     preview: bool,
+    bookmarks: crate::bookmarks::Bookmarks,
 }
 
 impl World {
@@ -60,6 +61,7 @@ impl World {
                 speed: 8.0,
             },
             preview: true,
+            bookmarks: crate::bookmarks::Bookmarks::default(),
         }
     }
 
@@ -73,6 +75,7 @@ impl World {
             view: &mut self.view,
             cycling: &mut self.cycling,
             julia_preview: &mut self.preview,
+            bookmarks: &mut self.bookmarks,
         }
     }
 
@@ -252,7 +255,7 @@ fn esc_at_any_step_restores_everything() {
         for step in 0..loaded.0.steps.len() {
             let mut world = World::lived_in();
             let before = world.fingerprint();
-            let mut player = Player::start(loaded.clone(), &mut world.host()).unwrap();
+            let mut player = Player::start(loaded.clone(), &mut world.host(), 0).unwrap();
             run(&mut player, &mut world, vec![Command::Seek(step)]);
             for _ in 0..25 {
                 player.tick(&mut world.host(), 0.1);
@@ -279,7 +282,7 @@ fn keeping_the_view_adds_one_history_entry() {
     for loaded in all_demos() {
         let mut world = World::lived_in();
         let before = World::lived_in();
-        let mut player = Player::start(loaded, &mut world.host()).unwrap();
+        let mut player = Player::start(loaded, &mut world.host(), 0).unwrap();
         for _ in 0..40 {
             player.tick(&mut world.host(), 0.25);
         }
@@ -311,7 +314,7 @@ fn keeping_the_view_adds_one_history_entry() {
 fn a_showcase_plays_to_its_end_card_without_touching_history() {
     let mut world = World::lived_in();
     let history = world.history.fingerprint();
-    let mut player = Player::start(format::open("sample").unwrap(), &mut world.host()).unwrap();
+    let mut player = Player::start(format::open("sample").unwrap(), &mut world.host(), 0).unwrap();
     assert!(player.is_showcase() && player.stage());
     assert!(!world.cycling.playing, "cycling follows the timeline");
     let total = player.demo.seconds();
@@ -339,7 +342,7 @@ fn a_showcase_plays_to_its_end_card_without_touching_history() {
 #[test]
 fn showcase_keys_pause_change_scenes_and_go_no_further() {
     let mut world = World::lived_in();
-    let mut player = Player::start(format::open("sample").unwrap(), &mut world.host()).unwrap();
+    let mut player = Player::start(format::open("sample").unwrap(), &mut world.host(), 0).unwrap();
     // Space pauses: the clock stops, and the control bar stays up.
     let commands = press(&mut player, &[Key::Space]);
     assert!(commands.contains(&Command::TogglePause));
@@ -375,7 +378,7 @@ fn showcase_keys_pause_change_scenes_and_go_no_further() {
 #[test]
 fn a_tour_steps_with_next_and_back_and_its_buttons_end_it() {
     let mut world = World::lived_in();
-    let mut player = Player::start(tour(), &mut world.host()).unwrap();
+    let mut player = Player::start(tour(), &mut world.host(), 0).unwrap();
     assert!(!player.is_showcase() && !player.stage());
     assert!(player.records_history());
     // The first step loads its scene with its look on the live document.

@@ -1,0 +1,18 @@
+; Scenes for the Tour (tour.ffdemo). Written for Fractal Forge; free to
+; copy and change.
+
+Start {
+  ; The whole Mandelbrot set, as Fractal Forge opens.
+  reset type=mandel center-mag=-0.5/0/0.6666667 maxiter=500
+}
+
+JuliaSpot {
+  ; The Seahorse valley, where the Julia sets curl into spirals.
+  reset type=mandel center-mag=-0.7453/0.1127/2.5 maxiter=500
+}
+
+NewtonBasin {
+  ; Newton's method for z^5 = 1: five basins of attraction, one per root,
+  ; striped by how many steps each point takes.
+  reset type=newtbasin corners=-1.6/1.6/-1.2/1.2 params=5/1 maxiter=60
+}

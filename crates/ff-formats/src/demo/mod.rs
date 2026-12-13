@@ -1144,13 +1144,22 @@ pub struct Bundled {
 }
 
 /// The demos that come with Fractal Forge, in picker order.
-pub const BUNDLED: &[Bundled] = &[Bundled {
-    id: "sample",
-    file: "sample.ffdemo",
-    text: include_str!("../../demos/sample.ffdemo"),
-    par_file: "sample.par",
-    par_text: include_str!("../../demos/sample.par"),
-}];
+pub const BUNDLED: &[Bundled] = &[
+    Bundled {
+        id: "tour",
+        file: "tour.ffdemo",
+        text: include_str!("../../demos/tour.ffdemo"),
+        par_file: "tour.par",
+        par_text: include_str!("../../demos/tour.par"),
+    },
+    Bundled {
+        id: "sample",
+        file: "sample.ffdemo",
+        text: include_str!("../../demos/sample.ffdemo"),
+        par_file: "sample.par",
+        par_text: include_str!("../../demos/sample.par"),
+    },
+];
 
 /// The bundled demo `id`.
 pub fn bundled(id: &str) -> Option<&'static Bundled> {

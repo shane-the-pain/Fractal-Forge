@@ -17,7 +17,7 @@ use crate::navigate::Tool;
 pub const FILE_NAME: &str = "settings.toml";
 
 /// What Fractal Forge remembers between runs.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Folders the Library indexes, such as an old Fractint folder.
@@ -40,6 +40,29 @@ pub struct Settings {
     pub julia_preview: bool,
     /// Undo history length (0 means the default).
     pub history_limit: usize,
+    /// The Welcome window offers the Tour (first run).
+    pub offer_tour: bool,
+    /// The Tour step to resume at, after leaving the Tour part way.
+    pub tour_step: Option<usize>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            library_folders: Vec::new(),
+            asked_for_fractint_folder: false,
+            last_par_file: None,
+            last_image_dir: None,
+            light_theme: false,
+            quality: Quality::default(),
+            tool: Tool::default(),
+            crosshair: false,
+            julia_preview: false,
+            history_limit: 0,
+            offer_tour: true,
+            tour_step: None,
+        }
+    }
 }
 
 /// Undo history length unless the settings say otherwise.
@@ -136,6 +159,8 @@ mod tests {
             crosshair: true,
             julia_preview: true,
             history_limit: 50,
+            offer_tour: false,
+            tour_step: Some(4),
         };
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), s);
@@ -144,6 +169,9 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert!(loaded.asked_for_fractint_folder);
         assert!(loaded.library_folders.is_empty());
+        // Settings files from before the Tour offer it.
+        assert!(loaded.offer_tour);
+        assert_eq!(loaded.tour_step, None);
         // A broken file gives the defaults.
         std::fs::write(&path, "library_folders = [").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());

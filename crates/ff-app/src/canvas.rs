@@ -1221,6 +1221,9 @@ pub struct CanvasInfo {
     pub dropped: Option<Pick>,
     /// Where the canvas is, in points.
     pub rect: Option<Rect>,
+    /// A zoom box (dragged, or Fractint's keyboard box) was applied this
+    /// frame.
+    pub box_applied: bool,
 }
 
 /// Most orbit points traced.
@@ -1254,6 +1257,7 @@ pub fn canvas_ui(
     doc.sync_precise_center();
     let mut frame = LocalFrame::new(size_px, doc.view.mag, doc.frame_terms);
     let modifiers = ui.input(|i| i.modifiers);
+    let mut box_applied = false;
 
     // Right and middle drags always pan; a left drag does what the tool says.
     let input = !state.locked;
@@ -1278,6 +1282,7 @@ pub fn canvas_ui(
                 if (ax - bx).abs() > 4.0 && (ay - by).abs() > 4.0 {
                     let zoom_in = !(modifiers.alt || modifiers.ctrl);
                     frame.zoom_to_box([ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)], zoom_in);
+                    box_applied = true;
                 }
             }
         }
@@ -1354,6 +1359,7 @@ pub fn canvas_ui(
                 if out || i.consume_key(Modifiers::NONE, Key::Enter) {
                     frame.zoom_to_box(zb.rect(size_px), !out);
                     state.zoom_box = None;
+                    box_applied = true;
                 } else if i.consume_key(Modifiers::NONE, Key::Escape) {
                     state.zoom_box = None;
                 }
@@ -1492,6 +1498,7 @@ pub fn canvas_ui(
         cursor,
         dropped,
         rect: Some(rect),
+        box_applied,
     }
 }
 

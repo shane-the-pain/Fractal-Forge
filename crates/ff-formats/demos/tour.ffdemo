@@ -1,0 +1,157 @@
+# The Tour: twelve steps through the real app. Each step points at a
+# control, waits until the user has tried it, and has a Show me button that
+# does it for them. Written for Fractal Forge; free to copy and change. The
+# format is described in docs/specs/demos.md.
+
+[demo]
+id = "tour"
+title = "Tour"
+kind = "tour"
+summary = "About eight minutes: zoom, pan, undo, Julia sets, color, other fractals and keeping what you find, in the real app."
+seed = 1
+par = "tour.par"
+format = 1
+
+[[step]]
+name = "Welcome"
+load = "Start"
+look = { mode = "log", palette = "Forge", density = 1.25, offset = 0.15, auto_max_iter = true }
+title = "Welcome to Fractal Forge"
+text = """
+This is the **Mandelbrot set**, drawn live on your graphics card. Everything you see is computed as you watch; nothing here is a video.
+
+Each step of this tour asks you to try one thing and moves on when you have. **Show me** does it for you, and Esc leaves the tour at any time and puts everything back."""
+anchor = "canvas"
+
+[[step]]
+name = "Zoom"
+title = "Zoom"
+text = """
+Scroll, or pinch on a trackpad, to zoom in where the pointer is.
+
+Try the ringed spot: the **Seahorse valley**. Zoom in a few times."""
+anchor = "canvas"
+mark = { at = [-0.7435, 0.1314] }
+until = { event = "zoomed", factor = 4.0 }
+show_me = [{ camera = { zoom = 8.0, at = [-0.7435, 0.1314], seconds = 2.5 } }]
+
+[[step]]
+name = "Zoom box"
+title = "Draw a box"
+text = """
+With the zoom box tool, drag a box around anything that looks interesting. The box becomes the whole view."""
+anchor = ["action:ToolBox", "canvas"]
+until = { event = "zoom_box_applied" }
+show_me = [
+  { action = "ToolBox" },
+  { zoom_box = [0.38, 0.36, 0.62, 0.64], seconds = 1.6 },
+]
+
+[[step]]
+name = "Pan"
+title = "Move around"
+text = """
+Drag with the right mouse button, or scroll with two fingers on a trackpad, to move the view. The arrow keys move it too."""
+anchor = "canvas"
+until = { event = "panned", fraction = 0.2 }
+show_me = [
+  { camera = { pan = [-0.25, 0.0], seconds = 1.2 } },
+  { camera = { pan = [0.25, 0.0], seconds = 1.2 } },
+]
+
+[[step]]
+name = "Undo and History"
+title = "Undo, and History"
+text = """
+Lost? {key:Undo} goes back, and {key:Redo} forward again.
+
+**History**, under the Library, keeps a thumbnail of every view. Click one to go back to it."""
+anchor = ["action:Undo", "panel:History"]
+until = { event = "history_used" }
+show_me = [
+  { camera = { zoom = 2.0, seconds = 1.0 } },
+  { wait = 0.7 },
+  { action = "Undo" },
+  { highlight = "panel:History" },
+  { wait = 0.8 },
+]
+
+[[step]]
+name = "Julia sets"
+title = "Julia sets"
+text = """
+Every point of the Mandelbrot set has a **Julia set** of its own.
+
+Turn on the preview with {key:JuliaPreview} and move the pointer over the set to see them change, then press {key:JuliaToggle} to jump into the one under the pointer."""
+anchor = ["action:JuliaPreview", "canvas"]
+until = { event = "julia_toggled", to = "julia" }
+show_me = [
+  { load = "JuliaSpot" },
+  { preview_at = [-0.7453, 0.1127] },
+  { wait = 1.4 },
+  { action = "JuliaToggle", at = [-0.7453, 0.1127] },
+]
+
+[[step]]
+name = "Back again"
+title = "And back"
+text = """
+Press {key:JuliaToggle} again to return to the Mandelbrot set, right where you were."""
+anchor = "canvas"
+until = { event = "julia_toggled", to = "mandelbrot" }
+show_me = [{ action = "JuliaToggle" }]
+
+[[step]]
+name = "Parameters"
+title = "Parameters"
+text = """
+Every number in the Inspector can be dragged, or clicked and typed.
+
+Drag **Max iterations** to the right and watch fine detail appear along the edge of the set."""
+anchor = ["tab:Parameters", "field:max_iter"]
+until = { event = "param_changed", name = "max_iter" }
+show_me = [{ set = { target = "max_iter", from = 250.0, to = 2000.0, seconds = 2.5 } }]
+
+[[step]]
+name = "Color"
+title = "Color"
+text = """
+Color is a separate pass, so changing it is instant: nothing is computed again.
+
+Pick a palette, then press {key:CyclePlay} to cycle it."""
+anchor = ["field:palette", "action:CyclePlay"]
+until = { all = [{ event = "palette_changed" }, { event = "cycling", on = true }] }
+show_me = [{ palette = "Ice" }, { wait = 0.8 }, { action = "CyclePlay" }]
+
+[[step]]
+name = "Other fractals"
+title = "Other fractals"
+text = """
+Fractal Forge has more than 50 fractal types, plus L-systems, IFS fractals and strange attractors.
+
+Pick one in the **Library**, or press {key:ChooseType} to choose a type by name."""
+anchor = "panel:Library"
+until = { event = "type_changed" }
+show_me = [{ load = "NewtonBasin" }]
+
+[[step]]
+name = "Keep it"
+title = "Keep what you find"
+text = """
+Bookmark a view with {key:Bookmark}; bookmarks appear in the Library. Save its parameters with {key:SavePar}, or export a large image with {key:Export}."""
+anchor = ["action:Bookmark", "panel:Bookmarks"]
+until = { event = "bookmarked" }
+show_me = [{ action = "Bookmark" }]
+
+[[step]]
+name = "Where next"
+title = "Where next?"
+text = """
+That's the tour. Some things to try next:
+
+- The **Evolver** breeds variations of your image.
+- **Export movie** makes a zoom or a color-cycling video.
+- **Keyboard** lists every key.
+
+Keep the view you have now, or go back to where you were before the tour."""
+buttons = ["Evolver", "ExportMovie", "Keyboard", "keep", "back"]

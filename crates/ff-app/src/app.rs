@@ -45,6 +45,7 @@ macro_rules! host {
             view: &mut $app.view,
             cycling: &mut $app.colors.cycling,
             julia_preview: &mut $app.julia_preview,
+            bookmarks: &mut $app.bookmarks,
         }
     };
 }
@@ -124,6 +125,17 @@ pub fn default_dock() -> DockState<Tab> {
 /// Thumbnail tag for a bookmark being made.
 const BOOKMARK_THUMB: u64 = u64::MAX;
 
+/// An answer in the first-run Welcome window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Welcome {
+    /// Choose a Fractint folder.
+    Folder,
+    /// Not now.
+    NotNow,
+    /// Take the tour.
+    Tour,
+}
+
 /// How long the interface takes per frame.
 #[derive(Debug, Default)]
 struct FrameStats {
@@ -184,10 +196,28 @@ pub struct ForgeApp {
     julia_preview: bool,
     focus_search: bool,
     stats: FrameStats,
-    /// The demo playing, if any.
+    /// The demo playing, if any, and where it came from.
     player: Option<Player>,
+    player_source: Option<demo::Source>,
     demo_picker: DemoPicker,
+    /// What the app did since the Tour last looked (`until` events).
+    demo_events: Vec<demo::Event>,
+    /// Where settings are saved (none in tests).
+    settings_path: Option<PathBuf>,
+    /// Tests: the clock History settles by, advanced frame by frame.
+    #[cfg(test)]
+    test_clock: Option<Instant>,
+    /// Tests: commands that need the GPU are enabled without one (the
+    /// test does the GPU's part).
+    #[cfg(test)]
+    test_gpu: bool,
 }
+
+/// The bundled Tour's id.
+const TOUR: &str = "tour";
+
+#[cfg(test)]
+mod tour_tests;
 
 impl std::fmt::Debug for ForgeApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -201,12 +231,12 @@ impl std::fmt::Debug for ForgeApp {
 impl ForgeApp {
     /// Builds the app on eframe's wgpu device, opening `file` (and its entry
     /// `entry`) if given, and playing `demo` (a bundled demo's id or a
-    /// `.ffdemo` file) if given.
+    /// `.ffdemo` file) from the given step if given.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         file: Option<PathBuf>,
         entry: Option<String>,
-        demo: Option<String>,
+        demo: Option<(String, usize)>,
     ) -> Self {
         theme::install(&cc.egui_ctx);
         // Cmd/Ctrl +/- zoom the fractal, not the interface.
@@ -246,11 +276,41 @@ impl ForgeApp {
         for folder in &settings.library_folders {
             library.add_folder(folder.clone());
         }
+        let mut app = Self::build(
+            settings,
+            Settings::path(),
+            library,
+            Bookmarks::load(),
+            (renderer, preview, gpu_error),
+        );
+        if let Some(file) = file {
+            match entry {
+                Some(entry) => app
+                    .library
+                    .open_and_apply(&file, Some(&entry), &mut app.doc),
+                None => app.library.open_file(&file, &mut app.doc),
+            }
+        }
+        if let Some((arg, step)) = demo {
+            app.start_demo_at(demo::Source::from_arg(&arg), step);
+        }
+        app
+    }
+
+    /// The app around its parts, with no demo playing.
+    fn build(
+        settings: Settings,
+        settings_path: Option<PathBuf>,
+        library: Library,
+        bookmarks: Bookmarks,
+        gpu: (Option<CanvasRenderer>, Option<JuliaPreview>, Option<String>),
+    ) -> Self {
+        let (renderer, preview, gpu_error) = gpu;
         let doc = Document::default();
         let mut history = History::new(&doc);
         history.limit = settings.history_len();
         let view = CanvasState::new(settings.tool, settings.quality, settings.crosshair);
-        let mut app = Self {
+        Self {
             dock: default_dock(),
             doc,
             library,
@@ -268,7 +328,7 @@ impl ForgeApp {
             movie: MovieDialog::default(),
             evolver: Evolver::default(),
             history,
-            bookmarks: Bookmarks::load(),
+            bookmarks,
             pending_bookmark: None,
             show_keyboard: false,
             show_settings: false,
@@ -277,30 +337,48 @@ impl ForgeApp {
             focus_search: false,
             stats: FrameStats::default(),
             player: None,
+            player_source: None,
             demo_picker: DemoPicker::default(),
-        };
-        if let Some(file) = file {
-            match entry {
-                Some(entry) => app
-                    .library
-                    .open_and_apply(&file, Some(&entry), &mut app.doc),
-                None => app.library.open_file(&file, &mut app.doc),
-            }
+            demo_events: Vec::new(),
+            settings_path,
+            #[cfg(test)]
+            test_clock: None,
+            #[cfg(test)]
+            test_gpu: false,
         }
-        if let Some(arg) = demo {
-            app.start_demo(demo::Source::from_arg(&arg));
-        }
-        app
     }
 
-    /// Plays a demo (ending any demo playing first). A demo that does not
-    /// load opens the picker on its errors instead.
+    /// The time History settles by.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = self.test_clock {
+            return t;
+        }
+        Instant::now()
+    }
+
+    /// Whether commands that render (bookmarks, saving, export) can run.
+    fn has_gpu(&self) -> bool {
+        #[cfg(test)]
+        if self.test_gpu {
+            return true;
+        }
+        self.renderer.is_some()
+    }
+
+    /// Plays a demo from its start (ending any demo playing first). A demo
+    /// that does not load opens the picker on its errors instead.
     fn start_demo(&mut self, source: demo::Source) {
+        self.start_demo_at(source, 0);
+    }
+
+    /// Plays a demo from step `first`.
+    fn start_demo_at(&mut self, source: demo::Source, first: usize) {
         if self.player.is_some() {
             self.end_demo(Exit::Restore, Then::Nothing);
         }
         let started = source.load().and_then(|loaded| {
-            Player::start(loaded, &mut host!(self)).map_err(|message| {
+            Player::start(loaded, &mut host!(self), first).map_err(|message| {
                 vec![ff_formats::demo::DemoError {
                     file: None,
                     line: 0,
@@ -315,10 +393,19 @@ impl ForgeApp {
                 self.show_keyboard = false;
                 self.show_settings = false;
                 self.type_picker = None;
+                self.welcome = false;
                 self.player = Some(player);
+                self.player_source = Some(source);
+                self.demo_events.clear();
             }
             Err(errors) => self.demo_picker.show_errors(&source, errors),
         }
+    }
+
+    /// Plays the bundled Tour, from where it was left if it was.
+    fn take_tour(&mut self) {
+        let first = self.settings.tour_step.unwrap_or(0);
+        self.start_demo_at(demo::Source::Bundled(TOUR), first);
     }
 
     /// Ends the demo playing: everything as it was, or with the view kept.
@@ -326,7 +413,14 @@ impl ForgeApp {
         let Some(player) = self.player.take() else {
             return;
         };
+        let tour = self.player_source.take() == Some(demo::Source::Bundled(TOUR));
+        let resume = player.resume_step();
         player.finish(&mut host!(self), exit);
+        self.demo_events.clear();
+        // Help offers to resume a Tour left part way.
+        if tour {
+            self.settings.tour_step = resume;
+        }
         // The demo's own changes may have reached the settings file.
         self.save_settings();
         match then {
@@ -337,6 +431,30 @@ impl ForgeApp {
                 }
             }
             Then::Start(source) => self.start_demo(source),
+        }
+    }
+
+    /// Notes something a Tour step may be waiting for.
+    fn demo_event(&mut self, event: demo::Event) {
+        if self.player.as_ref().is_some_and(|p| !p.is_showcase()) {
+            self.demo_events.push(event);
+        }
+    }
+
+    /// Runs what Show me asked for, through the command table like any
+    /// other command. Show me turns things on, never off.
+    fn demo_requests(&mut self) {
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        for request in player.take_requests() {
+            if self.is_on(request.action) == Some(true) || !self.enabled(request.action) {
+                continue;
+            }
+            if let Some(at) = request.at {
+                self.canvas.cursor = Some(at);
+            }
+            self.run(request.action);
         }
     }
 
@@ -394,7 +512,10 @@ impl ForgeApp {
     }
 
     fn save_settings(&mut self) {
-        if let Err(e) = self.settings.save() {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        if let Err(e) = self.settings.save_to(path) {
             log::warn!("could not save settings: {e}");
         }
     }
@@ -455,12 +576,24 @@ impl ForgeApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("📁 Choose my Fractint folder…").clicked() {
-                        answered = Some(true);
+                        answered = Some(Welcome::Folder);
                     }
                     if ui.button("Not now").clicked() {
-                        answered = Some(false);
+                        answered = Some(Welcome::NotNow);
                     }
                 });
+                if self.settings.offer_tour {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(
+                        "New to fractals, or to Fractal Forge? A short tour shows you around.",
+                    );
+                    let tour = ui.button("▶ Take the tour (8 min)");
+                    anchors::record(ui.ctx(), "welcome:tour", tour.rect);
+                    if tour.clicked() {
+                        answered = Some(Welcome::Tour);
+                    }
+                }
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("You can add folders later from the Library panel or Settings.")
@@ -468,12 +601,14 @@ impl ForgeApp {
                         .small(),
                 );
             });
-        if let Some(choose) = answered {
+        if let Some(answer) = answered {
             self.welcome = false;
             self.settings.asked_for_fractint_folder = true;
             self.save_settings();
-            if choose {
-                self.add_folder_dialog();
+            match answer {
+                Welcome::Folder => self.add_folder_dialog(),
+                Welcome::NotNow => {}
+                Welcome::Tour => self.take_tour(),
             }
         }
     }
@@ -526,6 +661,10 @@ impl ForgeApp {
 
     /// Runs a command from the menu, the toolbar or the keyboard.
     fn run(&mut self, action: Action) {
+        self.demo_event(demo::Event::Action(action));
+        if matches!(action, Action::Undo | Action::Redo) {
+            self.demo_event(demo::Event::HistoryUsed);
+        }
         match action {
             Action::Open => self.open_dialog(),
             Action::SavePar => self.save.open_for(&self.doc, &self.settings),
@@ -648,13 +787,14 @@ impl ForgeApp {
             Action::Undo => self.history.can_undo(&self.doc),
             Action::Redo => self.history.can_redo(),
             Action::JuliaToggle => self.doc.counterpart().is_some(),
-            Action::Export | Action::SaveImage | Action::Bookmark => self.renderer.is_some(),
+            Action::Export | Action::SaveImage | Action::Bookmark => self.has_gpu(),
             _ => true,
         }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut chosen = None;
+        let mut tour = false;
         egui::MenuBar::new().ui(ui, |ui| {
             for menu in Menu::ALL {
                 let shown = ui.menu_button(menu.title(), |ui| {
@@ -682,6 +822,23 @@ impl ForgeApp {
                             self.add_folder_dialog();
                         }
                     }
+                    if menu == Menu::Help {
+                        ui.separator();
+                        let label = match self.settings.tour_step {
+                            Some(_) => "Resume the tour",
+                            None => "Take the tour",
+                        };
+                        if ui
+                            .button(label)
+                            .on_hover_text(
+                                "An interactive walk through Fractal Forge, about 8 minutes",
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            tour = true;
+                        }
+                    }
                 });
                 anchors::record(
                     ui.ctx(),
@@ -690,6 +847,9 @@ impl ForgeApp {
                 );
             }
         });
+        if tour {
+            self.take_tour();
+        }
         chosen
     }
 
@@ -958,6 +1118,11 @@ impl ForgeApp {
                                 .changed();
                         });
                         ui.end_row();
+                        ui.label("Demos");
+                        changed |= ui
+                            .checkbox(&mut self.settings.offer_tour, "Offer the tour on first run")
+                            .changed();
+                        ui.end_row();
                         ui.label("Undo history");
                         let mut len = self.settings.history_len();
                         if ui
@@ -1152,12 +1317,31 @@ impl ForgeApp {
             });
     }
 
+    /// Saves the bookmark waiting for its image, now that `image` is made.
+    fn save_bookmark(&mut self, image: &egui::ColorImage) {
+        let Some((name, doc)) = self.pending_bookmark.take() else {
+            return;
+        };
+        let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
+        let [w, h] = [image.width(), image.height()];
+        let result = encode_image(&doc, &name, &[], w as u32, h as u32, &rgba)
+            .and_then(|png| self.bookmarks.add(&name, &png));
+        self.library.message = Some(match result {
+            Ok(path) => {
+                self.demo_event(demo::Event::Bookmarked(path));
+                Message::Info(format!("Bookmarked as {name}"))
+            }
+            Err(e) => Message::Error(format!("Could not save the bookmark: {e}")),
+        });
+    }
+
     /// History entries, thumbnails and bookmarks waiting for their images.
     fn housekeeping(&mut self, ctx: &egui::Context) {
         // A Showcase's views are not the user's: History skips them.
         let records = self.player.as_ref().is_none_or(Player::records_history);
         if records {
-            self.history.observe(&self.doc, Instant::now());
+            let now = self.now();
+            self.history.observe(&self.doc, now);
             if self.history.unsettled() {
                 ctx.request_repaint_after(crate::history::SETTLE);
             }
@@ -1167,20 +1351,14 @@ impl ForgeApp {
         };
         if let Some((id, image)) = renderer.poll_thumbnail() {
             if id == BOOKMARK_THUMB {
-                if let Some((name, doc)) = self.pending_bookmark.take() {
-                    let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
-                    let [w, h] = [image.width(), image.height()];
-                    let result = encode_image(&doc, &name, &[], w as u32, h as u32, &rgba)
-                        .and_then(|png| self.bookmarks.add(&name, &png));
-                    self.library.message = Some(match result {
-                        Ok(_) => Message::Info(format!("Bookmarked as {name}")),
-                        Err(e) => Message::Error(format!("Could not save the bookmark: {e}")),
-                    });
-                }
+                self.save_bookmark(&image);
             } else {
                 self.history.set_thumbnail(ctx, id, image);
             }
         }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
         if renderer.thumbnail_pending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
             return;
@@ -1207,6 +1385,13 @@ impl ForgeApp {
 
 impl eframe::App for ForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
+    }
+}
+
+impl ForgeApp {
+    /// One frame of the whole window.
+    fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
         anchors::begin_frame(&ctx);
@@ -1251,6 +1436,7 @@ impl eframe::App for ForgeApp {
         if let Some(player) = self.player.as_mut() {
             player.tick(&mut host!(self), f64::from(dt));
         }
+        self.demo_requests();
         let showcase = self.player.as_ref().is_some_and(Player::is_showcase);
         let stage = self.player.as_ref().is_some_and(Player::stage);
         let status_bar = self.player.as_ref().is_none_or(|p| p.ui_state().status_bar);
@@ -1386,8 +1572,21 @@ impl eframe::App for ForgeApp {
             self.bookmark_action(bookmark_action);
             if let Some(i) = history_pick {
                 self.history.go_to(i, &mut self.doc);
+                self.demo_event(demo::Event::HistoryUsed);
+            }
+            if self.canvas.box_applied {
+                self.demo_event(demo::Event::ZoomBoxApplied);
+            }
+            // Show me points for the mouse: the Julia preview follows it.
+            if let Some(p) = self.player.as_ref().and_then(Player::pointer) {
+                self.canvas.cursor = Some(p);
             }
             self.julia_preview_ui(&ctx);
+        }
+        if let Some(player) = self.player.as_mut() {
+            let events = std::mem::take(&mut self.demo_events);
+            let host = host!(self);
+            player.observe(&events, &host);
         }
         if self.player.is_some() {
             let stage = Stage {

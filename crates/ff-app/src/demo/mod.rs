@@ -13,23 +13,29 @@
 //!   leaves) instead of the app.
 //! - A Tour runs on the live app: its coach marks point at real controls
 //!   ([`anchors`]) and the user keeps full control; only an Esc nothing
-//!   else wanted leaves it.
+//!   else wanted leaves it. Each step waits for its `until` ([`progress`]),
+//!   which the app's own events and the document's changes meet, and Show
+//!   me ([`show`]) does the step for the user.
 
 pub mod anchors;
 mod overlay;
 pub mod picker;
+pub mod progress;
 pub mod rich;
 pub mod scene;
+pub mod show;
 pub mod timeline;
 
 use std::path::PathBuf;
 
 use eframe::egui::{self, Key, Modifiers};
 use egui_dock::DockState;
+use ff_core::Complex;
 use ff_formats::demo::{Demo, DemoError, DemoKind, Loaded, SceneLibrary, Step};
 
 use crate::actions::{self, Action};
 use crate::app::{InspectorTab, Tab};
+use crate::bookmarks::Bookmarks;
 use crate::canvas::{CanvasState, Quality};
 use crate::colors::Cycling;
 use crate::document::Document;
@@ -38,7 +44,13 @@ use crate::navigate::{Tool, ZoomBox};
 use crate::settings::Settings;
 
 pub use overlay::Stage;
+#[cfg(test)]
+pub use overlay::ANCHOR_TURN;
+pub use progress::Event;
+use progress::Progress;
 pub use rich::LiveValues;
+pub use show::Request;
+use show::ShowRun;
 use timeline::{Timeline, UiState};
 
 /// Where a demo comes from.
@@ -86,9 +98,12 @@ pub struct Host<'a> {
     pub cycling: &'a mut Cycling,
     /// The floating Julia preview.
     pub julia_preview: &'a mut bool,
+    /// Bookmarks (Show me may make one, and offers to remove it).
+    pub bookmarks: &'a mut Bookmarks,
 }
 
-/// Everything [`Host`] holds, as it was when a demo started.
+/// Everything [`Host`] holds, as it was when a demo started (bookmarks are
+/// files, not state: Show me's bookmark is offered for removal instead).
 #[derive(Clone)]
 pub struct Snapshot {
     doc: Document,
@@ -195,10 +210,17 @@ pub enum Command {
     Leave(Exit),
     /// A coach-mark button (see `Step::buttons`).
     Button(String),
+    /// Do the Tour step for me.
+    ShowMe,
+    /// Delete the bookmark Show me made.
+    RemoveBookmark,
 }
 
 /// Seconds the Showcase's control bar stays after the last input.
 pub const CONTROLS_HIDE_AFTER: f64 = 2.5;
+
+/// Seconds a Tour step shows that it is done before the next one.
+pub const DONE_PAUSE: f64 = 1.5;
 
 /// A demo being played.
 pub struct Player {
@@ -217,6 +239,20 @@ pub struct Player {
     controls_at: f64,
     /// Iterate passes counted when the step began, for "re-renders".
     dispatch_base: Option<(usize, u64)>,
+    /// The Tour step's progress towards its `until`.
+    progress: Option<Progress>,
+    /// Show me, while it plays.
+    show: Option<ShowRun>,
+    /// When (in `clock` time) the Tour step's `until` was met.
+    done_at: Option<f64>,
+    /// Whether a met step moves on by itself (not after Back).
+    auto_advance: bool,
+    /// Commands Show me wants the app to run.
+    requests: Vec<Request>,
+    /// Show me asked for a bookmark that is not saved yet.
+    bookmark_asked: bool,
+    /// The bookmark Show me made, offered for removal: name and file.
+    made_bookmark: Option<(String, PathBuf)>,
 }
 
 impl std::fmt::Debug for Player {
@@ -231,8 +267,9 @@ impl std::fmt::Debug for Player {
 }
 
 impl Player {
-    /// Starts `loaded`: snapshots the app and shows the first step.
-    pub fn start(loaded: Loaded, host: &mut Host) -> Result<Self, String> {
+    /// Starts `loaded` at step `first` (0 for the start; a Tour can be
+    /// resumed part way): snapshots the app and shows that step.
+    pub fn start(loaded: Loaded, host: &mut Host, first: usize) -> Result<Self, String> {
         let (demo, scenes, _warnings) = loaded;
         if demo.steps.is_empty() {
             return Err(format!("{}: the demo has no steps", demo.title));
@@ -250,13 +287,20 @@ impl Player {
             clock: 0.0,
             controls_at: f64::NEG_INFINITY,
             dispatch_base: None,
+            progress: None,
+            show: None,
+            done_at: None,
+            auto_advance: true,
+            requests: Vec::new(),
+            bookmark_asked: false,
+            made_bookmark: None,
         };
         if player.is_showcase() {
             // Cycling follows the timeline, not the cycling controls.
             host.cycling.playing = false;
             host.view.zoom_box = None;
         }
-        player.enter(0, host);
+        player.enter(first, host);
         Ok(player)
     }
 
@@ -307,6 +351,9 @@ impl Player {
         self.step = i.min(self.demo.steps.len() - 1);
         self.t = 0.0;
         self.dispatch_base = None;
+        self.show = None;
+        self.done_at = None;
+        self.auto_advance = true;
         if self.is_showcase() {
             *host.doc = self.timeline.doc_at(&self.demo, self.step, 0.0);
             return;
@@ -327,6 +374,14 @@ impl Player {
             host.cycling.speed = c.speed.abs().min(ff_formats::demo::MAX_DEMO_CYCLE_SPEED);
             host.cycling.direction = if c.direction < 0.0 { -1.0 } else { 1.0 };
         }
+        // A field the coach mark points at is on one Inspector tab.
+        for a in &step.anchor {
+            if let Some(tab) = field_tab(&a.name) {
+                *host.inspector_tab = tab;
+                break;
+            }
+        }
+        self.progress = Some(Progress::new(host.doc));
     }
 
     /// Moves the demo on by `dt` seconds.
@@ -344,6 +399,7 @@ impl Player {
         }
         self.t += dt;
         if !self.is_showcase() {
+            self.tour_tick(host, dt);
             return;
         }
         loop {
@@ -405,6 +461,21 @@ impl Player {
             Command::ShowControls => self.controls_at = self.clock,
             Command::Leave(exit) => return Some((exit, Then::Nothing)),
             Command::Button(name) => return Some(button(&name)),
+            Command::ShowMe => {
+                if self.can_show_me() {
+                    self.show = Some(ShowRun::new(&self.current().show_me));
+                }
+            }
+            Command::RemoveBookmark => {
+                if let Some((_, path)) = self.made_bookmark.take() {
+                    let b = &mut host.bookmarks;
+                    if let Some(i) = b.items.iter().position(|x| x.path == path) {
+                        if let Err(e) = b.remove(i) {
+                            log::warn!("removing the tour's bookmark: {e}");
+                        }
+                    }
+                }
+            }
         }
         None
     }
@@ -413,8 +484,121 @@ impl Player {
         if self.state == State::Finished {
             self.state = State::Playing;
         }
+        let back = i < self.step;
         self.enter(i, host);
+        // Going back to a step already done shows it as done, without
+        // bouncing forward again.
+        self.auto_advance = !back;
         self.controls_at = self.clock;
+    }
+
+    /// A Tour step's clock: Show me plays, and a step whose `until` was met
+    /// moves on after a moment.
+    fn tour_tick(&mut self, host: &mut Host, dt: f64) {
+        if let Some(run) = self.show.as_mut() {
+            let progress = self.progress.get_or_insert_with(|| Progress::new(host.doc));
+            let asked = run.tick(dt, host, &self.scenes, progress);
+            if asked.iter().any(|r| r.action == Action::Bookmark) {
+                self.bookmark_asked = true;
+            }
+            self.requests.extend(asked);
+            if run.done() {
+                self.show = None;
+            }
+        }
+        let last = self.demo.steps.len() - 1;
+        if let Some(at) = self.done_at {
+            if self.auto_advance && self.step < last && self.clock - at >= DONE_PAUSE {
+                self.enter(self.step + 1, host);
+            }
+        }
+    }
+
+    /// What happened in the app this frame, for a Tour step's `until`:
+    /// the app's events, then the document as it is after them.
+    pub fn observe(&mut self, events: &[Event], host: &Host) {
+        if self.is_showcase() {
+            return;
+        }
+        let progress = self.progress.get_or_insert_with(|| Progress::new(host.doc));
+        for e in events {
+            if let Event::Bookmarked(path) = e {
+                if std::mem::take(&mut self.bookmark_asked) {
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.made_bookmark = Some((name, path.clone()));
+                }
+            }
+            progress.note(e);
+        }
+        progress.watch(host.doc, host.view.size);
+        // Show me finishes before its step counts as done.
+        if self.done_at.is_none() && self.show.is_none() {
+            if let Some(until) = &self.demo.steps[self.step].until {
+                if progress.met(until, host.cycling.playing) {
+                    self.done_at = Some(self.clock);
+                }
+            }
+        }
+    }
+
+    /// Whether the Tour step's `until` has been met.
+    pub fn step_done(&self) -> bool {
+        self.done_at.is_some()
+    }
+
+    /// Whether Show me can run now: the step has one, is not done, and is
+    /// not showing already.
+    pub fn can_show_me(&self) -> bool {
+        !self.is_showcase()
+            && !self.current().show_me.is_empty()
+            && self.show.is_none()
+            && self.done_at.is_none()
+    }
+
+    /// Whether Show me is playing.
+    pub fn showing(&self) -> bool {
+        self.show.is_some()
+    }
+
+    /// Where Show me points in the plane, standing in for the mouse.
+    pub fn pointer(&self) -> Option<Complex> {
+        self.show.as_ref().and_then(|s| s.pointer)
+    }
+
+    /// The zoom box Show me is drawing, in fractions of the canvas.
+    pub fn shown_zoom_box(&self) -> Option<[f64; 4]> {
+        self.show.as_ref().and_then(|s| s.zoom_box)
+    }
+
+    /// The anchor Show me points at instead of the step's.
+    pub fn highlight(&self) -> Option<&str> {
+        self.show.as_ref().and_then(|s| s.highlight.as_deref())
+    }
+
+    /// The commands Show me wants run, oldest first.
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// The bookmark Show me made, while it can still be removed.
+    pub fn made_bookmark(&self) -> Option<&str> {
+        self.made_bookmark.as_ref().map(|(n, _)| n.as_str())
+    }
+
+    /// The step to offer "Resume the tour" at, if this Tour is left now:
+    /// none once it has reached its last step.
+    pub fn resume_step(&self) -> Option<usize> {
+        let last = self.demo.steps.len() - 1;
+        (!self.is_showcase() && self.step > 0 && self.step < last).then_some(self.step)
+    }
+
+    /// The step being played.
+    #[cfg(test)]
+    pub fn step_index(&self) -> usize {
+        self.step
     }
 
     /// Ends the demo: restores the snapshot, and with [`Exit::Keep`] makes
@@ -495,6 +679,16 @@ impl Player {
             .saturating_sub(self.dispatch_base.map_or(0, |(_, d)| d));
         overlay::draw(self, ctx, stage, &values)
     }
+}
+
+/// The Inspector tab an Inspector field anchor (`field:max_iter`) is on.
+fn field_tab(anchor: &str) -> Option<InspectorTab> {
+    Some(match anchor.strip_prefix("field:")? {
+        "max_iter" => InspectorTab::Parameters,
+        "density" => InspectorTab::Coloring,
+        "palette" | "cycling" => InspectorTab::Palette,
+        _ => return None,
+    })
 }
 
 /// What a coach-mark button does.
