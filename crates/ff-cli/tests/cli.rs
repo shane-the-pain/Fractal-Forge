@@ -170,3 +170,67 @@ fn demo_check_passes_bundled_demos_and_locates_mistakes() {
     let out = ff_cli(&["demo", &fixture("no-such.ffdemo"), "--check"]);
     assert!(!out.status.success());
 }
+
+/// M7d: "Recorded files pass `ff-cli demo --check`": a session recorded by
+/// the app's recorder (zooms, a Julia set, a palette, cycling and a mark)
+/// and saved by its step editor, as a Showcase and as a Tour.
+#[test]
+fn recorded_demos_pass_the_check() {
+    use ff_app::colors::Cycling;
+    use ff_app::demo::record::Recorder;
+    use ff_app::demo::record_editor::RecordEditor;
+    use ff_app::demo::scene::use_preset;
+    use ff_app::document::Document;
+    use ff_formats::demo::DemoKind;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let t = std::cell::Cell::new(0.0);
+    let now = || start + Duration::from_secs_f64(t.get());
+    // Holds the view for `seconds`, looked at every 50 ms as the app does.
+    let stay = |r: &mut Recorder, doc: &Document, cycling: &Cycling, seconds: f64| {
+        let end = t.get() + seconds;
+        while t.get() < end {
+            t.set(t.get() + 0.05);
+            r.observe(doc, cycling, now());
+        }
+    };
+    let mut doc = Document::default();
+    let mut cycling = Cycling::default();
+    let mut recorder = Recorder::start(&doc, &cycling, start);
+    stay(&mut recorder, &doc, &cycling, 1.0);
+    // Two zooms, each a little up and to the left (`move_view` takes an
+    // offset from the centre).
+    for _ in 0..2 {
+        let mag = doc.view.mag;
+        doc.move_view(ff_core::Complex::new(-0.06 / mag, 0.03 / mag), mag * 4.0);
+        stay(&mut recorder, &doc, &cycling, 1.5);
+    }
+    doc.toggle_julia(Some(ff_core::Complex::new(-0.75, 0.11)));
+    stay(&mut recorder, &doc, &cycling, 1.5);
+    assert!(use_preset(&mut doc, "Ice"));
+    stay(&mut recorder, &doc, &cycling, 1.5);
+    cycling.playing = true;
+    stay(&mut recorder, &doc, &cycling, 2.0);
+    recorder.mark(&doc, &cycling, now());
+    stay(&mut recorder, &doc, &cycling, 1.0);
+    let recording = recorder.stop(&doc, &cycling, now());
+
+    let mut editor = RecordEditor::new(&recording);
+    assert_eq!(editor.steps.len(), 7, "{:#?}", editor.steps);
+    editor.steps[1].caption = "Closer".into();
+    for (kind, name) in [
+        (DemoKind::Showcase, "recorded-showcase"),
+        (DemoKind::Tour, "recorded-tour"),
+    ] {
+        editor.kind = kind;
+        let path = editor.save(&scratch(name)).expect("saves");
+        let out = ff_cli(&["demo", path.to_str().unwrap(), "--check"]);
+        assert!(out.status.success(), "{kind:?}: {}", text(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("7 steps, ") && stdout.contains(": ok"),
+            "{stdout}"
+        );
+    }
+}

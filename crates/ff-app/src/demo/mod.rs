@@ -27,6 +27,8 @@ mod overlay;
 pub mod picker;
 pub mod picture;
 pub mod progress;
+pub mod record;
+pub mod record_editor;
 pub mod rich;
 pub mod save_movie;
 pub mod scene;

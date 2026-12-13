@@ -862,7 +862,7 @@ pub fn scroll_action(
 }
 
 /// Whether two centres are the same number, however many limbs each keeps.
-fn same_value(a: &BigComplex, b: &BigComplex) -> bool {
+pub(crate) fn same_value(a: &BigComplex, b: &BigComplex) -> bool {
     let limbs = a.frac_limbs().max(b.frac_limbs());
     a.with_frac(limbs) == b.with_frac(limbs)
 }

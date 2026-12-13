@@ -21,6 +21,8 @@ use crate::demo::attract::{self, Activity, Attract, Decision};
 use crate::demo::live::LiveStage;
 use crate::demo::notes::{self, NOTES_WIDTH};
 use crate::demo::picker::{DemoPicker, PickerAction};
+use crate::demo::record::Recorder;
+use crate::demo::record_editor::{EditorAction, RecordEditor};
 use crate::demo::save_movie::ShowcaseMovie;
 use crate::demo::{self, anchors, Command, Exit, Player, Stage, Then};
 use crate::document::Document;
@@ -218,6 +220,10 @@ pub struct ForgeApp {
     demo_picker: DemoPicker,
     /// Save as movie for a Showcase (from its card in the picker).
     showcase_movie: ShowcaseMovie,
+    /// A demo being recorded (File > Record demo…).
+    recorder: Option<Recorder>,
+    /// The steps of a recording that stopped, being edited.
+    record_editor: Option<RecordEditor>,
     /// What the app did since the Tour last looked (`until` events).
     demo_events: Vec<demo::Event>,
     /// Where settings are saved (none in tests).
@@ -243,8 +249,14 @@ const SHOWCASE: &str = "showcase";
 /// Seconds the Notes panel takes to slide in or out.
 const NOTES_SLIDE: f32 = 0.25;
 
+/// The note shown while a demo is being recorded.
+const RECORDING_NOTE: &str = "Recording a demo: each view you settle on becomes a step. \
+                              Mark a step to start one anywhere; Record demo again stops.";
+
 #[cfg(test)]
 mod harness;
+#[cfg(test)]
+mod record_tests;
 #[cfg(test)]
 mod showcase_tests;
 #[cfg(test)]
@@ -398,6 +410,8 @@ impl ForgeApp {
             reduce_motion: false,
             demo_picker: DemoPicker::default(),
             showcase_movie: ShowcaseMovie::default(),
+            recorder: None,
+            record_editor: None,
             demo_events: Vec::new(),
             settings_path,
             #[cfg(test)]
@@ -570,6 +584,7 @@ impl ForgeApp {
             || self.showcase_movie.busy()
             || self.colors.cycling.playing
             || self.pending_bookmark.is_some()
+            || self.recorder.is_some()
     }
 
     /// Whether a window or question is open over the canvas.
@@ -585,6 +600,7 @@ impl ForgeApp {
             || self.showcase_movie.open
             || self.evolver.open
             || self.colors.editor_open
+            || self.record_editor.is_some()
     }
 
     /// Attract mode's part of a frame: starts the Showcase when the app has
@@ -1006,7 +1022,63 @@ impl ForgeApp {
             }
             Action::Keyboard => self.show_keyboard = !self.show_keyboard,
             Action::Demos => self.demo_picker.toggle(),
+            Action::RecordDemo => self.toggle_recording(),
+            Action::MarkStep => {
+                let now = self.now();
+                if let Some(r) = self.recorder.as_mut() {
+                    r.mark(&self.doc, &self.colors.cycling, now);
+                    let n = r.steps_so_far();
+                    self.info(format!("Step {n} starts here"));
+                }
+            }
         }
+    }
+
+    /// Starts recording a demo, or stops and opens the step editor.
+    fn toggle_recording(&mut self) {
+        let now = self.now();
+        if let Some(r) = self.recorder.take() {
+            let recording = r.stop(&self.doc, &self.colors.cycling, now);
+            self.record_editor = Some(RecordEditor::new(&recording));
+            // The editor takes over from the note about recording.
+            if matches!(&self.library.message, Some(Message::Info(t)) if t == RECORDING_NOTE) {
+                self.library.message = None;
+            }
+            return;
+        }
+        if self.player.is_some() || self.record_editor.is_some() {
+            return;
+        }
+        self.recorder = Some(Recorder::start(&self.doc, &self.colors.cycling, now));
+        self.info(RECORDING_NOTE);
+    }
+
+    /// The step editor's window, and what its buttons did.
+    fn record_editor_ui(&mut self, ctx: &egui::Context) {
+        let Some(editor) = self.record_editor.as_mut() else {
+            return;
+        };
+        match editor.ui(ctx) {
+            EditorAction::None => {}
+            EditorAction::Discarded => {
+                self.record_editor = None;
+                self.info("The recording was thrown away");
+            }
+            EditorAction::Saved(path) => self.recording_saved(&path),
+        }
+    }
+
+    /// A saved recording opens in the Demo picker.
+    fn recording_saved(&mut self, path: &std::path::Path) {
+        self.record_editor = None;
+        self.demo_picker.add_file(path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.info(format!(
+            "Saved {name} and its scenes; it is in the Demo picker"
+        ));
     }
 
     /// Asks for a demo file and opens it in the picker.
@@ -1042,6 +1114,7 @@ impl ForgeApp {
             Action::TabLocation => self.inspector_tab == InspectorTab::Location,
             Action::TabColoring => self.inspector_tab == InspectorTab::Coloring,
             Action::TabPalette => self.inspector_tab == InspectorTab::Palette,
+            Action::RecordDemo => self.recorder.is_some(),
             _ => return None,
         })
     }
@@ -1053,6 +1126,10 @@ impl ForgeApp {
             Action::Redo => self.history.can_redo(),
             Action::JuliaToggle => self.doc.counterpart().is_some(),
             Action::Export | Action::SaveImage | Action::Bookmark => self.has_gpu(),
+            Action::RecordDemo => {
+                self.recorder.is_some() || (self.player.is_none() && self.record_editor.is_none())
+            }
+            Action::MarkStep => self.recorder.is_some(),
             _ => true,
         }
     }
@@ -1219,6 +1296,54 @@ impl ForgeApp {
         chosen
     }
 
+    /// While recording: a red dot, the time, the steps so far, and Mark
+    /// and Stop. Returns the command a button asks for.
+    fn recording_status(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let r = self.recorder.as_ref()?;
+        let seconds = r.seconds(self.now()) as u64;
+        let steps = r.steps_so_far();
+        let mut chosen = None;
+        let red = egui::Color32::from_rgb(230, 60, 60);
+        let shown = ui.horizontal(|ui| {
+            ui.label(RichText::new("●").color(red));
+            ui.label(
+                RichText::new(format!(
+                    "REC {}:{:02} · {steps} step{}",
+                    seconds / 60,
+                    seconds % 60,
+                    if steps == 1 { "" } else { "s" }
+                ))
+                .monospace()
+                .color(red),
+            );
+            let ctx = ui.ctx().clone();
+            let keys = |a: Action| actions::keys_text(&ctx, actions::info(a));
+            if ui
+                .small_button("Mark")
+                .on_hover_text(format!(
+                    "A new step starts here ({})",
+                    keys(Action::MarkStep)
+                ))
+                .clicked()
+            {
+                chosen = Some(Action::MarkStep);
+            }
+            if ui
+                .small_button("Stop")
+                .on_hover_text(format!(
+                    "Stop, then edit and save the steps ({})",
+                    keys(Action::RecordDemo)
+                ))
+                .clicked()
+            {
+                chosen = Some(Action::RecordDemo);
+            }
+        });
+        anchors::record(ui.ctx(), "status:recording", shown.response.rect);
+        ui.separator();
+        chosen
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mono = |s: String| RichText::new(s).monospace();
         let ctx = ui.ctx().clone();
@@ -1227,6 +1352,9 @@ impl ForgeApp {
             return;
         }
         ui.horizontal_centered(|ui| {
+            if let Some(a) = self.recording_status(ui) {
+                self.run(a);
+            }
             let r = match self.canvas.cursor {
                 Some(c) => ui.label(mono(format!("x {:+.10}  y {:+.10}", c.re, c.im))),
                 None => ui.label(mono("x —  y —".to_owned())),
@@ -1275,8 +1403,12 @@ impl ForgeApp {
                 ui.separator();
                 let [w, h] = r.rendered_size;
                 ui.label(mono(format!("{w}×{h}")));
+                // Shortened to the room left (the recording readout takes
+                // some), rather than drawn over the fields before it.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(mono(format!("GPU: {}", r.adapter_summary())));
+                    let gpu = format!("GPU: {}", r.adapter_summary());
+                    ui.add(egui::Label::new(mono(gpu.clone())).truncate())
+                        .on_hover_text(gpu);
                 });
             }
         });
@@ -1686,6 +1818,18 @@ impl ForgeApp {
                 ctx.request_repaint_after(crate::history::SETTLE);
             }
         }
+        // A demo playing is not the user's doing either: the recording
+        // waits, and the view it restores to is no change.
+        let now = self.now();
+        if let Some(r) = self.recorder.as_mut().filter(|_| self.player.is_none()) {
+            r.observe(&self.doc, &self.colors.cycling, now);
+            // The timer in the status bar, and a change settling.
+            ctx.request_repaint_after(if r.unsettled() {
+                crate::history::SETTLE
+            } else {
+                std::time::Duration::from_millis(250)
+            });
+        }
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -1852,6 +1996,7 @@ impl ForgeApp {
                 self.doc = picked;
             }
             self.welcome_window(&ctx);
+            self.record_editor_ui(&ctx);
             self.keyboard_window(&ctx);
             self.settings_window(&ctx);
             self.type_window(&ctx);
