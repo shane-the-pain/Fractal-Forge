@@ -1,0 +1,39 @@
+# Fuzz targets for the file readers (SPEC.md, "Testing": no panic on any input).
+# Needs a nightly toolchain and cargo-fuzz:
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run frm
+# Not part of the main workspace, so stable builds never see libFuzzer.
+
+[package]
+name = "ff-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ff-core = { path = "../crates/ff-core" }
+ff-formula = { path = "../crates/ff-formula" }
+ff-formats = { path = "../crates/ff-formats" }
+
+[[bin]]
+name = "frm"
+path = "fuzz_targets/frm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "par"
+path = "fuzz_targets/par.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so it is not a member of the main one.
+[workspace]
+members = ["."]

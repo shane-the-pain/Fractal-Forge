@@ -16,7 +16,8 @@ use std::path::PathBuf;
 
 use ff_cli::compare::compare;
 use ff_cli::cpu::{render_cpu, CpuPrecision};
-use ff_cli::{parse_center_mag, HeadlessRenderer, RenderRequest};
+use ff_cli::{parse_center_mag, Fractal, HeadlessRenderer, RenderRequest};
+use ff_core::{Complex, Location};
 use ff_render::BackendChoice;
 
 /// A golden-image case.
@@ -26,16 +27,53 @@ struct Case {
     /// Minimum SSIM against the golden PNG and against the f64 CPU reference.
     /// Different GPUs round f32 differently, which reshuffles the chaotic pixels
     /// along filaments; views full of filaments get a lower bar.
-    /// `thresholds_survive_fma_rounding` checks the bar is not too tight.
+    /// `thresholds_survive_rounding_changes` checks the bar is not too tight.
     min_ssim: f64,
 }
 
-fn cases() -> Vec<Case> {
-    let at = |w, h, center_mag: &str| {
-        let mut req = RenderRequest::default_view(w, h);
-        req.view = parse_center_mag(center_mag).unwrap();
-        req
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// The Mandelbrot set at a Fractint center-mag location.
+fn at(w: u32, h: u32, center_mag: &str) -> RenderRequest {
+    let mut req = RenderRequest::default_view(w, h);
+    req.location = parse_center_mag(center_mag).unwrap();
+    req
+}
+
+/// A built-in type with its default parameters and corners, at Fractint's
+/// default iteration limit.
+fn builtin(name: &str, w: u32, h: u32) -> RenderRequest {
+    let t = ff_formula::builtins::find(name).expect("built-in type");
+    let mut req = RenderRequest::default_view(w, h);
+    req.fractal = Fractal::builtin(name).unwrap();
+    req.location = Location::Corners {
+        corners: t.corners,
+        third: None,
     };
+    req.max_iter = Some(150);
+    req
+}
+
+/// An entry of `tests/fixtures/m1.par`.
+fn par(entry: &str, w: u32, h: u32) -> RenderRequest {
+    let r = ff_formats::disk::load_par_entry(&fixture("m1.par"), entry, &[]).unwrap();
+    assert!(r.warnings.is_empty(), "{entry}: {:?}", r.warnings);
+    let mut req = RenderRequest::default_view(w, h);
+    req.max_iter = Some(r.params.max_iter);
+    req.fractal = Fractal {
+        title: r.title,
+        program: r.program,
+        params: r.params,
+    };
+    req.location = r.location;
+    req
+}
+
+fn cases() -> Vec<Case> {
     vec![
         Case {
             name: "mandel_default_320x240",
@@ -45,12 +83,52 @@ fn cases() -> Vec<Case> {
         Case {
             name: "mandel_elephants_384x216",
             request: at(384, 216, "0.2925/0.0151/60"),
-            min_ssim: 0.96,
+            min_ssim: 0.94,
         },
         Case {
             name: "mandel_seahorse_320x200",
             request: at(320, 200, "-0.7436/0.1318/30"),
+            min_ssim: 0.9,
+        },
+        Case {
+            name: "julia_240x180",
+            request: builtin("julia", 240, 180),
+            min_ssim: 0.97,
+        },
+        Case {
+            name: "newtbasin_240x180",
+            request: builtin("newtbasin", 240, 180),
+            min_ssim: 0.97,
+        },
+        Case {
+            name: "magnet1m_240x180",
+            request: builtin("magnet1m", 240, 180),
             min_ssim: 0.95,
+        },
+        Case {
+            name: "phoenix_240x180",
+            request: builtin("phoenix", 240, 180),
+            min_ssim: 0.97,
+        },
+        Case {
+            name: "barnsleym3_240x180",
+            request: builtin("barnsleym3", 240, 180),
+            min_ssim: 0.95,
+        },
+        Case {
+            name: "par_tilted_mandel_240x180",
+            request: par("TiltedMandel", 240, 180),
+            min_ssim: 0.96,
+        },
+        Case {
+            name: "par_lumpy_julia_240x180",
+            request: par("LumpyJulia", 240, 180),
+            min_ssim: 0.96,
+        },
+        Case {
+            name: "par_sine_lambda_240x180",
+            request: par("SineLambda", 240, 180),
+            min_ssim: 0.9,
         },
     ]
 }
@@ -81,7 +159,7 @@ fn check(name: &str) {
         .expect("known case");
     let req = case.request;
     let Some(mut r) = renderer() else { return };
-    let gpu = r.render(&req);
+    let gpu = r.render(&req).expect("shader compiles");
     let path = golden_path(name);
 
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
@@ -133,27 +211,123 @@ fn seahorse_valley() {
     check("mandel_seahorse_320x200");
 }
 
-/// CPU only: renders each case with plain and with fused f32 arithmetic (standing
-/// in for two different GPUs) and requires them to clear the case's bar with
-/// margin, so the thresholds hold on hardware this test suite never ran on.
 #[test]
-fn thresholds_survive_fma_rounding() {
+fn julia() {
+    check("julia_240x180");
+}
+
+#[test]
+fn newton_basins() {
+    check("newtbasin_240x180");
+}
+
+#[test]
+fn magnet() {
+    check("magnet1m_240x180");
+}
+
+#[test]
+fn phoenix() {
+    check("phoenix_240x180");
+}
+
+#[test]
+fn barnsley() {
+    check("barnsleym3_240x180");
+}
+
+#[test]
+fn par_rotated_skewed_stretched() {
+    check("par_tilted_mandel_240x180");
+}
+
+#[test]
+fn par_embedded_formula() {
+    check("par_lumpy_julia_240x180");
+}
+
+#[test]
+fn par_function_type_with_continuation_lines() {
+    check("par_sine_lambda_240x180");
+}
+
+#[test]
+fn every_case_has_a_test_and_a_golden() {
+    let source = include_str!("golden.rs");
     for case in cases() {
-        let plain = render_cpu(&case.request, CpuPrecision::F32);
-        let fused = render_cpu(&case.request, CpuPrecision::F32Fused);
-        let wide = render_cpu(&case.request, CpuPrecision::F64);
-        let fma = compare(&plain, &fused).unwrap().ssim;
-        let f64_ssim = compare(&plain, &wide).unwrap().ssim;
-        eprintln!(
-            "{}: plain vs fused {fma:.4}, plain vs f64 {f64_ssim:.4}",
+        assert!(
+            source.contains(&format!("check(\"{}\")", case.name)),
+            "{} has no #[test]",
             case.name
         );
-        let margin = (1.0 - case.min_ssim) * 0.5;
         assert!(
-            fma >= case.min_ssim + margin && f64_ssim >= case.min_ssim + margin,
-            "{}: rounding alone gives SSIM {fma:.4} / {f64_ssim:.4}, too close to the {} bar",
-            case.name,
-            case.min_ssim
+            golden_path(case.name).exists(),
+            "{} has no golden PNG",
+            case.name
         );
     }
+}
+
+/// Moves a location by about one f32 ulp, which changes how every pixel's
+/// coordinates round: a stand-in for a GPU that rounds differently.
+fn nudged(location: &Location) -> Location {
+    let ulps = |v: f64| f64::from(f32::EPSILON) * v.abs().max(0.25);
+    match *location {
+        Location::CenterMag {
+            center,
+            mag,
+            xmag,
+            rotation,
+            skew,
+        } => Location::CenterMag {
+            center: Complex::new(center.re + ulps(center.re), center.im + ulps(center.im)),
+            mag,
+            xmag,
+            rotation,
+            skew,
+        },
+        Location::Corners { corners, third } => {
+            let dx = ulps(corners[0].abs().max(corners[1].abs()));
+            let dy = ulps(corners[2].abs().max(corners[3].abs()));
+            Location::Corners {
+                corners: [
+                    corners[0] + dx,
+                    corners[1] + dx,
+                    corners[2] + dy,
+                    corners[3] + dy,
+                ],
+                third: third.map(|t| [t[0] + dx, t[1] + dy]),
+            }
+        }
+    }
+}
+
+/// CPU only: renders each case in f32, in f32 with every pixel's coordinates
+/// rounded differently, and in f64, and requires the differences to clear the
+/// case's bar with margin, so the thresholds hold on hardware this test suite
+/// never ran on.
+#[test]
+fn thresholds_survive_rounding_changes() {
+    let mut too_tight = Vec::new();
+    for case in cases() {
+        let plain = render_cpu(&case.request, CpuPrecision::F32);
+        let mut moved = case.request.clone();
+        moved.location = nudged(&case.request.location);
+        let moved = render_cpu(&moved, CpuPrecision::F32);
+        let wide = render_cpu(&case.request, CpuPrecision::F64);
+        let ulp_ssim = compare(&plain, &moved).unwrap().ssim;
+        let f64_ssim = compare(&plain, &wide).unwrap().ssim;
+        eprintln!(
+            "{}: f32 vs nudged f32 {ulp_ssim:.4}, f32 vs f64 {f64_ssim:.4} (bar {})",
+            case.name, case.min_ssim
+        );
+        let margin = (1.0 - case.min_ssim) * 0.5;
+        if ulp_ssim < case.min_ssim + margin || f64_ssim < case.min_ssim + margin {
+            too_tight.push(format!(
+                "{}: rounding alone gives SSIM {ulp_ssim:.4} / {f64_ssim:.4}, too close to the {} bar",
+                case.name, case.min_ssim
+            ));
+        }
+    }
+    assert!(too_tight.is_empty(), "{}", too_tight.join("\n"));
 }

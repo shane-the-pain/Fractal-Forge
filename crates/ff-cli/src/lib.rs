@@ -12,43 +12,66 @@ pub mod compare;
 pub mod cpu;
 mod headless;
 
-pub use headless::{BenchResult, HeadlessRenderer, RenderRequest, Stats};
+pub use headless::{BenchResult, Fractal, HeadlessRenderer, RenderRequest, Stats};
 
-/// Parses Fractint's `center-mag` value `x/y/mag` (extra fields such as
-/// xmagfactor/rotation/skew are not supported yet and are rejected).
-pub fn parse_center_mag(s: &str) -> Result<ff_core::View, String> {
+/// Parses Fractint's `center-mag` value `x/y/mag[/xmag[/rotation[/skew]]]`.
+pub fn parse_center_mag(s: &str) -> Result<ff_core::Location, String> {
     let parts: Vec<&str> = s.split('/').map(str::trim).collect();
-    let [x, y, mag] = parts.as_slice() else {
-        return Err(format!("expected x/y/mag, got `{s}`"));
-    };
+    if !(3..=6).contains(&parts.len()) {
+        return Err(format!(
+            "expected x/y/mag[/xmag[/rotation[/skew]]], got `{s}`"
+        ));
+    }
     let num = |v: &str| {
         v.parse::<f64>()
             .ok()
             .filter(|n| n.is_finite())
             .ok_or_else(|| format!("`{v}` is not a number"))
     };
-    let mag = num(mag)?;
+    let values = parts
+        .iter()
+        .map(|p| num(p))
+        .collect::<Result<Vec<f64>, String>>()?;
+    let mag = values[2];
     if mag <= 0.0 {
         return Err(format!("magnification must be positive, got {mag}"));
     }
-    Ok(ff_core::View {
-        center: ff_core::Complex::new(num(x)?, num(y)?),
+    let get = |i: usize, d: f64| values.get(i).copied().unwrap_or(d);
+    Ok(ff_core::Location::CenterMag {
+        center: ff_core::Complex::new(values[0], values[1]),
         mag,
+        xmag: get(3, 1.0),
+        rotation: get(4, 0.0),
+        skew: get(5, 0.0),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ff_core::Location;
 
     #[test]
     fn parses_center_mag() {
-        let v = parse_center_mag("-0.5/0/0.6666667").unwrap();
-        assert_eq!(v.center, ff_core::Complex::new(-0.5, 0.0));
-        assert!((v.mag - 0.6666667).abs() < 1e-12);
+        let Location::CenterMag { center, mag, .. } = parse_center_mag("-0.5/0/0.6666667").unwrap()
+        else {
+            panic!("center-mag expected")
+        };
+        assert_eq!(center, ff_core::Complex::new(-0.5, 0.0));
+        assert!((mag - 0.6666667).abs() < 1e-12);
         assert!(parse_center_mag("1/2").is_err());
         assert!(parse_center_mag("a/0/1").is_err());
         assert!(parse_center_mag("0/0/0").is_err());
         assert!(parse_center_mag("0/0/inf").is_err());
+        let Location::CenterMag {
+            xmag,
+            rotation,
+            skew,
+            ..
+        } = parse_center_mag("0/0/1/2/30/5").unwrap()
+        else {
+            panic!("center-mag expected")
+        };
+        assert_eq!((xmag, rotation, skew), (2.0, 30.0, 5.0));
     }
 }

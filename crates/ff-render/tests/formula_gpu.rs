@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Generated formula shaders vs. the CPU interpreter (SPEC.md, M1: "GPU and CPU
+//! paths agree within 1 iteration on 99.9% of pixels for every built-in type").
+//!
+//! Needs a GPU adapter (a software one such as lavapipe or WARP is fine). Without
+//! one the tests print a note and pass, unless `FF_REQUIRE_GPU` is set, as in CI.
+//!
+//! The CPU side is `ff_formula::Interpreter<f32>`, which mirrors the generated
+//! WGSL operation for operation, including the elementary functions. What can
+//! still differ is rounding where a GPU compiler fuses a multiply and an add, and
+//! near a fractal's boundary one rounding step changes the escape count. So each
+//! disagreement is also checked in `f64` at the pixel and at points two `f32`
+//! ulps away: if those do not all give the CPU's answer, the pixel is chaotic and
+//! the disagreement is excused. The test requires that at most 0.1% of all
+//! pixels disagree without that excuse, and reports the raw rate as well.
+
+use ff_core::ir::{FrameConsts, Func, Program, ProgramParams};
+use ff_core::{Complex, PixelMap, PixelRecord, RecordFlags};
+use ff_formula::builtins::{BuiltinType, BUILTIN_TYPES};
+use ff_formula::testgen::{random_formula, Rng};
+use ff_formula::{FrmFile, Interpreter, PixelInput, PixelOutcome};
+use ff_render::{
+    read_records, BackendChoice, FormulaParams, FormulaPass, GpuContext, RenderTarget,
+};
+
+struct Gpu {
+    ctx: GpuContext,
+    pass: FormulaPass,
+}
+
+fn gpu_or_skip() -> Option<Gpu> {
+    match GpuContext::new_headless(BackendChoice::Auto) {
+        Ok(ctx) => {
+            let pass = FormulaPass::new(&ctx.device);
+            Some(Gpu { ctx, pass })
+        }
+        Err(e) if std::env::var_os("FF_REQUIRE_GPU").is_some() => {
+            panic!("FF_REQUIRE_GPU is set but no GPU is available: {e}")
+        }
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
+
+impl Gpu {
+    fn records(&mut self, program: &Program, params: &FormulaParams) -> Vec<PixelRecord> {
+        let shader = self
+            .pass
+            .shader(&self.ctx.device, program, &params.program)
+            .unwrap_or_else(|e| panic!("`{}`: {e}", program.name));
+        let [w, h] = params.map.size;
+        let target = RenderTarget::new(&self.ctx.device, w, h);
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.pass.encode(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &mut encoder,
+            &target,
+            &shader,
+            params,
+            None,
+        );
+        self.ctx.queue.submit([encoder.finish()]);
+        read_records(&self.ctx.device, &self.ctx.queue, &target, w, h)
+    }
+}
+
+/// CPU `f32` outcomes for every pixel, computed on all cores.
+fn cpu_outcomes(program: &Program, params: &FormulaParams) -> Vec<PixelOutcome> {
+    let [w, h] = params.map.size;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let rows_per = h.div_ceil(threads as u32).max(1);
+    let mut out = Vec::with_capacity((w * h) as usize);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..h)
+            .step_by(rows_per as usize)
+            .map(|y0| {
+                scope.spawn(move || {
+                    let mut it = Interpreter::<f32>::new(program, &params.program, &params.frame);
+                    let mut part = Vec::new();
+                    for y in y0..(y0 + rows_per).min(h) {
+                        for x in 0..w {
+                            let c = params.map.pixel_f32(x, y);
+                            part.push(it.run(&PixelInput {
+                                pixel: [f64::from(c[0]), f64::from(c[1])],
+                                col: x,
+                                row: y,
+                            }));
+                        }
+                    }
+                    part
+                })
+            })
+            .collect();
+        for h in handles {
+            out.extend(h.join().expect("CPU worker panicked"));
+        }
+    });
+    out
+}
+
+fn same(a: (u32, bool), b: (u32, bool)) -> bool {
+    a.1 == b.1 && a.0.abs_diff(b.0) <= 1
+}
+
+/// Parameters as the `f32` paths see them, in `f64`, so an `f64` run differs
+/// from the `f32` one only by arithmetic precision.
+fn rounded_to_f32(p: &ProgramParams) -> ProgramParams {
+    let r = |v: f64| f64::from(v as f32);
+    let mut q = p.clone();
+    q.p = p.p.map(|c| Complex::new(r(c.re), r(c.im)));
+    q.bailout = r(p.bailout);
+    q
+}
+
+/// Whether `f64` gives `expected` at `c` and at `c` moved by two `f32` ulps
+/// along each axis and diagonal.
+fn robust_in_f64(
+    it: &mut Interpreter<f64>,
+    c: [f32; 2],
+    col: u32,
+    row: u32,
+    expected: (u32, bool),
+) -> bool {
+    let ulp = |v: f32| f64::from(f32::EPSILON) * f64::from(v.abs().max(f32::MIN_POSITIVE));
+    let (ur, ui) = (2.0 * ulp(c[0]), 2.0 * ulp(c[1]));
+    let (cr, ci) = (f64::from(c[0]), f64::from(c[1]));
+    [-1.0, 0.0, 1.0].iter().all(|&dr| {
+        [-1.0, 0.0, 1.0].iter().all(|&di| {
+            let o = it.run(&PixelInput {
+                pixel: [cr + dr * ur, ci + di * ui],
+                col,
+                row,
+            });
+            same(expected, (o.count, o.escaped))
+        })
+    })
+}
+
+#[derive(Debug, Default)]
+struct Agreement {
+    total: usize,
+    raw_disagree: usize,
+    unexcused: usize,
+    first_unexcused: Option<String>,
+}
+
+fn compare(program: &Program, params: &FormulaParams, gpu: &[PixelRecord]) -> Agreement {
+    let cpu = cpu_outcomes(program, params);
+    let params64 = rounded_to_f32(&params.program);
+    let mut it64 = Interpreter::<f64>::new(program, &params64, &params.frame);
+    let [w, _] = params.map.size;
+    let mut a = Agreement {
+        total: cpu.len(),
+        ..Agreement::default()
+    };
+    for (i, (o, rec)) in cpu.iter().zip(gpu).enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let want = o.record(&params.program);
+        let g = (rec.count(), rec.flags().contains(RecordFlags::ESCAPED));
+        let mut ok = same((o.count, o.escaped), g)
+            && rec.flags().contains(RecordFlags::MAX_ITER) != g.1
+            && rec.flags().contains(RecordFlags::INTERIOR_SHORTCUT) == o.interior_shortcut;
+        if ok && o.count == g.0 && o.escaped {
+            // Same orbit length: the smooth value and the root must match too.
+            ok = (rec.iter - want.iter).abs() <= 1.0 && rec.inside_val() == want.inside_val();
+        }
+        if ok {
+            continue;
+        }
+        a.raw_disagree += 1;
+        let c = params.map.pixel_f32(x, y);
+        if !robust_in_f64(&mut it64, c, x, y, (o.count, o.escaped)) {
+            continue;
+        }
+        a.unexcused += 1;
+        a.first_unexcused.get_or_insert_with(|| {
+            format!("pixel ({x}, {y}) c={c:?}: CPU {o:?} → {want:?}, GPU {rec:?}")
+        });
+    }
+    a
+}
+
+/// One built-in type at its default view, with `fn1` set to pick `entry`.
+fn builtin_case(
+    t: &BuiltinType,
+    entry: &str,
+    size: [u32; 2],
+    max_iter: u32,
+) -> (Program, FormulaParams) {
+    let mut fns = Func::DEFAULT_FNS;
+    if let Some(f) = Func::FN_CHOICES.iter().find(|f| {
+        let mut probe = fns;
+        probe[0] = **f;
+        t.entry(&probe) == entry
+    }) {
+        fns[0] = *f;
+    }
+    let mut params = t.default_params();
+    params.fns = fns;
+    params.max_iter = max_iter;
+    let params = t.effective_params(&params);
+    let [xmin, xmax, ymin, ymax] = t.corners;
+    let map = PixelMap::from_corners(size, [xmin, xmax, ymin, ymax], None);
+    let frame = FrameConsts {
+        size,
+        center: map.center,
+        ..FrameConsts::default()
+    };
+    let program = (*t.program(&fns)).clone();
+    (
+        program,
+        FormulaParams {
+            map,
+            program: params,
+            frame,
+        },
+    )
+}
+
+#[test]
+fn every_builtin_type_matches_the_cpu() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let size = [128, 96];
+    let mut failures = Vec::new();
+    let mut worst_raw = 0.0f64;
+    eprintln!(
+        "{:<24} {:>8} {:>10} {:>10}",
+        "type / entry", "pixels", "raw diff", "unexcused"
+    );
+    for t in BUILTIN_TYPES {
+        for entry in t.entries() {
+            let (program, params) = builtin_case(t, entry, size, 150);
+            let records = gpu.records(&program, &params);
+            let a = compare(&program, &params, &records);
+            let label = format!("{} / {entry}", t.name);
+            let raw = a.raw_disagree as f64 / a.total as f64;
+            worst_raw = worst_raw.max(raw);
+            eprintln!(
+                "{label:<24} {:>8} {:>9.3}% {:>9.3}%",
+                a.total,
+                100.0 * raw,
+                100.0 * a.unexcused as f64 / a.total as f64
+            );
+            if a.unexcused * 1000 > a.total {
+                failures.push(format!(
+                    "{label}: {} of {} pixels disagree (first: {})",
+                    a.unexcused,
+                    a.total,
+                    a.first_unexcused.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    eprintln!("worst raw disagreement: {:.3}%", 100.0 * worst_raw);
+    assert!(
+        failures.is_empty(),
+        "GPU and CPU disagree:\n{}",
+        failures.join("\n")
+    );
+    // Rounding-sensitive pixels exist, but a type where many pixels differ has
+    // a real bug even when f64 cannot tell which side is right.
+    assert!(
+        worst_raw <= 0.05,
+        "raw disagreement {:.3}% is above 5%",
+        100.0 * worst_raw
+    );
+}
+
+/// The differential test from SPEC.md "Testing": random formulas from a
+/// grammar (`ff_formula::testgen`) run on the GPU and the CPU and must agree
+/// by the same rule as the built-in types.
+#[test]
+fn random_formulas_match_the_cpu() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let size = [64, 48];
+    let mut rng = Rng::new(0xd1ff);
+    let mut failures = Vec::new();
+    let (mut total, mut raw, mut unexcused) = (0usize, 0usize, 0usize);
+    for i in 0..60 {
+        let text = random_formula(&format!("R{i}"), &mut rng);
+        let file = FrmFile::parse(Some("random.frm"), &text);
+        let program = file
+            .compile(&file.entries[0])
+            .unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let mut params = ProgramParams {
+            max_iter: 64,
+            ..ProgramParams::default()
+        };
+        params.p[0] = Complex::new(0.3, -0.2);
+        params.fns[0] = *rng.pick(&Func::FN_CHOICES);
+        params.fns[1] = *rng.pick(&Func::FN_CHOICES);
+        let map = PixelMap::from_corners(size, [-2.0, 2.0, -1.5, 1.5], None);
+        let frame = FrameConsts {
+            size,
+            center: map.center,
+            ..FrameConsts::default()
+        };
+        let fp = FormulaParams {
+            map,
+            program: params,
+            frame,
+        };
+        let records = gpu.records(&program, &fp);
+        let a = compare(&program, &fp, &records);
+        total += a.total;
+        raw += a.raw_disagree;
+        unexcused += a.unexcused;
+        if a.unexcused * 1000 > a.total {
+            failures.push(format!(
+                "{} of {} pixels disagree (first: {}) for fn1={} fn2={}:\n{text}",
+                a.unexcused,
+                a.total,
+                a.first_unexcused.unwrap_or_default(),
+                fp.program.fns[0].name(),
+                fp.program.fns[1].name()
+            ));
+        }
+    }
+    eprintln!(
+        "random formulas: {total} pixels, raw diff {:.3}%, unexcused {:.3}%",
+        100.0 * raw as f64 / total as f64,
+        100.0 * unexcused as f64 / total as f64
+    );
+    assert!(
+        failures.is_empty(),
+        "GPU and CPU disagree:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn records_are_consistent() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let t = ff_formula::builtins::find("mandel").expect("mandel");
+    let (program, params) = builtin_case(t, "mandel", [64, 48], 200);
+    for rec in gpu.records(&program, &params) {
+        let f = rec.flags();
+        assert_ne!(
+            f.contains(RecordFlags::ESCAPED),
+            f.contains(RecordFlags::MAX_ITER),
+            "{rec:?}"
+        );
+        assert_eq!(
+            rec.is_inside(),
+            f.contains(RecordFlags::MAX_ITER),
+            "{rec:?}"
+        );
+        if f.contains(RecordFlags::ESCAPED) {
+            assert!(rec.count() < 200, "{rec:?}");
+            assert!(
+                rec.final_angle().abs() <= std::f32::consts::PI + 1e-3,
+                "{rec:?}"
+            );
+        } else {
+            assert_eq!(rec.count(), 200, "{rec:?}");
+        }
+    }
+}
+
+#[test]
+fn shaders_are_cached() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let t = ff_formula::builtins::find("fn*fn").expect("fn*fn");
+    let (program, params) = builtin_case(t, "fn_mul_fn", [8, 8], 10);
+    let device = gpu.ctx.device.clone();
+    let before = gpu.pass.cached_shaders();
+    gpu.pass
+        .shader(&device, &program, &params.program)
+        .expect("compiles");
+    gpu.pass
+        .shader(&device, &program, &params.program)
+        .expect("compiles");
+    assert_eq!(gpu.pass.cached_shaders(), before + 1);
+    let mut other = params.program.clone();
+    other.fns[1] = Func::Cos;
+    gpu.pass
+        .shader(&device, &program, &other)
+        .expect("compiles");
+    assert_eq!(gpu.pass.cached_shaders(), before + 2);
+}

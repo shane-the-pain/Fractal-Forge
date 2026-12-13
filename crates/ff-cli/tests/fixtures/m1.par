@@ -1,0 +1,27 @@
+; Test images for Fractal Forge, written for its test suite.
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Original content: not taken from any Fractint collection.
+
+TiltedMandel { ; the Mandelbrot set turned 30 degrees, skewed and stretched
+  reset type=mandel
+  center-mag=-0.6/0.1/0.9/1.25/30/8
+  maxiter=200
+}
+
+LumpyJulia { ; a Julia set from the formula embedded below
+  reset type=formula formulafile=m1.par formulaname=LumpyJulia
+  center-mag=0/0/0.75 params=-0.4/0.6
+  maxiter=180
+}
+
+SineLambda { ; a built-in type with a function and parameters,
+             ; continued over two lines
+  reset type=lambdafn function=sin \
+  params=1/0.4 corners=-3/3/-2.25/2.25 maxiter=120
+}
+
+frm:LumpyJulia { ; z^2 + c with a small cubic term
+  z = pixel:
+  z = z * z + p1 + 0.05 * z * z * z,
+  |z| <= 16
+}

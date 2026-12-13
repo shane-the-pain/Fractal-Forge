@@ -1,0 +1,57 @@
+---
+source: crates/ff-formula/tests/ir_snapshots.rs
+expression: "compile(\"Branchy {\n           z = 0, v = pixel, n = 0:\n           if (real(z) > 0 && n < 10)\n             z = sqr(z) + v, n = n + 1\n           elseif (|z| < 0.25)\n             z = z ^ 3 - v\n           else\n             z = conj(z) * v\n           endif\n           |z| <= 16\n         }\")"
+---
+program Branchy (NOSYM)
+vars: z pixel v n
+init:
+  %0 = const (0.0, 0.0)
+  store z, %0
+  %1 = load pixel
+  store v, %1
+  %2 = const (0.0, 0.0)
+  store n, %2
+body:
+  %3 = load z
+  %4 = call real %3
+  %5 = const (0.0, 0.0)
+  %6 = gt %4, %5
+  %7 = load n
+  %8 = const (10.0, 0.0)
+  %9 = lt %7, %8
+  %10 = and %6, %9
+  if %10 {
+    %11 = load z
+    %12 = call sqr %11
+    %13 = load v
+    %14 = add %12, %13
+    store z, %14
+    %15 = load n
+    %16 = const (1.0, 0.0)
+    %17 = add %15, %16
+    store n, %17
+  } else {
+    %18 = load z
+    %19 = mod %18
+    %20 = const (0.25, 0.0)
+    %21 = lt %19, %20
+    if %21 {
+      %22 = load z
+      %23 = const (3.0, 0.0)
+      %24 = pow %22, %23
+      %25 = load v
+      %26 = sub %24, %25
+      store z, %26
+    } else {
+      %27 = load z
+      %28 = call conj %27
+      %29 = load v
+      %30 = mul %28, %29
+      store z, %30
+    }
+  }
+  %31 = load z
+  %32 = mod %31
+  %33 = const (16.0, 0.0)
+  %34 = le %32, %33
+  last %34

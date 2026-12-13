@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! CPU reference renderer: the same image as the GPU passes, computed with
-//! `ff_core::reference` and [`ff_color::ColorSettings::shade`]. Slow; for tests.
+//! CPU reference renderer: the same image as the GPU passes, computed with the
+//! formula interpreter (`ff_formula::Interpreter`) and
+//! [`ff_color::ColorSettings::shade`]. Slow; for tests and for checking a
+//! GPU image.
 
 use ff_color::{Gradient, PALETTE_LEN};
-use ff_core::reference::{mandelbrot_f32, pixel_c_f32, smooth_iteration};
+use ff_core::PixelRecord;
+use ff_formula::{Interpreter, PixelInput};
 use image::RgbaImage;
 
 use crate::RenderRequest;
@@ -12,71 +15,89 @@ use crate::RenderRequest;
 /// Arithmetic for the reference iteration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuPrecision {
-    /// Mirror the GPU shader exactly in f32.
+    /// Mirror the GPU shader in f32, pixel coordinates included.
     F32,
-    /// f32 with every multiply-add fused, as some GPU compilers do. Stands in for
-    /// "another GPU" when checking that golden-image thresholds are robust.
-    F32Fused,
-    /// Iterate in f64 (closer to the true image; differs from f32 near the boundary).
+    /// Iterate in f64 from exact pixel coordinates (closer to the true image;
+    /// differs from f32 near the boundary).
     F64,
+}
+
+/// Per-pixel records for `req`, computed on all cores.
+pub fn cpu_records(req: &RenderRequest, precision: CpuPrecision) -> Vec<PixelRecord> {
+    let params = req.formula_params();
+    let [w, h] = params.map.size;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u32;
+    let rows_per = h.div_ceil(threads).max(1);
+    let program = &req.fractal.program;
+    let params = &params;
+    let mut out = Vec::with_capacity((w * h) as usize);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..h)
+            .step_by(rows_per as usize)
+            .map(|y0| {
+                scope.spawn(move || {
+                    let rows = y0..(y0 + rows_per).min(h);
+                    let mut part = Vec::with_capacity((rows.len() as u32 * w) as usize);
+                    match precision {
+                        CpuPrecision::F32 => {
+                            let mut it =
+                                Interpreter::<f32>::new(program, &params.program, &params.frame);
+                            for y in rows {
+                                for x in 0..w {
+                                    let c = params.map.pixel_f32(x, y);
+                                    let input = PixelInput {
+                                        pixel: [f64::from(c[0]), f64::from(c[1])],
+                                        col: x,
+                                        row: y,
+                                    };
+                                    part.push(it.run(&input).record(&params.program));
+                                }
+                            }
+                        }
+                        CpuPrecision::F64 => {
+                            let mut it =
+                                Interpreter::<f64>::new(program, &params.program, &params.frame);
+                            for y in rows {
+                                for x in 0..w {
+                                    let c = params
+                                        .map
+                                        .to_complex(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                                    let input = PixelInput {
+                                        pixel: [c.re, c.im],
+                                        col: x,
+                                        row: y,
+                                    };
+                                    part.push(it.run(&input).record(&params.program));
+                                }
+                            }
+                        }
+                    }
+                    part
+                })
+            })
+            .collect();
+        for worker in workers {
+            out.extend(worker.join().expect("CPU render worker panicked"));
+        }
+    });
+    out
 }
 
 /// Renders `req` on the CPU.
 pub fn render_cpu(req: &RenderRequest, precision: CpuPrecision) -> RgbaImage {
-    let params = req.mandelbrot_params();
-    let escape = params.escape_params();
+    let records = cpu_records(req, precision);
     let palette = Gradient::forge().bake(PALETTE_LEN);
-    RgbaImage::from_fn(req.width, req.height, |x, y| {
-        let c = pixel_c_f32(params.center, params.step, params.size, x, y);
-        let smooth = match precision {
-            CpuPrecision::F32 => mandelbrot_f32(c, &escape).smooth,
-            CpuPrecision::F32Fused => smooth_f32_fused(c, &escape),
-            CpuPrecision::F64 => smooth_f64([f64::from(c[0]), f64::from(c[1])], &escape),
-        };
-        let rgb = req.colors.shade(&palette, smooth);
-        image::Rgba([
+    let mut img = RgbaImage::new(req.width, req.height);
+    for (dst, rec) in img.pixels_mut().zip(&records) {
+        let rgb = req.colors.shade(&palette, rec.iter);
+        *dst = image::Rgba([
             ff_color::to_u8(rgb[0]),
             ff_color::to_u8(rgb[1]),
             ff_color::to_u8(rgb[2]),
             255,
-        ])
-    })
-}
-
-fn smooth_f32_fused(c: [f32; 2], p: &ff_core::reference::EscapeParams) -> f32 {
-    if p.interior_check && ff_core::reference::in_cardioid_or_bulb(c) {
-        return -1.0;
+        ]);
     }
-    let mut z = [0.0f32, 0.0f32];
-    for n in 0..p.max_iter {
-        let y2 = z[1] * z[1];
-        let mag2 = z[0].mul_add(z[0], y2);
-        if mag2 > p.bailout_sq {
-            return smooth_iteration(n, mag2);
-        }
-        z = [
-            z[0].mul_add(z[0], -y2) + c[0],
-            (2.0 * z[0]).mul_add(z[1], c[1]),
-        ];
-    }
-    -1.0
-}
-
-fn smooth_f64(c: [f64; 2], p: &ff_core::reference::EscapeParams) -> f32 {
-    if p.interior_check && ff_core::reference::in_cardioid_or_bulb([c[0] as f32, c[1] as f32]) {
-        return -1.0;
-    }
-    let bailout_sq = f64::from(p.bailout_sq);
-    let mut z = [0.0f64, 0.0f64];
-    for n in 0..p.max_iter {
-        let x2 = z[0] * z[0];
-        let y2 = z[1] * z[1];
-        if x2 + y2 > bailout_sq {
-            return smooth_iteration(n, (x2 + y2) as f32);
-        }
-        z = [x2 - y2 + c[0], 2.0 * z[0] * z[1] + c[1]];
-    }
-    -1.0
+    img
 }
 
 #[cfg(test)]
@@ -90,5 +111,21 @@ mod tests {
         let b = render_cpu(&req, CpuPrecision::F64);
         let c = crate::compare::compare(&a, &b).unwrap();
         assert!(c.ssim > 0.99, "{c:?}");
+    }
+
+    #[test]
+    fn records_follow_fractint_counting() {
+        // At the default view, the leftmost column's middle is c ≈ -2.5, which
+        // escapes after the first iteration.
+        let req = RenderRequest::default_view(64, 48);
+        let recs = cpu_records(&req, CpuPrecision::F64);
+        let left = recs[24 * 64];
+        assert!(
+            left.flags().contains(ff_core::RecordFlags::ESCAPED),
+            "{left:?}"
+        );
+        assert_eq!(left.count(), 1);
+        let centre = recs[24 * 64 + 40];
+        assert!(centre.is_inside(), "{centre:?}");
     }
 }

@@ -11,7 +11,7 @@ Scope (SPEC.md): Cargo workspace with all seven crates; eframe window with docke
 | Workspace with all seven crates | `crates/ff-core`, `ff-formula`, `ff-formats`, `ff-render`, `ff-color`, `ff-app`, `ff-cli`; each has unit tests. `ff-formula` and `ff-formats` are placeholders until M1 to M3 |
 | eframe window with docked panels | `docs/screenshots/m0-default-view.png` (Library, Canvas, Inspector in egui_dock; toolbar and status bar) |
 | wgpu f32 Mandelbrot with wheel zoom and drag pan | `docs/screenshots/m0-wheel-zoom.png` (14 wheel notches from the default view); drag pan, keyboard and Home reset checked by driving the app under Xvfb; mapping logic in `ff-app` `document::tests::wheel_zooms_trackpad_pans` and `ff-core` `view::tests::*` |
-| GPU output is correct | `ff-render/tests/gpu_oracle.rs` (GPU records vs CPU reference: 0 disagreements on stable pixels on lavapipe); `ff-cli/tests/golden.rs` (3 golden images, also checked against an f64 CPU render). Both pass on Metal, DX12 and Vulkan in CI run [49060777972](https://github.com/shane-the-pain/Fractal-Forge/actions/runs/49060777972) |
+| GPU output is correct | `ff-render/tests/gpu_oracle.rs` (replaced in M1 by `formula_gpu.rs`; GPU records vs CPU reference: 0 disagreements on stable pixels on lavapipe); `ff-cli/tests/golden.rs` (3 golden images, also checked against an f64 CPU render). Both pass on Metal, DX12 and Vulkan in CI run [49060777972](https://github.com/shane-the-pain/Fractal-Forge/actions/runs/49060777972) |
 | GitHub Actions on all three OSes | `.github/workflows/ci.yml`: clippy, tests with `FF_REQUIRE_GPU=1`, release build, render and benchmark on macOS arm64 (Metal), Windows (DX12) and Linux (Vulkan); plus rustfmt and a gitleaks secret scan. All five jobs green in run [49060777972](https://github.com/shane-the-pain/Fractal-Forge/actions/runs/49060777972) (commit `4afa8be`) |
 
 - [x] 1920×1080 Mandelbrot at default view renders in under 16 ms on an M1-class MacBook
@@ -27,3 +27,26 @@ Scope (SPEC.md): Cargo workspace with all seven crates; eframe window with docke
 | Microsoft Basic Render Driver (WARP, software) | DX12 | 122.98 | 186.06 | 122.40 |
 
 The Linux and Windows runners have no GPU, so their numbers measure software rasterizers and only show the backends work.
+
+## M1 Formula core
+
+Scope (SPEC.md): IR, `.frm` lexer and parser, WGSL codegen, CPU interpreter, all P0 built-in escape-time types expressed as IR.
+
+| Scope item | Evidence |
+| --- | --- |
+| IR | `ff-core` `ir.rs`: straight-line SSA ops, structured `if`/`elseif`/`else`, `fn1`..`fn4` slots bound at compile time, a textual form used by the `insta` snapshots in `ff-formula/tests/ir_snapshots.rs` |
+| `.frm` lexer and parser | `ff-formula` `lexer.rs`, `parse.rs`, `source.rs`: Fractint's grammar and quirks (see DECISIONS.md), errors with file, entry, line and column; 56 unit tests |
+| WGSL codegen | `ff-render` `codegen.rs`: one compute shader per program and option set, cached by IR fingerprint; every built-in type, function and bailout test validates with naga (`codegen::tests::*`), and so does every formula the compiler accepts (`tests/codegen_fuzz.rs`: 400 random formulas and 2,000 mutated files) |
+| CPU interpreter | `ff-formula` `interp.rs`, generic over `f32` and `f64`; the `f32` path mirrors the shader operation for operation (own transcendental kernels in `fmath.rs`, shared with the WGSL prelude) |
+| All P0 built-in escape-time types as IR | `ff-formula/src/builtins.frm` and `builtins.rs`: 54 types in 62 variants (mandel, julia, mandel4, julia4, burning ship, manowar, Barnsley 1 to 3, lambda, mandellambda, magnet 1 and 2, spider, tetrate, phoenix and its complex and Mandelbrot forms, z^p and z^z types, Marks, Sierpinski, the fn types, Newton and complex Newton with basins); `ff-cli types` lists them |
+| App | Library lists the types and opened files (drop `.frm`/`.par` files or pass them on the command line); Inspector edits p1..p5, fn1..fn4, bailout, bailout test and iterations; Space or the toolbar switches between a Mandelbrot type and its Julia type. Formula errors show the offending line with a caret. Screenshots: `docs/screenshots/m1-par-entry-fn-type.png`, `docs/screenshots/m1-embedded-formula.png` |
+| Golden images | `ff-cli/tests/golden.rs`: 11 cases (3 Mandelbrot views, julia, newtbasin, magnet1m, phoenix, barnsleym3, and 3 entries of the original fixture `ff-cli/tests/fixtures/m1.par`: a rotated, skewed and stretched view, an embedded `frm:` formula, and a fn type with continuation lines), each also checked against an `f64` CPU render |
+| Fuzzing | `fuzz/` (`cargo fuzz run frm`, `cargo fuzz run par`), 60 s each in CI; stable mutation tests `ff-formula/tests/no_panic.rs` and `ff-formats/tests/no_panic.rs` |
+
+- [x] Parses every entry in a test corpus of at least 500 public `.frm` formulas; failures are reported with line and column, none crash
+  - Evidence: `ff-formula/tests/corpus.rs` over the formula files of Ubuntu's `xfractint` 20.4.10 package (CI job ".frm corpus"): 11 files, **691 entries, 684 compiled, 7 failed**, no panics. Each failure has a located message, and all 7 are genuine errors that Fractint rejects too (an implicit multiply `2z`, `=` used as a comparison, two empty `!_Press_F2_!` help entries, a `|` with no operator before it, two `:` in one formula). `ff-cli check-frm --verbose *.frm` prints the same report.
+- [x] GPU and CPU paths agree within 1 iteration on 99.9% of pixels for every built-in type
+  - Evidence: `ff-render/tests/formula_gpu.rs` `every_builtin_type_matches_the_cpu`, 128×96 at each type's default view, 150 iterations, all 62 variants, with the criterion as defined in DECISIONS.md (unexcused ≤ 0.1%, raw < 5%). On lavapipe 51 variants agree on every pixel; the others (raw / unexcused): burning ship 1.880% / 0.049%, julia4 1.009% / 0.065%, barnsleyj3 0.537% / 0.008%, magnet1m 0.472% / 0%, barnsleym3 0.260% / 0.016%, magnet2m 0.228% / 0%, mandel 0.098% / 0%, mandel4 0.065% / 0%, mandel(fn‖fn) 0.049% / 0%, julfn+zsqrd 0.041% / 0%, phoenix 0.033% / 0%, julia 0.016% / 0%, spider 0.016% / 0%. The test runs with `FF_REQUIRE_GPU=1` on Metal, DX12 and Vulkan in CI.
+  - Differential test from SPEC.md "Testing": `random_formulas_match_the_cpu` runs 60 random formulas from a grammar (`ff_formula::testgen`) on both paths: 0.016% raw, 0.001% unexcused on lavapipe.
+- [x] `ff-cli render file.par entry -o out.png` works headless
+  - Evidence: `ff-cli/tests/cli.rs` `renders_a_par_entry_headless` (GPU) and `renders_an_embedded_formula_on_the_cpu`; CI renders the three fixture entries on each backend (`render-*` artifacts) and benchmarks a formula entry.

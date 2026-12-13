@@ -135,6 +135,235 @@ impl Viewport {
         let anchor = self.pixel_to_complex(x, y);
         self.view.zoom_about(anchor, factor);
     }
+
+    /// The pixel mapping the iterate passes use for this viewport.
+    pub fn pixel_map(&self) -> PixelMap {
+        let step = self.pixel_step();
+        PixelMap {
+            size: [self.width, self.height],
+            center: self.view.center,
+            step_x: Complex::new(step, 0.0),
+            step_y: Complex::new(0.0, step),
+        }
+    }
+}
+
+/// A location as Fractint writes it: `center-mag` with its optional terms, or
+/// `corners` with an optional third corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Location {
+    /// `center-mag=x/y/mag[/xmag[/rotation[/skew]]]`.
+    CenterMag {
+        /// The image centre.
+        center: Complex,
+        /// `2 / height` of the reference frame.
+        mag: f64,
+        /// X magnification factor (1 for square pixels).
+        xmag: f64,
+        /// Rotation in degrees.
+        rotation: f64,
+        /// Skew in degrees.
+        skew: f64,
+    },
+    /// `corners=xmin/xmax/ymin/ymax[/x3rd/y3rd]`.
+    Corners {
+        /// `[xmin, xmax, ymin, ymax]`.
+        corners: [f64; 4],
+        /// The bottom-left corner, when the frame is rotated or skewed.
+        third: Option<[f64; 2]>,
+    },
+}
+
+impl Location {
+    /// A plain view: no stretch, rotation or skew.
+    pub fn from_view(view: View) -> Self {
+        Location::CenterMag {
+            center: view.center,
+            mag: view.mag,
+            xmag: 1.0,
+            rotation: 0.0,
+            skew: 0.0,
+        }
+    }
+
+    /// The pixel mapping for an image of `size` pixels.
+    pub fn pixel_map(&self, size: [u32; 2]) -> PixelMap {
+        match *self {
+            Location::CenterMag {
+                center,
+                mag,
+                xmag,
+                rotation,
+                skew,
+            } => PixelMap::from_center_mag(size, center, mag, xmag, rotation, skew),
+            Location::Corners { corners, third } => PixelMap::from_corners(size, corners, third),
+        }
+    }
+
+    /// The nearest plain view (centre and magnification only), for code that
+    /// does not handle stretch, rotation or skew yet.
+    pub fn view(&self) -> View {
+        match *self {
+            Location::CenterMag { center, mag, .. } => View {
+                center,
+                mag: mag.abs().max(MIN_MAG),
+            },
+            Location::Corners { corners, .. } => {
+                let [xmin, xmax, ymin, ymax] = corners;
+                let h = (ymax - ymin).abs();
+                View {
+                    center: Complex::new((xmin + xmax) * 0.5, (ymin + ymax) * 0.5),
+                    mag: if h > 0.0 { (2.0 / h).max(MIN_MAG) } else { 1.0 },
+                }
+            }
+        }
+    }
+
+    /// Whether the frame is stretched, rotated or skewed, which [`Self::view`]
+    /// drops.
+    pub fn is_plain(&self) -> bool {
+        match *self {
+            Location::CenterMag {
+                xmag,
+                rotation,
+                skew,
+                ..
+            } => (xmag == 1.0 || xmag == 0.0) && rotation == 0.0 && skew == 0.0,
+            Location::Corners { corners, third } => {
+                let [xmin, xmax, ymin, ymax] = corners;
+                let square =
+                    ((xmax - xmin) * 0.75 - (ymax - ymin)).abs() <= 1e-9 * (ymax - ymin).abs();
+                square && third.is_none_or(|t| t == [xmin, ymin])
+            }
+        }
+    }
+
+    /// `(mag, xmag)` and `(rotation, skew)` for the predefined variables
+    /// `magxmag` and `rotskew`.
+    pub fn mag_terms(&self) -> ([f64; 2], [f64; 2]) {
+        match *self {
+            Location::CenterMag {
+                mag,
+                xmag,
+                rotation,
+                skew,
+                ..
+            } => (
+                [mag, if xmag == 0.0 { 1.0 } else { xmag }],
+                [rotation, skew],
+            ),
+            Location::Corners { .. } => ([self.view().mag, 1.0], [0.0, 0.0]),
+        }
+    }
+}
+
+/// Where pixel centres land in the complex plane: an affine map, so it also
+/// covers Fractint's rotation, skew and x magnification factor.
+///
+/// Pixel `(col, row)` has its centre `px = col + 0.5 - width / 2` pixels right of
+/// the image centre and `py = height / 2 - (row + 0.5)` pixels above it, and maps
+/// to `center + px * step_x + py * step_y`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelMap {
+    /// Image size in pixels.
+    pub size: [u32; 2],
+    /// Complex point at the middle of the image.
+    pub center: Complex,
+    /// Complex step for one pixel to the right.
+    pub step_x: Complex,
+    /// Complex step for one pixel up.
+    pub step_y: Complex,
+}
+
+impl PixelMap {
+    /// The complex point at continuous pixel position `(x, y)` (origin at the
+    /// top-left corner, y down; pixel centres at `+0.5`).
+    pub fn to_complex(&self, x: f64, y: f64) -> Complex {
+        let px = x - f64::from(self.size[0]) * 0.5;
+        let py = f64::from(self.size[1]) * 0.5 - y;
+        self.center + self.step_x.scale(px) + self.step_y.scale(py)
+    }
+
+    /// The centre of pixel `(col, row)` computed in `f32` exactly as the GPU does.
+    pub fn pixel_f32(&self, col: u32, row: u32) -> [f32; 2] {
+        let [c, sx, sy] = self.f32_terms();
+        let half = [self.size[0] as f32 * 0.5, self.size[1] as f32 * 0.5];
+        let px = col as f32 + 0.5 - half[0];
+        let py = half[1] - (row as f32 + 0.5);
+        [
+            c[0] + px * sx[0] + py * sy[0],
+            c[1] + px * sx[1] + py * sy[1],
+        ]
+    }
+
+    /// `center`, `step_x` and `step_y` rounded to `f32`, as uploaded to the GPU.
+    pub fn f32_terms(&self) -> [[f32; 2]; 3] {
+        let f = |c: Complex| [c.re as f32, c.im as f32];
+        [f(self.center), f(self.step_x), f(self.step_y)]
+    }
+
+    /// The map for Fractint's `center-mag=x/y/mag/xmag/rotation/skew`: `mag` is
+    /// `2 / height` of the reference frame, an `xmag` of 2 shows half the width
+    /// (0 means 1), and `rotation` and `skew` are in degrees. The frame's corners
+    /// follow Fractint's `cvtcorners`; the frame is then fitted into the image
+    /// like [`Viewport`] fits its 4:3 frame.
+    pub fn from_center_mag(
+        size: [u32; 2],
+        center: Complex,
+        mag: f64,
+        xmag: f64,
+        rotation: f64,
+        skew: f64,
+    ) -> PixelMap {
+        let xmag = if xmag == 0.0 { 1.0 } else { xmag };
+        let h = 1.0 / mag;
+        let w = h / (0.75 * xmag);
+        let t = skew.to_radians().tan();
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let rot = |x: f64, y: f64| Complex::new(x * cos + y * sin, -x * sin + y * cos);
+        let top_left = rot(-w + h * t, h);
+        let bottom_right = rot(w - h * t, -h);
+        let bottom_left = rot(-w - h * t, -h);
+        Self::fit(
+            size,
+            center,
+            bottom_right - bottom_left,
+            top_left - bottom_left,
+        )
+    }
+
+    /// The map for Fractint's `corners=xmin/xmax/ymin/ymax[/x3rd/y3rd]`, where
+    /// `(x3rd, y3rd)` is the bottom-left corner (default `(xmin, ymin)`).
+    pub fn from_corners(size: [u32; 2], corners: [f64; 4], third: Option<[f64; 2]>) -> PixelMap {
+        let [xmin, xmax, ymin, ymax] = corners;
+        let [x3, y3] = third.unwrap_or([xmin, ymin]);
+        let center = Complex::new((xmin + xmax) * 0.5, (ymin + ymax) * 0.5);
+        let bottom_left = Complex::new(x3, y3);
+        Self::fit(
+            size,
+            center,
+            Complex::new(xmax, ymin) - bottom_left,
+            Complex::new(xmin, ymax) - bottom_left,
+        )
+    }
+
+    /// Fits a frame, given by the vectors along its bottom edge (left to right)
+    /// and its left edge (bottom to top), into the image so that the frame's 4:3
+    /// reference rectangle is fully visible.
+    fn fit(size: [u32; 2], center: Complex, across: Complex, up: Complex) -> PixelMap {
+        let (w, h) = (f64::from(size[0].max(1)), f64::from(size[1].max(1)));
+        let frame_px_h = if w / h >= REFERENCE_ASPECT {
+            h
+        } else {
+            w / REFERENCE_ASPECT
+        };
+        PixelMap {
+            size,
+            center,
+            step_x: across.scale(1.0 / (frame_px_h * REFERENCE_ASPECT)),
+            step_y: up.scale(1.0 / frame_px_h),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -215,6 +444,134 @@ mod tests {
         vp.pan_pixels(40.0, -25.0);
         let (x1, y1) = vp.complex_to_pixel(probe);
         assert!(close(x1 - x0, 40.0, 1e-9) && close(y1 - y0, -25.0, 1e-9));
+    }
+
+    #[test]
+    fn pixel_map_matches_viewport() {
+        let vp = Viewport::new(
+            View {
+                center: Complex::new(-0.75, 0.1),
+                mag: 3.0,
+            },
+            1280,
+            720,
+        );
+        let map = vp.pixel_map();
+        let from_cm = PixelMap::from_center_mag([1280, 720], vp.view.center, 3.0, 1.0, 0.0, 0.0);
+        for &(x, y) in &[(0.0, 0.0), (640.5, 100.25), (1280.0, 720.0)] {
+            let a = vp.pixel_to_complex(x, y);
+            for b in [map.to_complex(x, y), from_cm.to_complex(x, y)] {
+                assert!(
+                    close(a.re, b.re, 1e-12) && close(a.im, b.im, 1e-12),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        let tall = Viewport::new(View::MANDELBROT_DEFAULT, 300, 900);
+        let tall_cm =
+            PixelMap::from_center_mag([300, 900], tall.view.center, 2.0 / 3.0, 0.0, 0.0, 0.0);
+        assert!(close(tall.pixel_step(), tall_cm.step_x.re, 1e-12));
+        assert!(close(tall.pixel_step(), tall_cm.step_y.im, 1e-12));
+    }
+
+    #[test]
+    fn pixel_map_f32_matches_the_m0_mapping() {
+        let vp = Viewport::new(View::MANDELBROT_DEFAULT, 320, 240);
+        let map = vp.pixel_map();
+        let step = vp.pixel_step() as f32;
+        for &(x, y) in &[(0, 0), (17, 200), (319, 239)] {
+            let half = [160.0f32, 120.0f32];
+            let px = x as f32 + 0.5 - half[0];
+            let py = half[1] - (y as f32 + 0.5);
+            let want = [-0.5f32 + px * step, py * step];
+            assert_eq!(map.pixel_f32(x, y), want);
+        }
+    }
+
+    #[test]
+    fn corners_and_center_mag_agree() {
+        // Fractint's default Mandelbrot corners, on a 4:3 image.
+        let a = PixelMap::from_corners([640, 480], [-2.5, 1.5, -1.5, 1.5], None);
+        let b = PixelMap::from_center_mag(
+            [640, 480],
+            Complex::new(-0.5, 0.0),
+            2.0 / 3.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        for (p, q) in [
+            (a.step_x, b.step_x),
+            (a.step_y, b.step_y),
+            (a.center, b.center),
+        ] {
+            assert!(
+                close(p.re, q.re, 1e-12) && close(p.im, q.im, 1e-12),
+                "{p:?} {q:?}"
+            );
+        }
+        let tl = a.to_complex(0.0, 0.0);
+        assert!(close(tl.re, -2.5, 1e-12) && close(tl.im, 1.5, 1e-12));
+    }
+
+    #[test]
+    fn rotation_skew_and_xmag() {
+        let size = [400, 300];
+        // Rotating by 90 degrees turns the image's x axis onto Fractint's -y.
+        let r = PixelMap::from_center_mag(size, Complex::ZERO, 1.0, 1.0, 90.0, 0.0);
+        assert!(close(r.step_x.re, 0.0, 1e-12) && r.step_x.im < 0.0, "{r:?}");
+        assert!(close(r.step_y.re, r.step_x.im.abs(), 1e-12), "{r:?}");
+        // xmag = 2 halves the visible width.
+        let x2 = PixelMap::from_center_mag(size, Complex::ZERO, 1.0, 2.0, 0.0, 0.0);
+        let x1 = PixelMap::from_center_mag(size, Complex::ZERO, 1.0, 1.0, 0.0, 0.0);
+        assert!(close(x2.step_x.re * 2.0, x1.step_x.re, 1e-12));
+        assert!(close(x2.step_y.im, x1.step_y.im, 1e-12));
+        // A 45 degree skew tilts the y axis by one x step per y step; the
+        // centre and the bottom row's middle stay put.
+        let s = PixelMap::from_center_mag(size, Complex::ZERO, 1.0, 1.0, 0.0, 45.0);
+        assert!(close(s.step_y.re, s.step_y.im, 1e-12), "{s:?}");
+        assert_eq!(s.to_complex(200.0, 150.0), Complex::ZERO);
+        // Same as corners with a third corner.
+        let tl = s.to_complex(0.0, 0.0);
+        let br = s.to_complex(400.0, 300.0);
+        let bl = s.to_complex(0.0, 300.0);
+        let c = PixelMap::from_corners(size, [tl.re, br.re, br.im, tl.im], Some([bl.re, bl.im]));
+        for (p, q) in [
+            (c.step_x, s.step_x),
+            (c.step_y, s.step_y),
+            (c.center, s.center),
+        ] {
+            assert!(
+                close(p.re, q.re, 1e-9) && close(p.im, q.im, 1e-9),
+                "{p:?} {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn locations_map_and_simplify() {
+        let cm = Location::from_view(View::MANDELBROT_DEFAULT);
+        assert!(cm.is_plain());
+        assert_eq!(cm.view(), View::MANDELBROT_DEFAULT);
+        let corners = Location::Corners {
+            corners: [-2.5, 1.5, -1.5, 1.5],
+            third: None,
+        };
+        assert!(corners.is_plain());
+        let v = corners.view();
+        assert!(close(v.mag, 2.0 / 3.0, 1e-12) && close(v.center.re, -0.5, 1e-12));
+        let a = cm.pixel_map([640, 480]);
+        let b = corners.pixel_map([640, 480]);
+        assert!(close(a.step_x.re, b.step_x.re, 1e-12) && close(a.step_y.im, b.step_y.im, 1e-12));
+        let rotated = Location::CenterMag {
+            center: Complex::ZERO,
+            mag: 1.0,
+            xmag: 1.0,
+            rotation: 30.0,
+            skew: 0.0,
+        };
+        assert!(!rotated.is_plain());
+        assert_eq!(rotated.mag_terms(), ([1.0, 1.0], [30.0, 0.0]));
     }
 
     #[test]

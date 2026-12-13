@@ -1,0 +1,25 @@
+---
+source: crates/ff-formula/tests/ir_snapshots.rs
+expression: "compile(\"Quad(XAXIS) { z = pixel, c = p1: z = z * z + c + pixel, |z| <= 4 }\")"
+---
+program Quad (XAXIS)
+vars: pixel z p1 c
+init:
+  %0 = load pixel
+  store z, %0
+  %1 = load p1
+  store c, %1
+body:
+  %2 = load z
+  %3 = load z
+  %4 = mul %2, %3
+  %5 = load c
+  %6 = add %4, %5
+  %7 = load pixel
+  %8 = add %6, %7
+  store z, %8
+  %9 = load z
+  %10 = mod %9
+  %11 = const (4.0, 0.0)
+  %12 = le %10, %11
+  last %12

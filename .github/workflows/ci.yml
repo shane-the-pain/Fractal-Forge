@@ -94,16 +94,76 @@ jobs:
       - name: List adapters
         run: ./target/release/ff-cli adapters
       - name: Render on ${{ matrix.backend }}
-        run: ./target/release/ff-cli render --backend ${{ matrix.backend }} -o "out/mandel-default-${{ matrix.backend }}.png"
+        run: |
+          ./target/release/ff-cli render --backend ${{ matrix.backend }} -o "out/mandel-default-${{ matrix.backend }}.png"
+          for entry in TiltedMandel LumpyJulia SineLambda; do
+            ./target/release/ff-cli render crates/ff-cli/tests/fixtures/m1.par "$entry" \
+              --backend ${{ matrix.backend }} --width 960 --height 720 -o "out/$entry-${{ matrix.backend }}.png"
+          done
       - name: Benchmark 1920x1080 default view
         run: |
           {
             echo "### ${{ matrix.name }}"
             echo
             ./target/release/ff-cli bench --backend ${{ matrix.backend }} --frames 60 --markdown
+            echo
+            ./target/release/ff-cli bench --backend ${{ matrix.backend }} --frames 30 --markdown \
+              crates/ff-cli/tests/fixtures/m1.par LumpyJulia
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
         with:
           name: render-${{ matrix.backend }}
           path: out/
           if-no-files-found: error
+
+  frm-corpus:
+    name: .frm corpus (M1, 500+ public formulas)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The formula files belong to their authors, so they are fetched here and
+      # never committed: Ubuntu's xfractint package ships Fractint's formula
+      # collection (apt checks the archive signature).
+      - name: Fetch the formula files from Ubuntu's xfractint package
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus"
+          cd "$RUNNER_TEMP/corpus"
+          sudo apt-get update
+          apt-get download xfractint
+          sha256sum xfractint_*.deb
+          dpkg-deb -x xfractint_*.deb pkg
+          ls pkg/usr/share/xfractint/formulas
+      - name: Parse and compile every formula
+        env:
+          FF_FRM_CORPUS: ${{ runner.temp }}/corpus/pkg/usr/share/xfractint/formulas
+          FF_REQUIRE_CORPUS: "1"
+        run: |
+          cargo test -p ff-formula --test corpus -- --nocapture 2>&1 | tee corpus.log
+          {
+            echo "### .frm corpus"
+            echo
+            grep -E "entries, .* compiled" corpus.log
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  fuzz:
+    name: Fuzz the file readers (2 x 60 s)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed the corpora with the repository's own files
+        run: |
+          mkdir -p fuzz/corpus/frm fuzz/corpus/par
+          cp crates/ff-formula/src/builtins.frm fuzz/corpus/frm/
+          cp crates/ff-cli/tests/fixtures/*.par fuzz/corpus/par/
+      - name: Fuzz the .frm reader, compiler and interpreter
+        run: cargo fuzz run frm -- -max_total_time=60
+      - name: Fuzz the .par reader
+        run: cargo fuzz run par -- -max_total_time=60
