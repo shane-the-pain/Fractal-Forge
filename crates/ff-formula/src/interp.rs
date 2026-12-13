@@ -61,6 +61,11 @@ pub const SMOOTH_EXTRA_STEPS: u32 = 6;
 /// See [`SMOOTH_EXTRA_STEPS`].
 pub const SMOOTH_TARGET: f32 = 1e10;
 
+/// An extra smoothing step that takes `|z|²` to this or beyond (or to
+/// infinity: one step of `z⁴` from `|z|² = 10¹⁰` overflows `f32`) is undone,
+/// and smoothing uses the `z` before it.
+pub const SMOOTH_LIMIT: f32 = 1e30;
+
 /// Whether `c` is in the Mandelbrot set's main cardioid or period-2 bulb.
 pub fn in_cardioid_or_bulb<R: Real>(c: C<R>) -> bool {
     let quarter = R::from_f64(0.25);
@@ -331,10 +336,17 @@ impl<R: Real> Interpreter<R> {
         if escaped && self.params.smooth_degree.is_some() {
             if let Some(slot) = self.z_slot {
                 let target = R::from_f64(f64::from(SMOOTH_TARGET));
+                let limit = R::from_f64(f64::from(SMOOTH_LIMIT));
                 while smooth_extra < SMOOTH_EXTRA_STEPS && smooth_z.norm_sqr() < target {
                     let mut ignored = C::zero();
                     self.exec(&body, &mut ignored);
-                    smooth_z = self.vars[slot];
+                    let next = self.vars[slot];
+                    // NaN compares false, so an infinite or NaN step stops too.
+                    let below_limit = next.norm_sqr() < limit;
+                    if !below_limit {
+                        break;
+                    }
+                    smooth_z = next;
                     smooth_extra += 1;
                 }
             }
@@ -572,6 +584,22 @@ mod tests {
         let seeded = program("S { z = srand(7):\n z = rand\n 0 }");
         let mut it = Interpreter::<f64>::new(&seeded, &params, &frame);
         assert_eq!(it.run(&px(0)).z, it.run(&px(5)).z);
+    }
+
+    #[test]
+    fn smoothing_never_overflows() {
+        // |z1|² = 17⁸ ≈ 7·10⁹ escapes below the smoothing target, and one more
+        // step of z⁴ would overflow f32 (17³² ≈ 2·10³⁹): it is undone.
+        let prog = program("Q { z = pixel:\n z = z*z*z*z\n |z| <= 10000 }");
+        let params = ProgramParams {
+            bailout: 10000.0,
+            smooth_degree: Some(4.0),
+            ..ProgramParams::default()
+        };
+        let out = run::<f32>(&prog, &params, [17.0, 0.0]);
+        assert_eq!((out.count, out.escaped, out.smooth_extra), (1, true, 0));
+        let rec = out.record(&params);
+        assert!(rec.iter.is_finite() && rec.iter > 0.5, "{rec:?}");
     }
 
     #[test]

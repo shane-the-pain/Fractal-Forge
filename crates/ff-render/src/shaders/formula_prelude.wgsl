@@ -46,6 +46,7 @@ const MAX_COUNT: u32 = 16777215u;
 const OPT_INTERIOR_SHORTCUT: u32 = 1u;
 const SMOOTH_EXTRA_STEPS: u32 = 6u;
 const SMOOTH_TARGET: f32 = 1e10f;
+const SMOOTH_LIMIT: f32 = 1e30f;
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> records: array<Record>;

@@ -436,7 +436,14 @@ impl Gen<'_> {
                 ));
                 self.line("    break;");
                 self.line("}");
+                self.line(&format!("let z_before = v{zi};"));
                 self.block(&p.body);
+                self.line(&format!(
+                    "if (!(v{zi}.x * v{zi}.x + v{zi}.y * v{zi}.y < SMOOTH_LIMIT)) {{"
+                ));
+                self.line(&format!("    v{zi} = z_before;"));
+                self.line("    break;");
+                self.line("}");
                 self.line("extra = extra + 1u;");
                 self.indent -= 1;
                 self.line("}");
@@ -648,6 +655,8 @@ Everything(XAXIS) {
         }
         assert!(PRELUDE.contains("const SMOOTH_TARGET: f32 = 1e10f;"));
         assert_eq!(ff_formula::interp::SMOOTH_TARGET, 1e10);
+        assert!(PRELUDE.contains("const SMOOTH_LIMIT: f32 = 1e30f;"));
+        assert_eq!(ff_formula::interp::SMOOTH_LIMIT, 1e30);
     }
 
     #[test]
