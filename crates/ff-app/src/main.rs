@@ -6,6 +6,7 @@
 
 mod app;
 mod canvas;
+mod colors;
 mod document;
 mod library;
 mod theme;

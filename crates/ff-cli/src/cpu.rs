@@ -2,10 +2,10 @@
 
 //! CPU reference renderer: the same image as the GPU passes, computed with the
 //! formula interpreter (`ff_formula::Interpreter`) and
-//! [`ff_color::ColorSettings::shade`]. Slow; for tests and for checking a
-//! GPU image.
+//! [`ff_color::ColorSettings::shade_pixel`]. Slow; for tests and for checking
+//! a GPU image.
 
-use ff_color::{Gradient, PALETTE_LEN};
+use ff_color::ColorFrame;
 use ff_core::PixelRecord;
 use ff_formula::{Interpreter, PixelInput};
 use image::RgbaImage;
@@ -86,10 +86,15 @@ pub fn cpu_records(req: &RenderRequest, precision: CpuPrecision) -> Vec<PixelRec
 /// Renders `req` on the CPU.
 pub fn render_cpu(req: &RenderRequest, precision: CpuPrecision) -> RgbaImage {
     let records = cpu_records(req, precision);
-    let palette = Gradient::forge().bake(PALETTE_LEN);
+    let palette = req.palette.to_gpu();
+    let frame = ColorFrame::for_params(&req.formula_params().program);
+    let size = [req.width, req.height];
     let mut img = RgbaImage::new(req.width, req.height);
-    for (dst, rec) in img.pixels_mut().zip(&records) {
-        let rgb = req.colors.shade(&palette, rec.iter);
+    for (i, dst) in img.pixels_mut().enumerate() {
+        let (x, y) = (i as u32 % req.width, i as u32 / req.width);
+        let rgb = req
+            .colors
+            .shade_pixel(&palette, &frame, &records, size, x, y);
         *dst = image::Rgba([
             ff_color::to_u8(rgb[0]),
             ff_color::to_u8(rgb[1]),

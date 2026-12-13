@@ -94,8 +94,43 @@ pub fn load_par_entry(
     };
     let mut resolved = resolve(&view, &par.formulas, &mut open).map_err(|e| e.to_string())?;
     warnings.append(&mut resolved.warnings);
+    if let Some(name) = resolved.coloring.map_name.clone() {
+        match load_map(&name, &dirs) {
+            Ok((colors, mut w)) => {
+                resolved.coloring.palette = Some(colors);
+                warnings.append(&mut w);
+            }
+            Err(e) => warnings.push(e),
+        }
+    }
     resolved.warnings = warnings;
     Ok(resolved)
+}
+
+/// Finds and reads the `.map` file `name` in `dirs`: 256 colors (short files
+/// stretched) and the file's warnings.
+pub fn load_map(name: &str, dirs: &[PathBuf]) -> Result<(Vec<[u8; 3]>, Vec<String>), String> {
+    let found = find_file(name, dirs).ok_or_else(|| {
+        format!("map file `{name}` not found (looked next to the .par file and in the formula folders); using the default colors")
+    })?;
+    read_map(&found)
+}
+
+/// Reads a `.map` file from disk: 256 colors (short files stretched) and
+/// warnings naming the file.
+pub fn read_map(path: &Path) -> Result<(Vec<[u8; 3]>, Vec<String>), String> {
+    let text = read_text(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let map = crate::MapFile::parse(&text);
+    let file = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let warnings = map
+        .warnings
+        .iter()
+        .map(|w| format!("{file}: {w}"))
+        .collect();
+    Ok((map.to_256(crate::MapFill::Stretch), warnings))
 }
 
 #[cfg(test)]
@@ -114,6 +149,26 @@ mod tests {
         assert!(found.file_name().unwrap().eq_ignore_ascii_case("Mine.FRM"));
         assert!(read_text(&found).unwrap().starts_with("x {"));
         assert!(find_file("other.frm", std::slice::from_ref(&dir)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn map_files_load_next_to_the_par_file() {
+        let dir = std::env::temp_dir().join(format!("ff-formats-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Two.MAP"), "0 0 0\n255 0 0\n").unwrap();
+        let path = dir.join("m.par");
+        std::fs::write(
+            &path,
+            "A { type=mandel colors=@two.map }\nB { type=mandel colors=@none.map }",
+        )
+        .unwrap();
+        let a = load_par_entry(&path, "A", &[]).unwrap();
+        let pal = a.coloring.palette.expect("palette");
+        assert_eq!((pal[0], pal[255]), ([0, 0, 0], [255, 0, 0]));
+        let b = load_par_entry(&path, "B", &[]).unwrap();
+        assert!(b.coloring.palette.is_none());
+        assert!(b.warnings.iter().any(|w| w.contains("none.map")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -6,11 +6,11 @@ A modern, GPU-powered fractal explorer inspired by Fractint, for macOS first, pl
 - Opens classic Fractint `.frm`, `.par`, `.map`, `.l` and `.ifs` files
 - Instant palette cycling and a modern docked interface
 
-![Fractal Forge M1: a .par entry with a built-in function type](docs/screenshots/m1-par-entry-fn-type.png)
+![Fractal Forge M2: a .par entry in Fractint's classic colors (inside=bof60, outside=summ)](docs/screenshots/m2-classic-inside-outside.png)
 
 ## Status
 
-Milestone **M1 (formula core)**: Fractint's formula language compiles to one intermediate representation that runs as a generated GPU shader, with a CPU interpreter as the reference. 54 classic types (mandel, julia, lambda, magnet, phoenix, Barnsley, Newton and the fn types) are built in as formulas; `.frm` files and `.par` entries open in the app and render headless. M0 added the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
+Milestone **M2 (color)**: color is its own GPU pass, so recoloring, palette edits and color cycling never re-iterate the fractal (a 4K frame cycles with zero iterate passes). Classic mode reproduces Fractint's colors, including every `inside=` and `outside=` mode, its default VGA palette and `cyclerange=`; smooth, log-smooth, distance-estimate and angle modes use gradients of up to 4096 colors blended in OKLab. `.map` palettes load and save, `.par` entries bring their own colors, and a palette editor offers gradient stops, Fractint's 16 × 16 grid and range tools. M1 added Fractint's formula language (54 classic types built in, `.frm` and `.par` files), M0 the window, the live GPU canvas and CI on macOS, Windows and Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) for the acceptance criteria and evidence, [docs/DECISIONS.md](docs/DECISIONS.md) for choices that differ from the spec, [SPEC.md](SPEC.md) for the plan and [CLAUDE.md](CLAUDE.md) for contributor rules. The target look is in the [GUI mockup](docs/gui-mockup.png).
 
 ## Build and run
 
@@ -22,7 +22,7 @@ cargo run -p ff-app --release
 
 On macOS this uses Metal; on Windows DX12; on Linux Vulkan. Force a backend with `cargo run -p ff-app --release -- --backend vulkan` (or `metal`, `dx12`, `gl`).
 
-Open Fractint files by dropping `.frm` or `.par` files on the window, or from the command line: `cargo run -p ff-app --release -- my.par MyEntry`. Their entries appear under "Opened files" in the Library; click one to render it. A `.par` entry finds its formula file next to the `.par` file or among the files already open. The Library also lists every built-in type, and the Inspector edits its parameters, functions, bailout and iterations.
+Open Fractint files with the toolbar's "Open…" button (Ctrl/Cmd+O), by dropping `.frm` or `.par` files on the window, or from the command line: `cargo run -p ff-app --release -- my.par MyEntry`. Their entries appear under "Opened files" in the Library; click one to render it. A `.par` entry finds its formula file next to the `.par` file or among the files already open. The Library also lists every built-in type, and the Inspector edits its parameters, functions, bailout and iterations.
 
 ### Controls
 
@@ -33,8 +33,13 @@ Open Fractint files by dropping `.frm` or `.par` files on the window, or from th
 | Zoom in 2× at a point | Double-click (right double-click zooms out) | Double-click | |
 | Back to the default view | Toolbar "Reset view" | | Home |
 | Switch between a Mandelbrot type and its Julia type | Toolbar "⇄" button | | Space |
+| Start or stop color cycling | Inspector "▶ Cycle" | | C (Esc also stops) |
+| Cycling direction | Inspector "→" button | | + / - while cycling |
+| Cycling speed | Inspector speed slider | | ↑ / ↓ (or → / ←) while cycling |
+| Random palette | Palette menu | | Enter while cycling (Shift+Enter: banded) |
+| Open a file | Toolbar "Open…" | | Ctrl/Cmd+O |
 
-The Inspector edits max iterations, the location (drag a value to scrub it) and the coloring. "Copy as center-mag" copies the location in Fractint `.par` syntax.
+The Inspector edits max iterations, the location (drag a value to scrub it) and the coloring: the color mode, the palette (built-in gradients, Fractint's VGA palette, random palettes, `.map` files), `inside=` and `outside=`, density and offset, edge shading and cycling. "Edit…" opens the palette editor. "Copy as center-mag" copies the location in Fractint `.par` syntax. A `.par` entry opens in Fractint's classic colors with its own palette; switch the mode to smooth any time.
 
 ## Headless tools
 
@@ -42,6 +47,10 @@ The Inspector edits max iterations, the location (drag a value to scrub it) and 
 cargo run -p ff-cli --release -- render my.par MyEntry -o out.png          # a .par entry
 cargo run -p ff-cli --release -- render --type julia --params=-0.8/0.156 -o julia.png
 cargo run -p ff-cli --release -- render --center-mag=-0.7436/0.1318/30 -o seahorse.png
+cargo run -p ff-cli --release -- render --color-mode classic --vga --inside bof60 --outside summ -o bof.png
+cargo run -p ff-cli --release -- render --map my.map --color-mode classic -o mapped.png
+cargo run -p ff-cli --release -- render --color-mode distance --edges -o de.png
+cargo run -p ff-cli --release -- bench-cycle --width 3840 --height 2160   # color cycling cost, 4K
 cargo run -p ff-cli --release -- check-frm --verbose *.frm  # compile every formula, list errors
 cargo run -p ff-cli --release -- types      # the built-in types
 cargo run -p ff-cli --release -- bench      # 1920×1080 default view timing

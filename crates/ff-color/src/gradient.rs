@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use crate::Blend;
+
 /// One gradient stop.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stop {
@@ -35,11 +37,13 @@ impl std::error::Error for GradientError {}
 
 /// A looping gradient. Sampling wraps, so `t` and `t + 1` give the same color.
 ///
-/// Colors interpolate in sRGB-encoded space, matching the GUI mockup and how
-/// Fractint blends palette ranges. OKLab interpolation is an M2 option.
+/// Colors between stops blend in OKLab by default, which keeps gradients
+/// perceptually even; [`Blend::Srgb`] blends channel by channel, as Fractint
+/// did and as the built-in "Forge" gradient does to match the GUI mockup.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     stops: Vec<Stop>,
+    blend: Blend,
 }
 
 impl Gradient {
@@ -53,7 +57,86 @@ impl Gradient {
         if !(in_range && ascending) {
             return Err(GradientError::BadPositions);
         }
-        Ok(Self { stops })
+        Ok(Self {
+            stops,
+            blend: Blend::Oklab,
+        })
+    }
+
+    /// The same stops, blended with `blend`.
+    pub fn with_blend(mut self, blend: Blend) -> Self {
+        self.blend = blend;
+        self
+    }
+
+    /// How colors between stops are blended.
+    pub fn blend(&self) -> Blend {
+        self.blend
+    }
+
+    /// Evenly spaced stops through `colors`, closing the loop back to the first.
+    pub fn even(colors: &[[u8; 3]], blend: Blend) -> Result<Self, GradientError> {
+        if colors.len() < 2 {
+            return Err(GradientError::TooFewStops);
+        }
+        let n = colors.len();
+        let mut stops: Vec<Stop> = colors
+            .iter()
+            .enumerate()
+            .map(|(i, &color)| Stop {
+                pos: i as f32 / n as f32,
+                color,
+            })
+            .collect();
+        stops.push(Stop {
+            pos: 1.0,
+            color: colors[0],
+        });
+        Ok(Self::new(stops)?.with_blend(blend))
+    }
+
+    /// The built-in gradients, by name, for the palette menu.
+    pub fn presets() -> Vec<(&'static str, Gradient)> {
+        let even = |c: &[[u8; 3]]| Self::even(c, Blend::Oklab).expect("valid preset");
+        vec![
+            ("Forge", Self::forge()),
+            (
+                "Ice",
+                even(&[
+                    [4, 8, 24],
+                    [30, 80, 160],
+                    [160, 220, 255],
+                    [250, 252, 255],
+                    [70, 130, 200],
+                ]),
+            ),
+            (
+                "Ember",
+                even(&[
+                    [10, 0, 0],
+                    [120, 20, 0],
+                    [240, 120, 10],
+                    [255, 230, 150],
+                    [150, 40, 10],
+                ]),
+            ),
+            ("Grayscale", even(&[[0, 0, 0], [255, 255, 255]])),
+            (
+                "Spectrum",
+                even(&[
+                    [230, 60, 80],
+                    [240, 170, 40],
+                    [120, 200, 60],
+                    [40, 180, 200],
+                    [90, 90, 230],
+                    [200, 70, 200],
+                ]),
+            ),
+            (
+                "Moss",
+                even(&[[10, 20, 10], [60, 110, 40], [200, 210, 120], [90, 60, 30]]),
+            ),
+        ]
     }
 
     /// "Forge", the default palette: deep blue, cyan, white-hot, amber, ember, back
@@ -73,7 +156,9 @@ impl Gradient {
             .iter()
             .map(|&(pos, color)| Stop { pos, color })
             .collect();
-        Self::new(stops).expect("built-in gradient is valid")
+        Self::new(stops)
+            .expect("built-in gradient is valid")
+            .with_blend(Blend::Srgb)
     }
 
     /// The stops.
@@ -81,8 +166,29 @@ impl Gradient {
         &self.stops
     }
 
+    /// Color at `t` (wrapped into `0..1`) as 8-bit sRGB.
+    pub fn sample_rgb8(&self, t: f32) -> [u8; 3] {
+        let (a, b, u) = self.segment(t);
+        self.blend.mix(a.color, b.color, u)
+    }
+
     /// Color at `t` (wrapped into `0..1`), sRGB-encoded channels in `0.0..=1.0`.
     pub fn sample(&self, t: f32) -> [f32; 3] {
+        let (a, b, u) = self.segment(t);
+        if self.blend == Blend::Oklab {
+            return self.sample_rgb8(t).map(|v| f32::from(v) / 255.0);
+        }
+        let mut out = [0.0; 3];
+        for (k, channel) in out.iter_mut().enumerate() {
+            let ca = f32::from(a.color[k]) / 255.0;
+            let cb = f32::from(b.color[k]) / 255.0;
+            *channel = ca + (cb - ca) * u;
+        }
+        out
+    }
+
+    /// The two stops around `t` and how far along from the first one it is.
+    fn segment(&self, t: f32) -> (Stop, Stop, f32) {
         let t = t - t.floor();
         let first = self.stops[0];
         let last = self.stops[self.stops.len() - 1];
@@ -105,13 +211,7 @@ impl Gradient {
             let span = b.pos - a.pos;
             (a, b, if span > 0.0 { (t - a.pos) / span } else { 0.0 })
         };
-        let mut out = [0.0; 3];
-        for (k, channel) in out.iter_mut().enumerate() {
-            let ca = f32::from(a.color[k]) / 255.0;
-            let cb = f32::from(b.color[k]) / 255.0;
-            *channel = ca + (cb - ca) * u;
-        }
-        out
+        (a, b, u)
     }
 
     /// `n` evenly spaced samples, as RGBA with alpha 1, for upload to the GPU.
@@ -184,7 +284,8 @@ mod tests {
                 color: [255, 255, 255],
             },
         ])
-        .unwrap();
+        .unwrap()
+        .with_blend(Blend::Srgb);
         let mid = g.sample(0.5);
         assert!(mid.iter().all(|&v| (v - 0.5).abs() < 1e-6), "{mid:?}");
     }
@@ -201,10 +302,23 @@ mod tests {
                 color: [255, 255, 255],
             },
         ])
-        .unwrap();
+        .unwrap()
+        .with_blend(Blend::Srgb);
         // 0.0 sits halfway along the wrap segment 0.75 -> 1.25.
         let v = g.sample(0.0);
         assert!(v.iter().all(|&c| (c - 0.5).abs() < 1e-6), "{v:?}");
+    }
+
+    #[test]
+    fn presets_are_valid_and_loop() {
+        for (name, g) in Gradient::presets() {
+            assert!(g.stops().len() >= 2, "{name}");
+            assert_eq!(g.sample_rgb8(0.0), g.sample_rgb8(1.0), "{name}");
+        }
+        let even = Gradient::even(&[[0, 0, 0], [255, 255, 255]], Blend::Srgb).unwrap();
+        assert_eq!(even.sample_rgb8(0.5), [255, 255, 255]);
+        assert_eq!(even.sample_rgb8(0.25), [128, 128, 128]);
+        assert!(Gradient::even(&[[1, 2, 3]], Blend::Oklab).is_err());
     }
 
     #[test]

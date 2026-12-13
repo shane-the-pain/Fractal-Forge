@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use ff_color::ColorSettings;
+use ff_color::{ColorSettings, Gradient, Palette};
 use ff_core::ir::{FrameConsts, Program, ProgramParams};
 use ff_core::{Location, View, Viewport, DEFAULT_MAX_ITER};
 use ff_formula::builtins::{self, BuiltinType};
@@ -54,11 +54,21 @@ pub struct Document {
     pub auto_max_iter: bool,
     /// Color pass settings.
     pub colors: ColorSettings,
+    /// The palette the color pass indexes.
+    pub palette: Palette,
+    /// Where the palette came from, for display ("Forge", a `.map` file name).
+    pub palette_name: String,
+    /// The gradient the palette was baked from, while it is still editable
+    /// as a gradient.
+    pub gradient: Option<Gradient>,
     /// The fractal type or formula.
     pub source: Source,
     /// Parameters as the user set them (the type's rules apply on top).
     pub params: ProgramParams,
 }
+
+/// Entries a gradient is baked into by default.
+pub const GRADIENT_ENTRIES: usize = 1024;
 
 impl Default for Document {
     fn default() -> Self {
@@ -68,6 +78,9 @@ impl Default for Document {
             base_max_iter: DEFAULT_MAX_ITER,
             auto_max_iter: true,
             colors: ColorSettings::default(),
+            palette: Palette::from_gradient(&Gradient::forge(), GRADIENT_ENTRIES),
+            palette_name: "Forge".to_string(),
+            gradient: Some(Gradient::forge()),
             source: Source::Builtin(mandel),
             params: mandel.default_params(),
         }
@@ -123,21 +136,38 @@ impl Document {
             Source::Formula { .. } => self.params.clone(),
         };
         p.max_iter = self.max_iter();
+        self.colors.apply_tracks(&mut p);
         p
+    }
+
+    /// Uses `gradient` as the palette, baked to `entries` colors.
+    pub fn set_gradient(&mut self, name: &str, gradient: Gradient, entries: usize) {
+        self.palette = Palette::from_gradient(&gradient, entries);
+        self.gradient = Some(gradient);
+        self.palette_name = name.to_string();
+    }
+
+    /// Uses a fixed list of colors (a `.map` file, an edited palette) as the palette.
+    pub fn set_palette(&mut self, name: &str, palette: Palette) {
+        self.palette = palette;
+        self.gradient = None;
+        self.palette_name = name.to_string();
     }
 
     /// Everything the iterate pass needs for a canvas of `size` pixels.
     pub fn formula_params(&self, size: [u32; 2]) -> FormulaParams {
         let viewport = Viewport::new(self.view, size[0], size[1]);
+        let map = viewport.pixel_map();
         FormulaParams {
-            map: viewport.pixel_map(),
             program: self.effective_params(),
             frame: FrameConsts {
                 size,
                 center: self.view.center,
                 magxmag: [self.view.mag, 1.0],
                 rotskew: [0.0, 0.0],
+                pixel_step: map.pixel_step(),
             },
+            map,
         }
     }
 
@@ -177,6 +207,24 @@ impl Document {
         self.view = r.location.view();
         self.base_max_iter = r.params.max_iter;
         self.auto_max_iter = false;
+        // A .par entry looks as it did in Fractint: classic coloring, its
+        // inside= and outside=, and its palette (the VGA palette if none).
+        let c = &r.coloring;
+        let mut colors =
+            ColorSettings::classic(c.inside.unwrap_or_default(), c.outside.unwrap_or_default());
+        if let Some(p) = c.proximity {
+            colors.proximity = p as f32;
+        }
+        if let Some(range) = c.cycle_range {
+            colors.cycle_range = range;
+        }
+        colors.inside_color = self.colors.inside_color;
+        self.colors = colors;
+        match (&c.palette, &c.map_name) {
+            (Some(p), Some(name)) => self.set_palette(name, Palette::new(p.clone())),
+            (Some(p), None) => self.set_palette("inline colors", Palette::new(p.clone())),
+            (None, _) => self.set_palette("Fractint VGA", Palette::vga()),
+        }
     }
 
     /// The type to switch to with the Mandelbrot/Julia toggle, if any.
@@ -360,6 +408,56 @@ mod tests {
         let fp = d.formula_params([64, 48]);
         assert_eq!(fp.map.size, [64, 48]);
         assert_eq!(fp.program.max_iter, d.max_iter());
+    }
+
+    #[test]
+    fn coloring_modes_decide_what_is_iterated() {
+        use ff_core::{InsideMode, InsideTrack, OutsideMode, OutsideTrack};
+        let mut d = Document::default();
+        let plain = d.effective_params();
+        assert_eq!(plain.inside_track, InsideTrack::FinalZ);
+        assert!(plain.interior_shortcut);
+        // Cycling and palette changes leave the iterate parameters alone.
+        d.colors.cycle += 17.0;
+        d.set_palette("VGA", Palette::vga());
+        assert_eq!(d.effective_params(), plain);
+        // Orbit-following modes change them.
+        d.colors.inside = InsideMode::Bof60;
+        let p = d.effective_params();
+        assert_eq!(p.inside_track, InsideTrack::MinOrbit);
+        assert!(!p.interior_shortcut);
+        // outside= only matters in classic mode.
+        d.colors.outside = OutsideMode::Tdis;
+        assert_eq!(d.effective_params().outside_track, OutsideTrack::FinalZ);
+        d.colors.mode = ff_color::ColorMode::Classic;
+        assert_eq!(d.effective_params().outside_track, OutsideTrack::Distance);
+        let frame = ff_color::ColorFrame::for_params(&d.effective_params());
+        assert_eq!(frame.max_iter, d.max_iter());
+    }
+
+    #[test]
+    fn par_entries_open_in_classic_colors() {
+        let par = ff_formats::ParFile::parse(
+            Some("t.par"),
+            "A { type=julia inside=zmag colors=000zzz }\nB { type=mandel }",
+        );
+        let mut d = Document::default();
+        let a = ff_formats::resolve(&par.find("A").unwrap().view(), &par.formulas, &mut |_| {
+            Err("none".into())
+        })
+        .unwrap();
+        d.apply_resolved(&a);
+        assert_eq!(d.colors.mode, ff_color::ColorMode::Classic);
+        assert_eq!(d.colors.inside, ff_core::InsideMode::Zmag);
+        assert_eq!(d.palette.get(1), [255, 255, 255]);
+        assert!(d.gradient.is_none());
+        let b = ff_formats::resolve(&par.find("B").unwrap().view(), &par.formulas, &mut |_| {
+            Err("none".into())
+        })
+        .unwrap();
+        d.apply_resolved(&b);
+        assert_eq!(d.palette, Palette::vga());
+        assert_eq!(d.palette_name, "Fractint VGA");
     }
 
     #[test]

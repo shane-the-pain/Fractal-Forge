@@ -4,16 +4,27 @@
 
 //! The color system (SPEC.md, "Color system and palette cycling").
 //!
-//! Color is its own GPU pass over the per-pixel records, so changing colors never
-//! re-iterates the fractal. M0 provides gradients ([`Gradient`]), the smooth and
-//! log-smooth mappings ([`ColorSettings`]) and the pass itself ([`ColorPass`]).
-//! Inside/outside modes, `.map` files, cycling and the palette editor arrive in M2.
+//! Color is its own GPU pass over the per-pixel records, so changing colors,
+//! editing the palette or cycling never re-iterates the fractal.
+//!
+//! * [`Palette`]: up to 4096 colors; Fractint's VGA default; editing tools.
+//! * [`Gradient`]: stops on a looping axis, blended in OKLab or sRGB, baked
+//!   into a palette.
+//! * [`ColorSettings`] and [`ColorMode`]: classic Fractint coloring with the
+//!   `inside=`/`outside=` modes, smooth and log-smooth iteration, distance
+//!   estimate and angle mappings, and the cycling position.
+//! * [`ColorPass`]: the GPU pass, with [`ColorSettings::shade_pixel`] as its
+//!   CPU mirror.
+//! * [`oklab`]: color space conversions.
 
 mod gradient;
+pub mod oklab;
+mod palette;
 mod pass;
 
 pub use gradient::{Gradient, GradientError, Stop};
-pub use pass::{ColorPass, ColorSettings, Mapping, PALETTE_LEN};
+pub use palette::{eight_to_six, six_to_eight, Blend, Palette, RandomStyle};
+pub use pass::{ColorFrame, ColorMode, ColorPass, ColorSettings, PALETTE_LEN};
 
 /// Converts an sRGB-encoded channel value in `0.0..=1.0` to 8 bits.
 pub fn to_u8(v: f32) -> u8 {

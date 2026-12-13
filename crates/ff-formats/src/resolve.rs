@@ -5,6 +5,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use ff_core::coloring::{InsideMode, OutsideMode};
 use ff_core::ir::{Func, Program, ProgramParams};
 use ff_core::{Complex, Location};
 use ff_formula::builtins::{self, BuiltinType};
@@ -33,8 +34,56 @@ pub struct Resolved {
     pub builtin: Option<&'static BuiltinType>,
     /// For a formula: the file it came from.
     pub formula_file: Option<String>,
+    /// The entry's coloring settings.
+    pub coloring: ParColoring,
     /// Settings that were ignored.
     pub warnings: Vec<String>,
+}
+
+/// The coloring settings of a `.par` entry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParColoring {
+    /// `inside=`.
+    pub inside: Option<InsideMode>,
+    /// `outside=`.
+    pub outside: Option<OutsideMode>,
+    /// `proximity=`.
+    pub proximity: Option<f64>,
+    /// `cyclerange=`.
+    pub cycle_range: Option<[u32; 2]>,
+    /// The palette, 256 colors: from inline `colors=`, or from the map file
+    /// once [`crate::disk`] has loaded it.
+    pub palette: Option<Vec<[u8; 3]>>,
+    /// The `.map` file named by `colors=@name`.
+    pub map_name: Option<String>,
+}
+
+impl ParColoring {
+    /// Reads the coloring settings of `view`, decoding inline colors.
+    pub fn from_view(view: &ParView, warnings: &mut Vec<String>) -> Self {
+        let mut c = ParColoring {
+            inside: view.inside,
+            outside: view.outside,
+            proximity: view.proximity,
+            cycle_range: view.cycle_range,
+            ..ParColoring::default()
+        };
+        if let Some(colors) = view.colors.as_deref().map(str::trim) {
+            if let Some(name) = colors.strip_prefix('@') {
+                c.map_name = Some(name.trim().to_string());
+            } else if !colors.is_empty() {
+                let (palette, w) = crate::colors::decode_inline(colors);
+                warnings.extend(w.into_iter().map(|w| format!("`colors`: {w}")));
+                c.palette = Some(palette);
+            }
+        }
+        c
+    }
+
+    /// Whether the entry sets any coloring at all.
+    pub fn is_empty(&self) -> bool {
+        *self == ParColoring::default()
+    }
 }
 
 /// Why an entry cannot be rendered.
@@ -89,6 +138,7 @@ pub fn resolve_builtin(t: &'static BuiltinType, view: &ParView) -> Resolved {
     }
     params.max_iter = view.max_iter.unwrap_or(FRACTINT_MAX_ITER);
     let params = t.effective_params(&params);
+    let coloring = ParColoring::from_view(view, &mut warnings);
     Resolved {
         title: t.name.to_string(),
         program: t.program(&params.fns),
@@ -99,6 +149,7 @@ pub fn resolve_builtin(t: &'static BuiltinType, view: &ParView) -> Resolved {
         }),
         builtin: Some(t),
         formula_file: None,
+        coloring,
         warnings,
     }
 }
@@ -152,6 +203,7 @@ pub fn resolve(
         params.bailout_test = test;
     }
     params.max_iter = view.max_iter.unwrap_or(FRACTINT_MAX_ITER);
+    let coloring = ParColoring::from_view(view, &mut warnings);
     Ok(Resolved {
         title: format!("{} ({source})", program.name),
         program: Arc::new(program),
@@ -162,6 +214,7 @@ pub fn resolve(
         }),
         builtin: None,
         formula_file: Some(source),
+        coloring,
         warnings,
     })
 }
@@ -172,7 +225,8 @@ mod tests {
     use crate::par::ParFile;
 
     const FILE: &str = "\
-Plain { type=julia params=0.25/0.5 maxiter=99 }
+Plain { type=julia params=0.25/0.5 maxiter=99 inside=bof60 outside=summ colors=000zzz cyclerange=2/200 }
+Mapped { type=mandel colors=@blues.map inside=0 outside=nonsense proximity=0.5 }
 Fns { type=fn*fn function=cos/exp/bogus }
 Embedded { type=formula formulaname=Squarer formulafile=elsewhere.frm params=1/2/3 }
 External { type=formula formulafile=mine.frm formulaname=Cuber }
@@ -209,6 +263,24 @@ frm:Squarer { z = pixel: z = sqr(z) + p1, |z| <= 4 }
         assert_eq!(f.params.fns[..2], [Func::Cos, Func::Exp]);
         assert_eq!(f.warnings.len(), 1);
         assert_eq!(f.params.max_iter, FRACTINT_MAX_ITER);
+    }
+
+    #[test]
+    fn coloring_settings_are_read() {
+        let p = get("Plain").unwrap();
+        assert_eq!(p.coloring.inside, Some(InsideMode::Bof60));
+        assert_eq!(p.coloring.outside, Some(OutsideMode::Summ));
+        assert_eq!(p.coloring.cycle_range, Some([2, 200]));
+        let pal = p.coloring.palette.expect("inline colors");
+        assert_eq!(pal[0], [0, 0, 0]);
+        assert_eq!(pal[1], [255, 255, 255]);
+        let m = get("Mapped").unwrap();
+        assert_eq!(m.coloring.map_name.as_deref(), Some("blues.map"));
+        assert_eq!(m.coloring.inside, Some(InsideMode::Color(0)));
+        assert_eq!(m.coloring.outside, None);
+        assert_eq!(m.coloring.proximity, Some(0.5));
+        assert!(m.coloring.palette.is_none());
+        assert!(get("Fns").unwrap().coloring.is_empty());
     }
 
     #[test]

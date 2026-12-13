@@ -37,7 +37,7 @@ impl FormulaParams {
         let [center, step_x, step_y] = self.map.f32_terms();
         ParamsUniform {
             size: self.map.size,
-            max_iter: p.max_iter,
+            max_iter: p.effective_max_iter(),
             options: if p.interior_shortcut {
                 OPT_INTERIOR_SHORTCUT
             } else {
@@ -55,6 +55,10 @@ impl FormulaParams {
             rotskew: self.frame.rotskew.map(|v| v as f32),
             rand_seed: p.rand_seed,
             ismand: if p.ismand { 1.0 } else { 0.0 },
+            proximity: p.proximity as f32,
+            closenuff: self.frame.period_tolerance() as f32,
+            period_incr: ff_core::coloring::period_save_increment(p.effective_max_iter()),
+            _pad: 0,
         }
     }
 }
@@ -64,6 +68,8 @@ pub fn shader_options(params: &ProgramParams) -> ShaderOptions {
     ShaderOptions {
         bailout_test: params.bailout_test,
         smooth: params.smooth_degree.is_some(),
+        inside_track: params.inside_track,
+        outside_track: params.outside_track,
     }
 }
 
@@ -88,6 +94,10 @@ struct ParamsUniform {
     rotskew: [f32; 2],
     rand_seed: u32,
     ismand: f32,
+    proximity: f32,
+    closenuff: f32,
+    period_incr: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,6 +128,7 @@ pub struct FormulaPass {
     uniform: wgpu::Buffer,
     bind_group: Option<(u64, wgpu::BindGroup)>,
     cache: HashMap<ShaderKey, wgpu::ComputePipeline>,
+    dispatches: u64,
 }
 
 impl FormulaPass {
@@ -167,6 +178,7 @@ impl FormulaPass {
             uniform,
             bind_group: None,
             cache: HashMap::new(),
+            dispatches: 0,
         }
     }
 
@@ -306,6 +318,13 @@ impl FormulaPass {
         pass.set_bind_group(0, bind_group, &[]);
         let (gx, gy) = workgroups_for(w, h);
         pass.dispatch_workgroups(gx, gy, 1);
+        self.dispatches += 1;
+    }
+
+    /// How many iterate passes have been encoded so far. Color-only changes
+    /// (cycling, palette edits) must not increase it.
+    pub fn dispatch_count(&self) -> u64 {
+        self.dispatches
     }
 }
 
@@ -315,8 +334,8 @@ mod tests {
 
     #[test]
     fn uniform_matches_wgsl_layout() {
-        // See `struct Params` in formula_prelude.wgsl: 128 bytes, no padding.
-        assert_eq!(std::mem::size_of::<ParamsUniform>(), 128);
+        // See `struct Params` in formula_prelude.wgsl: 144 bytes, no padding.
+        assert_eq!(std::mem::size_of::<ParamsUniform>(), 144);
         use std::mem::offset_of;
         assert_eq!(offset_of!(ParamsUniform, step_x), 24);
         assert_eq!(offset_of!(ParamsUniform, step_y), 32);
@@ -324,6 +343,8 @@ mod tests {
         assert_eq!(offset_of!(ParamsUniform, p), 48);
         assert_eq!(offset_of!(ParamsUniform, scrnmax), 88);
         assert_eq!(offset_of!(ParamsUniform, rand_seed), 120);
+        assert_eq!(offset_of!(ParamsUniform, proximity), 128);
+        assert_eq!(offset_of!(ParamsUniform, period_incr), 136);
     }
 
     #[test]

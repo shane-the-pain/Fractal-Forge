@@ -1,0 +1,68 @@
+; Fractal Forge M2 test set: Fractint's inside= and outside= coloring modes,
+; .map palettes, inline colors and cyclerange. Written for Fractal Forge's
+; tests (GPL-3.0-or-later, like the rest of the repository).
+
+ClassicMandel { ; Fractint's default look: inside=1, outside=iter, VGA palette
+  reset=2004 type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150
+}
+
+InsideZero { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=0 }
+
+InsideMaxiter { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=maxiter }
+
+Zmag { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=zmag }
+
+Bof60Summ {
+  type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=bof60 outside=summ
+}
+
+Bof61 { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=bof61 }
+
+EpsCross {
+  type=julia params=-0.12/0.75 corners=-1.6/1.6/-1.2/1.2 maxiter=150 inside=epscross
+}
+
+StarTrail {
+  type=julia params=-0.4/0.6 corners=-1.6/1.6/-1.2/1.2 maxiter=150 inside=startrail
+}
+
+Period { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=300 inside=period }
+
+FmodInside {
+  type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=fmod proximity=0.5
+}
+
+AtanInside { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=atan }
+
+OutsideReal { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 outside=real }
+
+OutsideImag { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 outside=imag }
+
+OutsideMult { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 outside=mult }
+
+OutsideAtan {
+  type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 bailout=100 outside=atan
+}
+
+OutsideFmod {
+  type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 outside=fmod proximity=2
+}
+
+OutsideTdis { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 outside=tdis }
+
+OutsideFixed { type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 outside=13 inside=0 }
+
+MappedJulia {
+  type=julia params=-0.8/0.156 corners=-1.6/1.6/-1.2/1.2 maxiter=200
+  colors=@m2.map
+}
+
+InlineColors {
+  type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 inside=0
+  colors=000<14>00z<15>0zz<15>0z0<15>zz0<15>z00<15>z0z<15>zzz<15>000<15>00z<15>0zz<15>0z0<15>zz0\
+  <15>z00<15>z0z<15>zzz<15>000
+}
+
+CycleRange {
+  type=mandel corners=-2.5/1.5/-1.5/1.5 maxiter=150 cyclerange=16/40
+}

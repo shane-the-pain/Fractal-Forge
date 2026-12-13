@@ -276,6 +276,12 @@ pub struct PixelMap {
 }
 
 impl PixelMap {
+    /// The smaller of the two pixel spacings (for tolerances in pixels).
+    pub fn pixel_step(&self) -> f64 {
+        let len = |c: Complex| c.re.hypot(c.im);
+        len(self.step_x).min(len(self.step_y))
+    }
+
     /// The complex point at continuous pixel position `(x, y)` (origin at the
     /// top-left corner, y down; pixel centres at `+0.5`).
     pub fn to_complex(&self, x: f64, y: f64) -> Complex {

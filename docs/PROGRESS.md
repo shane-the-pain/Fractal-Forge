@@ -50,3 +50,24 @@ Scope (SPEC.md): IR, `.frm` lexer and parser, WGSL codegen, CPU interpreter, all
   - Differential test from SPEC.md "Testing": `random_formulas_match_the_cpu` runs 60 random formulas from a grammar (`ff_formula::testgen`) on both paths: 0.016% raw, 0.001% unexcused on lavapipe.
 - [x] `ff-cli render file.par entry -o out.png` works headless
   - Evidence: `ff-cli/tests/cli.rs` `renders_a_par_entry_headless` (GPU) and `renders_an_embedded_formula_on_the_cpu`; CI renders the three fixture entries on each backend (`render-*` artifacts) and benchmarks a formula entry.
+
+## M2 Color
+
+Scope (SPEC.md): Per-pixel records, color pass, inside/outside modes, smooth coloring, DE, `.map` load/save, cycling, palette editor.
+
+| Scope item | Evidence |
+| --- | --- |
+| Per-pixel records | `ff-core` `record.rs`: 16 bytes, `iter`, mode data, flags with the count and Newton root (layout change in DECISIONS.md). The iterate pass tracks what each inside/outside mode needs (`ff-core` `coloring.rs` `InsideTrack`/`OutsideTrack`), on the GPU and in the CPU interpreter alike: `ff-render/tests/formula_gpu.rs` `orbit_tracks_match_the_cpu` |
+| Color pass | `ff-color` `shaders/color.wgsl` with its CPU mirror `ColorSettings::shade_pixel`; `ff-cli/tests/color_pass.rs` colors the same GPU records both ways for 23 settings (every mode, inside and outside mode, cycling): 0 pixels differ by more than 2/255 on lavapipe |
+| Inside/outside modes | All of Fractint's: inside color, `maxiter`, `zmag`, `bof60`, `bof61`, `epscross`, `startrail`, `period`, `fmod`, `atan`; outside `iter`, `real`, `imag`, `mult`, `summ`, `atan`, `fmod`, `tdis` and a fixed color (`ff-core` `coloring::classic_index`, unit tests from `calcfrac.c`'s rules), plus `proximity=` and `cyclerange=` |
+| Smooth coloring and DE | Smooth, log-smooth, distance-estimate and angle (decomposition) modes; edge shading from the distance estimate. Golden images `distance_edges_160x120`, `angle_160x120` |
+| Palettes | `ff-color` `palette.rs`: Fractint's default VGA palette (spot-checked entry by entry), gradients of up to 4096 colors blended in OKLab (`oklab.rs`, checked against published values) or sRGB, six built-in gradients, random palettes |
+| `.map` load/save | `ff-formats` `map.rs` (lenient reader, strict 256-line writer, stretching), inline `colors=` decoding and lossless encoding in `colors.rs`; `.par` entries load their `@file.map`. Fuzz target `fuzz/fuzz_targets/map.rs` (CI, 60 s) checks no panic and write/read round trips |
+| Cycling | App: C starts and stops, + and - set the direction, the arrow keys the speed (1 to 240 entries per second), Enter a random palette (`ff-app` `colors.rs`, unit tests drive the hotkeys through egui). Classic mode cycles only the `cyclerange=` band (`classic_cycle_range_cycled` golden image). Cycling and palette edits never change the iterate parameters (`document::tests::coloring_modes_decide_what_is_iterated`) |
+| Palette editor | Gradient strip with draggable stops, HSV picker and OKLCH sliders per stop, OKLab/sRGB blend, range tools (reverse, invert, rotate, interpolate, gamma), Fractint's 16 × 16 grid with per-entry editing, `.map` load and save. Screenshots `docs/screenshots/m2-gradient-editor.png` and `m2-palette-editor-grid.png` |
+| Classic look in the app | `docs/screenshots/m2-classic-inside-outside.png`: entry `Bof60Summ` of `ff-cli/tests/fixtures/m2.par` |
+
+- [ ] Cycling a 4K image holds 60 fps with zero iterate dispatches
+  - Evidence: `ff-cli bench-cycle --width 3840 --height 2160` iterates once, then re-runs only the color pass per frame and fails if the iterate pass ran again (`FormulaPass::dispatch_count`). CI runs it on every backend and enforces a 16.6 ms median on Metal: see the M2 pull request's CI run. On lavapipe (software, CPU) a cycled 4K frame takes 35 ms with 0 iterate dispatches.
+- [ ] Classic mode output matches Iterated Dynamics reference images for the inside/outside test set (perceptual diff under threshold)
+  - Not done here: the reference images must be made by hand in Iterated Dynamics (DECISIONS.md). Ready for it: the test set `ff-cli/tests/fixtures/m2.par` (21 entries covering every inside and outside mode, a `.map` palette, inline colors and `cyclerange=`), its 21 golden renders in `ff-cli/tests/golden/classic_*.png` (each checked against the CPU oracle in `f64`), and `ff-cli compare reference.png render.png --min-ssim 0.9` to score them. To finish: render each entry at 160×120 in Iterated Dynamics, save the PNGs as `ff-cli/tests/reference/<golden name>.png`, and compare.

@@ -14,7 +14,9 @@
 //! * [`ir`]: the fractal IR that every fractal type compiles to (SPEC.md,
 //!   "Formula compilation"), run by the GPU code generator and the CPU interpreter.
 //! * [`random`]: the per-pixel random numbers behind the formula variable `rand`.
+//! * [`coloring`]: Fractint's inside and outside coloring modes.
 
+pub mod coloring;
 pub mod complex;
 pub mod ir;
 pub mod precision;
@@ -23,6 +25,7 @@ pub mod record;
 pub mod reference;
 pub mod view;
 
+pub use coloring::{InsideMode, InsideTrack, OutsideMode, OutsideTrack};
 pub use complex::Complex;
 pub use ir::{BailoutTest, Func, Predef, Program, ProgramParams, Symmetry};
 pub use precision::PrecisionMode;

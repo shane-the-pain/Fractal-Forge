@@ -6,11 +6,11 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, RichText, Theme};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
-use ff_color::Mapping;
 use ff_core::ir::{BailoutTest, Func};
 use ff_core::{Location, PrecisionMode, Viewport};
 
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer};
+use crate::colors::ColorTools;
 use crate::document::{Document, Source};
 use crate::library::Library;
 use crate::theme;
@@ -54,6 +54,7 @@ pub struct ForgeApp {
     renderer: Option<CanvasRenderer>,
     gpu_error: Option<String>,
     canvas: CanvasInfo,
+    colors: ColorTools,
 }
 
 impl std::fmt::Debug for ForgeApp {
@@ -100,6 +101,7 @@ impl ForgeApp {
             renderer,
             gpu_error,
             canvas: CanvasInfo::default(),
+            colors: ColorTools::default(),
         };
         if let Some(file) = file {
             app.library
@@ -133,10 +135,30 @@ impl ForgeApp {
         self.doc.view.zoom_about(c, factor);
     }
 
+    fn open_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Open a Fractint file")
+            .add_filter("Fractint files", &["par", "frm", "PAR", "FRM"])
+            .add_filter("All files", &["*"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.library.open(&path);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("Fractal Forge").strong());
             ui.separator();
+            if ui
+                .button("📂 Open…")
+                .on_hover_text(
+                    "Open a .par or .frm file (Ctrl/Cmd+O); its entries appear in the Library",
+                )
+                .clicked()
+            {
+                self.open_dialog();
+            }
             if ui
                 .button("⟲ Reset view")
                 .on_hover_text("Back to the default view (Home)")
@@ -215,7 +237,11 @@ impl ForgeApp {
                     Some(ms) => ui.label(mono(format!("frame {ms:.1} ms"))),
                     None => ui.label(mono("frame —".to_owned())),
                 }
-                .on_hover_text("GPU time of the last render (iterate + color passes)");
+                .on_hover_text(format!(
+                    "GPU time of the last render (iterate + color passes). \
+                     Iterate passes so far: {}; recoloring and cycling add none.",
+                    r.iterate_dispatches()
+                ));
                 ui.separator();
                 let [w, h] = r.rendered_size;
                 ui.label(mono(format!("{w}×{h}")));
@@ -229,6 +255,11 @@ impl ForgeApp {
 
 impl eframe::App for ForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let dt = ui.input(|i| i.stable_dt);
+        self.colors.frame(ui.ctx(), &mut self.doc, dt);
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.open_dialog();
+        }
         if !ui.ctx().egui_wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(egui::Key::Home)) {
                 self.reset_view();
@@ -250,12 +281,14 @@ impl eframe::App for ForgeApp {
             .exact_size(26.0)
             .show(ui, |ui| self.status_bar(ui));
 
+        self.colors.editor_window(ui.ctx(), &mut self.doc);
         let mut viewer = Viewer {
             doc: &mut self.doc,
             library: &mut self.library,
             renderer: self.renderer.as_mut(),
             gpu_error: self.gpu_error.as_deref(),
             canvas: &mut self.canvas,
+            colors: &mut self.colors,
         };
         let style = DockStyle::from_egui(ui.style().as_ref());
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -275,6 +308,7 @@ struct Viewer<'a> {
     renderer: Option<&'a mut CanvasRenderer>,
     gpu_error: Option<&'a str>,
     canvas: &'a mut CanvasInfo,
+    colors: &'a mut ColorTools,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -297,7 +331,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Library => self.library.ui(ui, self.doc),
             Tab::Inspector => {
                 self.library.message_ui(ui);
-                inspector_ui(ui, self.doc);
+                inspector_ui(ui, self.doc, self.colors);
             }
         }
     }
@@ -318,11 +352,7 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
-fn soon(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).weak().italics());
-}
-
-fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document) {
+fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document, colors: &mut ColorTools) {
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Parameters")
         .default_open(true)
@@ -373,28 +403,7 @@ fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document) {
         });
     egui::CollapsingHeader::new("Coloring")
         .default_open(true)
-        .show(ui, |ui| {
-            egui::Grid::new("coloring").num_columns(2).show(ui, |ui| {
-                ui.label("Mapping");
-                egui::ComboBox::from_id_salt("mapping")
-                    .selected_text(match doc.colors.mapping {
-                        Mapping::LogSmooth => "Log smooth",
-                        Mapping::Smooth => "Smooth",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut doc.colors.mapping, Mapping::LogSmooth, "Log smooth");
-                        ui.selectable_value(&mut doc.colors.mapping, Mapping::Smooth, "Smooth");
-                    });
-                ui.end_row();
-                ui.label("Density");
-                ui.add(egui::Slider::new(&mut doc.colors.density, 0.01..=4.0).logarithmic(true));
-                ui.end_row();
-                ui.label("Offset");
-                ui.add(egui::Slider::new(&mut doc.colors.offset, 0.0..=1.0));
-                ui.end_row();
-            });
-            soon(ui, "Recoloring never re-iterates. Palettes, cycling and inside/outside modes arrive in M2.");
-        });
+        .show(ui, |ui| colors.inspector_ui(ui, doc));
 }
 
 fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {

@@ -29,20 +29,28 @@ struct Params {
     rotskew: vec2<f32>,       // `rotskew`
     rand_seed: u32,
     ismand: f32,
+    proximity: f32,           // Fractint's closeprox (epscross, fmod)
+    closenuff: f32,           // periodicity tolerance (inside=period)
+    period_incr: u32,         // saves before the period check lengthens its interval
+    _pad: u32,
 }
 
 struct Record {
     iter: f32,            // smooth iteration count, negative = inside
-    angle_de: u32,        // pack2x16float(final_angle, de)
-    inside_aux: u32,      // pack2x16float(inside_val, aux)
-    flags: u32,           // FLAG_* bits, iteration count from bit 8
+    data0: f32,           // mode data: z at escape (or final z), or what the
+    data1: f32,           //   inside/outside track records
+    flags: u32,           // FLAG_* bits, root index from bit 5, count from bit 10
 }
 
 const FLAG_ESCAPED: u32 = 1u;
 const FLAG_MAX_ITER: u32 = 2u;
+const FLAG_PERIOD: u32 = 8u;
 const FLAG_INTERIOR_SHORTCUT: u32 = 16u;
-const COUNT_SHIFT: u32 = 8u;
-const MAX_COUNT: u32 = 16777215u;
+const ROOT_SHIFT: u32 = 5u;
+const ROOT_MASK: u32 = 31u;
+const COUNT_SHIFT: u32 = 10u;
+const MAX_COUNT: u32 = 4194303u;
+const F32_MAX: f32 = 3.40282347e38f;
 const OPT_INTERIOR_SHORTCUT: u32 = 1u;
 const SMOOTH_EXTRA_STEPS: u32 = 6u;
 const SMOOTH_TARGET: f32 = 1e10f;
@@ -511,18 +519,32 @@ fn smooth_count(count: u32, z: vec2<f32>) -> f32 {
     return max(n + 1.0 - f_ln(ratio) / f_ln(d), 0.0);
 }
 
-fn escaped_record(count: u32, z: vec2<f32>, smooth_count_value: f32, root: f32) -> Record {
-    let angle = f_atan2(z.y, z.x);
-    return Record(
-        smooth_count_value,
-        pack2x16float(vec2<f32>(angle, 0.0)),
-        pack2x16float(vec2<f32>(root, 0.0)),
-        FLAG_ESCAPED | count_bits(count),
-    );
+fn root_bits(root: f32) -> u32 {
+    if (root >= 1.0) {
+        return min(u32(root), ROOT_MASK) << ROOT_SHIFT;
+    }
+    return 0u;
 }
 
-fn inside_record(z: vec2<f32>, root: f32) -> Record {
-    let zmag = min(z.x * z.x + z.y * z.y, 65504.0);
-    let inside = select(zmag, root, root != 0.0);
-    return Record(-1.0, 0u, pack2x16float(vec2<f32>(inside, 0.0)), FLAG_MAX_ITER | count_bits(params.max_iter));
+fn escaped_record(count: u32, data: vec2<f32>, smooth_count_value: f32, root: f32) -> Record {
+    return Record(smooth_count_value, data.x, data.y, FLAG_ESCAPED | root_bits(root) | count_bits(count));
+}
+
+fn inside_record(data: vec2<f32>, root: f32, period: bool) -> Record {
+    var flags = FLAG_MAX_ITER | root_bits(root) | count_bits(params.max_iter);
+    if (period) {
+        flags = flags | FLAG_PERIOD;
+    }
+    return Record(-1.0, data.x, data.y, flags);
+}
+
+// Star trails clamp z to the f32 range, as Fractint does (NaN stays NaN).
+fn clamp_star(v: f32) -> f32 {
+    if (v > F32_MAX) {
+        return F32_MAX;
+    }
+    if (v < -F32_MAX) {
+        return -F32_MAX;
+    }
+    return v;
 }
