@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # scan the whole history, not just the tip
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks version
+      - name: Scan git history
+        run: ./gitleaks git --config .gitleaks.toml --redact --verbose --exit-code 1 .
+      - name: Scan working tree
+        run: ./gitleaks dir --config .gitleaks.toml --redact --verbose --exit-code 1 .
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  build-test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64 (Metal)
+            os: macos-15
+            backend: metal
+          - name: Windows (DX12)
+            os: windows-latest
+            backend: dx12
+          - name: Linux (Vulkan, lavapipe)
+            os: ubuntu-24.04
+            backend: vulkan
+    runs-on: ${{ matrix.os }}
+    env:
+      # GPU tests skip without an adapter locally; in CI a missing GPU is a failure.
+      FF_REQUIRE_GPU: "1"
+      WGPU_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux packages (lavapipe software Vulkan, X11/Wayland headers)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests (GPU tests on ${{ matrix.backend }})
+        run: cargo test --workspace
+      - name: Build release binaries (app and CLI)
+        run: cargo build --release -p ff-app -p ff-cli
+      - name: List adapters
+        run: ./target/release/ff-cli adapters
+      - name: Render on ${{ matrix.backend }}
+        run: ./target/release/ff-cli render --backend ${{ matrix.backend }} -o "out/mandel-default-${{ matrix.backend }}.png"
+      - name: Benchmark 1920x1080 default view
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo
+            ./target/release/ff-cli bench --backend ${{ matrix.backend }} --frames 60 --markdown
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: render-${{ matrix.backend }}
+          path: out/
+          if-no-files-found: error

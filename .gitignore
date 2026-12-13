@@ -2,3 +2,14 @@ target/
 .DS_Store
 *.profraw
 /out/
+
+# Secrets and private files must never be committed (see CLAUDE.md).
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+*.key
+*.mobileprovision
+*.provisionprofile
+.claude/settings.local.json

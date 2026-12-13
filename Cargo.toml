@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ff-core",
+    "crates/ff-formula",
+    "crates/ff-formats",
+    "crates/ff-render",
+    "crates/ff-color",
+    "crates/ff-app",
+    "crates/ff-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/shane-the-pain/fractal-forge"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+ff-core = { path = "crates/ff-core" }
+ff-formula = { path = "crates/ff-formula" }
+ff-formats = { path = "crates/ff-formats" }
+ff-render = { path = "crates/ff-render" }
+ff-color = { path = "crates/ff-color" }
+
+# GPU and GUI. `wgpu` must stay on the major version that `egui-wgpu` uses,
+# because the app shares eframe's wgpu device with ff-render.
+wgpu = "30"
+eframe = "0.38"
+egui_dock = "0.23"
+
+# Everything else
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+half = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+pollster = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+# Fractal iteration on the CPU (tests, oracle) is painfully slow unoptimised.
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
