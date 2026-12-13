@@ -107,8 +107,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ff-formats-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Mine.FRM"), "x { z = pixel: z = z * z, |z| < 4 }").unwrap();
-        let found = find_file("c:\\fractint\\mine.frm", std::slice::from_ref(&dir));
-        assert_eq!(found.as_deref(), Some(dir.join("Mine.FRM").as_path()));
+        let found = find_file("c:\\fractint\\mine.frm", std::slice::from_ref(&dir)).expect("found");
+        // On a case-insensitive file system (macOS, Windows) the path may keep
+        // the case it was asked for; either way it is the same file.
+        assert_eq!(found.parent(), Some(dir.as_path()));
+        assert!(found.file_name().unwrap().eq_ignore_ascii_case("Mine.FRM"));
+        assert!(read_text(&found).unwrap().starts_with("x {"));
         assert!(find_file("other.frm", std::slice::from_ref(&dir)).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
