@@ -2,25 +2,65 @@
 
 //! Rendering without a window.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use ff_color::{ColorPass, ColorSettings, Gradient};
-use ff_core::{PixelRecord, View, Viewport, DEFAULT_MAX_ITER};
+use ff_core::ir::{FrameConsts, Program, ProgramParams};
+use ff_core::{Location, PixelRecord, View, DEFAULT_MAX_ITER};
+use ff_formula::builtins::{self, BuiltinType};
 use ff_render::{
-    read_output_rgba, read_records, BackendChoice, GpuContext, GpuError, GpuTimer,
-    MandelbrotParams, MandelbrotPass, RenderTarget,
+    read_output_rgba, read_records, BackendChoice, CodegenError, FormulaParams, FormulaPass,
+    GpuContext, GpuError, GpuTimer, RenderTarget,
 };
 use image::RgbaImage;
 
+/// What to iterate: a program and its parameters.
+#[derive(Clone, Debug)]
+pub struct Fractal {
+    /// Type or formula name, for messages.
+    pub title: String,
+    /// The program; `fn1`..`fn4` are bound from `params.fns`.
+    pub program: Arc<Program>,
+    /// Parameters with the type's rules applied. `max_iter` is replaced by
+    /// [`RenderRequest::max_iter`].
+    pub params: ProgramParams,
+}
+
+impl Fractal {
+    /// A built-in type with `params` (the type's rules are applied here).
+    pub fn builtin_with(t: &'static BuiltinType, params: &ProgramParams) -> Self {
+        let params = t.effective_params(params);
+        Self {
+            title: t.name.to_string(),
+            program: t.program(&params.fns),
+            params,
+        }
+    }
+
+    /// A built-in type with its default parameters.
+    pub fn builtin(name: &str) -> Option<Self> {
+        let t = builtins::find(name)?;
+        Some(Self::builtin_with(t, &t.default_params()))
+    }
+
+    /// The Mandelbrot set.
+    pub fn mandel() -> Self {
+        Self::builtin("mandel").expect("mandel is built in")
+    }
+}
+
 /// One image to render.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct RenderRequest {
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Location.
-    pub view: View,
+    /// What to iterate.
+    pub fractal: Fractal,
+    /// Where to look.
+    pub location: Location,
     /// Iteration limit; `None` scales [`DEFAULT_MAX_ITER`] with depth like the GUI.
     pub max_iter: Option<u32>,
     /// Color pass settings.
@@ -28,12 +68,13 @@ pub struct RenderRequest {
 }
 
 impl RenderRequest {
-    /// The default view at `width × height` with default settings.
+    /// The Mandelbrot set at Fractint's default view, `width × height`.
     pub fn default_view(width: u32, height: u32) -> Self {
         Self {
             width,
             height,
-            view: View::MANDELBROT_DEFAULT,
+            fractal: Fractal::mandel(),
+            location: Location::from_view(View::MANDELBROT_DEFAULT),
             max_iter: None,
             colors: ColorSettings::default(),
         }
@@ -42,13 +83,25 @@ impl RenderRequest {
     /// The effective iteration limit.
     pub fn max_iter(&self) -> u32 {
         self.max_iter
-            .unwrap_or_else(|| self.view.auto_max_iter(DEFAULT_MAX_ITER))
+            .unwrap_or_else(|| self.location.view().auto_max_iter(DEFAULT_MAX_ITER))
     }
 
     /// Iterate pass parameters.
-    pub fn mandelbrot_params(&self) -> MandelbrotParams {
-        let viewport = Viewport::new(self.view, self.width, self.height);
-        MandelbrotParams::from_viewport(&viewport, self.max_iter())
+    pub fn formula_params(&self) -> FormulaParams {
+        let size = [self.width, self.height];
+        let mut program = self.fractal.params.clone();
+        program.max_iter = self.max_iter();
+        let (magxmag, rotskew) = self.location.mag_terms();
+        FormulaParams {
+            map: self.location.pixel_map(size),
+            program,
+            frame: FrameConsts {
+                size,
+                center: self.location.view().center,
+                magxmag,
+                rotskew,
+            },
+        }
     }
 }
 
@@ -108,16 +161,16 @@ pub struct BenchResult {
 #[derive(Debug)]
 pub struct HeadlessRenderer {
     ctx: GpuContext,
-    iterate: MandelbrotPass,
+    iterate: FormulaPass,
     color: ColorPass,
     timer: Option<GpuTimer>,
 }
 
 impl HeadlessRenderer {
-    /// Creates a device on `backend` and compiles the passes.
+    /// Creates a device on `backend` and the passes.
     pub fn new(backend: BackendChoice) -> Result<Self, GpuError> {
         let ctx = GpuContext::new_headless(backend)?;
-        let iterate = MandelbrotPass::new(&ctx.device);
+        let iterate = FormulaPass::new(&ctx.device);
         let color = ColorPass::new(&ctx.device, &ctx.queue, &Gradient::forge());
         let timer = GpuTimer::new(&ctx.device, &ctx.queue);
         Ok(Self {
@@ -138,11 +191,19 @@ impl HeadlessRenderer {
         self.ctx.summary()
     }
 
-    fn encode_and_submit(&mut self, target: &RenderTarget, req: &RenderRequest, timed: bool) {
+    fn encode_and_submit(
+        &mut self,
+        target: &RenderTarget,
+        req: &RenderRequest,
+        timed: bool,
+    ) -> Result<(), CodegenError> {
         let device = &self.ctx.device;
         let queue = &self.ctx.queue;
+        let params = req.formula_params();
+        let shader = self
+            .iterate
+            .shader(device, &req.fractal.program, &params.program)?;
         let mut encoder = device.create_command_encoder(&wgpu_encoder_desc());
-        let params = req.mandelbrot_params();
         let writes = if timed {
             self.timer.as_mut().and_then(GpuTimer::frame_writes)
         } else {
@@ -153,7 +214,7 @@ impl HeadlessRenderer {
             None => (None, None),
         };
         self.iterate
-            .encode(device, queue, &mut encoder, target, &params, first);
+            .encode(device, queue, &mut encoder, target, &shader, &params, first);
         self.color.encode(
             device,
             queue,
@@ -161,7 +222,7 @@ impl HeadlessRenderer {
             target.records(),
             target.output_view(),
             target.generation(),
-            params.size,
+            params.map.size,
             &req.colors,
             last,
         );
@@ -172,12 +233,13 @@ impl HeadlessRenderer {
         if let Some(timer) = self.timer.as_mut() {
             timer.after_submit();
         }
+        Ok(())
     }
 
     /// Renders `req` and returns the image.
-    pub fn render(&mut self, req: &RenderRequest) -> RgbaImage {
+    pub fn render(&mut self, req: &RenderRequest) -> Result<RgbaImage, CodegenError> {
         let target = RenderTarget::new(&self.ctx.device, req.width, req.height);
-        self.encode_and_submit(&target, req, false);
+        self.encode_and_submit(&target, req, false)?;
         let pixels = read_output_rgba(
             &self.ctx.device,
             &self.ctx.queue,
@@ -189,30 +251,38 @@ impl HeadlessRenderer {
         for (dst, src) in img.pixels_mut().zip(pixels) {
             *dst = image::Rgba(src.map(ff_color::to_u8));
         }
-        img
+        Ok(img)
     }
 
-    /// Runs only the iterate pass and returns the per-pixel records.
-    pub fn render_records(&mut self, req: &RenderRequest) -> Vec<PixelRecord> {
+    /// Runs the passes and returns the per-pixel records.
+    pub fn render_records(
+        &mut self,
+        req: &RenderRequest,
+    ) -> Result<Vec<PixelRecord>, CodegenError> {
         let target = RenderTarget::new(&self.ctx.device, req.width, req.height);
-        self.encode_and_submit(&target, req, false);
-        read_records(
+        self.encode_and_submit(&target, req, false)?;
+        Ok(read_records(
             &self.ctx.device,
             &self.ctx.queue,
             &target,
             req.width,
             req.height,
-        )
+        ))
     }
 
     /// Renders `req` `warmup + frames` times, timing the last `frames`.
-    pub fn bench(&mut self, req: &RenderRequest, warmup: usize, frames: usize) -> BenchResult {
+    pub fn bench(
+        &mut self,
+        req: &RenderRequest,
+        warmup: usize,
+        frames: usize,
+    ) -> Result<BenchResult, CodegenError> {
         let target = RenderTarget::new(&self.ctx.device, req.width, req.height);
         let mut wall = Vec::with_capacity(frames);
         let mut gpu = Vec::with_capacity(frames);
         for i in 0..warmup + frames {
             let start = Instant::now();
-            self.encode_and_submit(&target, req, true);
+            self.encode_and_submit(&target, req, true)?;
             self.ctx.wait_idle();
             let elapsed = start.elapsed().as_secs_f64() * 1e3;
             let gpu_ms = self.timer.as_mut().and_then(GpuTimer::try_take_ms);
@@ -221,14 +291,14 @@ impl HeadlessRenderer {
                 gpu.extend(gpu_ms);
             }
         }
-        BenchResult {
+        Ok(BenchResult {
             adapter: self.adapter_summary(),
             size: [req.width, req.height],
             max_iter: req.max_iter(),
             frames,
             wall_ms: Stats::of(&wall).expect("at least one frame"),
             gpu_ms: Stats::of(&gpu),
-        }
+        })
     }
 }
 
@@ -255,6 +325,10 @@ mod tests {
     fn request_defaults() {
         let r = RenderRequest::default_view(1920, 1080);
         assert_eq!(r.max_iter(), DEFAULT_MAX_ITER);
-        assert_eq!(r.mandelbrot_params().size, [1920, 1080]);
+        let p = r.formula_params();
+        assert_eq!(p.map.size, [1920, 1080]);
+        assert_eq!(p.program.max_iter, DEFAULT_MAX_ITER);
+        assert!(p.program.interior_shortcut);
+        assert_eq!(p.frame.size, [1920, 1080]);
     }
 }

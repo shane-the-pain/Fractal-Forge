@@ -7,8 +7,10 @@
 mod app;
 mod canvas;
 mod document;
+mod library;
 mod theme;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -23,6 +25,10 @@ use ff_render::BackendChoice;
     about = "A GPU fractal explorer inspired by Fractint"
 )]
 struct Args {
+    /// A .par or .frm file to open.
+    file: Option<PathBuf>,
+    /// The entry in that file to show.
+    entry: Option<String>,
     /// GPU backend: auto, vulkan, metal, dx12 or gl. `auto` also honours WGPU_BACKEND.
     #[arg(long, default_value = "auto")]
     backend: BackendChoice,
@@ -56,6 +62,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Fractal Forge",
         options,
-        Box::new(|cc| Ok(Box::new(app::ForgeApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::ForgeApp::new(cc, args.file, args.entry)))),
     )
 }

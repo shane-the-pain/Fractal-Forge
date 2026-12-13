@@ -74,7 +74,8 @@ pub fn generate(program: &Program, options: ShaderOptions) -> Result<String, Cod
 /// returns the problem instead of raising a device error.
 pub fn validate(wgsl: &str) -> Result<(), CodegenError> {
     use wgpu::naga;
-    let module = naga::front::wgsl::parse_str(wgsl).map_err(|e| CodegenError(e.emit_to_string(wgsl)))?;
+    let module =
+        naga::front::wgsl::parse_str(wgsl).map_err(|e| CodegenError(e.emit_to_string(wgsl)))?;
     // pack2x16float needs the f16-in-f32 capability, which every backend Fractal
     // Forge targets has.
     naga::valid::Validator::new(
@@ -107,7 +108,12 @@ pub fn f32_literal(v: f64) -> String {
 fn operands(op: &Op) -> Vec<Val> {
     match op {
         Op::Const(_) | Op::Load(_) => vec![],
-        Op::Neg(a) | Op::Mod(a) | Op::Call(_, a) | Op::FnSlot(_, a) | Op::Srand(a) | Op::BailTest(a) => {
+        Op::Neg(a)
+        | Op::Mod(a)
+        | Op::Call(_, a)
+        | Op::FnSlot(_, a)
+        | Op::Srand(a)
+        | Op::BailTest(a) => {
             vec![*a]
         }
         Op::Bin(_, a, b) => vec![*a, *b],
@@ -227,7 +233,9 @@ impl Gen<'_> {
             Predef::MagXMag => "params.magxmag".into(),
             Predef::RotSkew => "params.rotskew".into(),
             Predef::Bailout => "vec2<f32>(params.bailout, 0.0)".into(),
-            Predef::Z | Predef::LastSqr | Predef::Rand | Predef::Root => "vec2<f32>(0.0, 0.0)".into(),
+            Predef::Z | Predef::LastSqr | Predef::Rand | Predef::Root => {
+                "vec2<f32>(0.0, 0.0)".into()
+            }
         }
     }
 
@@ -357,13 +365,16 @@ impl Gen<'_> {
     fn main(&mut self, options: ShaderOptions) {
         let p = self.program;
         self.out.push_str("@compute @workgroup_size(8, 8, 1)\n");
-        self.out.push_str("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n");
+        self.out
+            .push_str("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n");
         self.line("if (gid.x >= params.size.x || gid.y >= params.size.y) {");
         self.line("    return;");
         self.line("}");
         self.line("let index = gid.y * params.size.x + gid.x;");
         self.line("let pixel = pixel_coord(gid.x, gid.y);");
-        self.line("if ((params.options & OPT_INTERIOR_SHORTCUT) != 0u && in_cardioid_or_bulb(pixel)) {");
+        self.line(
+            "if ((params.options & OPT_INTERIOR_SHORTCUT) != 0u && in_cardioid_or_bulb(pixel)) {",
+        );
         self.line(
             "    records[index] = Record(-1.0, 0u, 0u, FLAG_MAX_ITER | FLAG_INTERIOR_SHORTCUT | count_bits(params.max_iter));",
         );
@@ -402,8 +413,12 @@ impl Gen<'_> {
         self.indent -= 1;
         self.line("}");
 
-        let z = self.slot(Predef::Z).map_or("vec2<f32>(0.0, 0.0)".into(), |i| format!("v{i}"));
-        let root = self.slot(Predef::Root).map_or("0.0".into(), |i| format!("v{i}.x"));
+        let z = self
+            .slot(Predef::Z)
+            .map_or("vec2<f32>(0.0, 0.0)".into(), |i| format!("v{i}"));
+        let root = self
+            .slot(Predef::Root)
+            .map_or("0.0".into(), |i| format!("v{i}.x"));
         self.line(&format!("let z_end = {z};"));
         self.line(&format!("let root = {root};"));
         self.line("if (!escaped) {");
@@ -498,7 +513,9 @@ mod tests {
             check(&fn_type.program(&fns).bind_fns(&fns), MOD_SMOOTH);
         }
         let mandel = ff_formula::builtins::find("mandel").expect("mandel exists");
-        let program = mandel.program(&Func::DEFAULT_FNS).bind_fns(&Func::DEFAULT_FNS);
+        let program = mandel
+            .program(&Func::DEFAULT_FNS)
+            .bind_fns(&Func::DEFAULT_FNS);
         for test in BailoutTest::ALL {
             for smooth in [false, true] {
                 check(
@@ -598,10 +615,20 @@ Everything(XAXIS) {
             }
         }
         for (name, v) in &expected {
-            let got = found.get(name).unwrap_or_else(|| panic!("F_{name} missing from the prelude"));
-            assert_eq!(got.to_bits(), v.to_bits(), "F_{name}: WGSL {got:?}, Rust {v:?}");
+            let got = found
+                .get(name)
+                .unwrap_or_else(|| panic!("F_{name} missing from the prelude"));
+            assert_eq!(
+                got.to_bits(),
+                v.to_bits(),
+                "F_{name}: WGSL {got:?}, Rust {v:?}"
+            );
         }
-        assert_eq!(found.len(), expected.len(), "prelude has constants the test does not check");
+        assert_eq!(
+            found.len(),
+            expected.len(),
+            "prelude has constants the test does not check"
+        );
     }
 
     #[test]

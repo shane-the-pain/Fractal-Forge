@@ -245,7 +245,16 @@ mod tests {
 
     #[test]
     fn odd_input_never_panics() {
-        for text in ["", "{", "}", "a {", "a { ;", "é { ü }", "\u{1a}x { }", "x\r\n{ }"] {
+        for text in [
+            "",
+            "{",
+            "}",
+            "a {",
+            "a { ;",
+            "é { ü }",
+            "\u{1a}x { }",
+            "x\r\n{ }",
+        ] {
             let _ = scan_entries(text);
         }
         // Ctrl-Z ends the file.

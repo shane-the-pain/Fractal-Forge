@@ -403,10 +403,7 @@ pub fn atanh<R: Real>(z: C<R>) -> C<R> {
             return C::real(((R::ONE + z.re) / (R::ONE - z.re)).ln() * half);
         }
     }
-    let q = div(
-        C::new(R::ONE + z.re, z.im),
-        C::new(R::ONE - z.re, -z.im),
-    );
+    let q = div(C::new(R::ONE + z.re, z.im), C::new(R::ONE - z.re, -z.im));
     let l = log(q);
     C::new(half * l.re, half * l.im)
 }
@@ -426,10 +423,7 @@ pub fn atan<R: Real>(z: C<R>) -> C<R> {
         return C::new(-t.im, t.re);
     }
     // iz = (-y, x)
-    let q = div(
-        C::new(R::ONE + z.im, -z.re),
-        C::new(R::ONE - z.im, z.re),
-    );
+    let q = div(C::new(R::ONE + z.im, -z.re), C::new(R::ONE - z.im, z.re));
     let l = log(q);
     C::new(-l.im * half, half * l.re)
 }
@@ -577,7 +571,10 @@ mod tests {
         let a = C::new(0.7f32, -1.3f32);
         let b = C::new(0.7f64, -1.3f64);
         for (f32fn, f64fn) in [
-            (sin::<f32> as fn(C<f32>) -> C<f32>, sin::<f64> as fn(C<f64>) -> C<f64>),
+            (
+                sin::<f32> as fn(C<f32>) -> C<f32>,
+                sin::<f64> as fn(C<f64>) -> C<f64>,
+            ),
             (exp, exp),
             (log, log),
             (tanh, tanh),

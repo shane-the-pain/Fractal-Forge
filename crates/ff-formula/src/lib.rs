@@ -22,6 +22,8 @@ pub mod interp;
 mod lexer;
 mod parse;
 pub mod source;
+#[doc(hidden)]
+pub mod testgen;
 
 use std::fmt;
 
@@ -257,7 +259,8 @@ pub fn compile_builtin_file(text: &str) -> Vec<(String, Result<Program, FormulaE
         .map(|e| {
             (
                 e.name.clone(),
-                compile_entry(text, e, true).map_err(|err| err.located(Some("builtins.frm"), &e.name)),
+                compile_entry(text, e, true)
+                    .map_err(|err| err.located(Some("builtins.frm"), &e.name)),
             )
         })
         .collect()
@@ -288,7 +291,10 @@ AVeryLongFormulaNameIndeed { z = z }
     fn lists_and_compiles_entries() {
         let f = FrmFile::parse(Some("sample.frm"), SAMPLE);
         let names: Vec<_> = f.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["Simple", "Odd", "Broken", "AVeryLongFormulaNameIndeed"]);
+        assert_eq!(
+            names,
+            ["Simple", "Odd", "Broken", "AVeryLongFormulaNameIndeed"]
+        );
         assert_eq!(f.entries[0].symmetry, Symmetry::XAxis);
         assert_eq!(f.entries[1].symmetry, Symmetry::None);
         assert_eq!(f.entries[1].unknown_symmetry.as_deref(), Some("bogus"));

@@ -1,0 +1,50 @@
+---
+source: crates/ff-formula/tests/ir_snapshots.rs
+expression: "t.program(&Func::DEFAULT_FNS).to_string()"
+---
+program magnet1m (NOSYM)
+vars: p1 z pixel c w t
+init:
+  %0 = load p1
+  store z, %0
+  %1 = load pixel
+  store c, %1
+body:
+  %2 = load z
+  %3 = const (1.0, 0.0)
+  %4 = sub %2, %3
+  store w, %4
+  %5 = load w
+  %6 = load w
+  %7 = add %5, %6
+  %8 = load c
+  %9 = add %7, %8
+  store t, %9
+  %10 = load t
+  %11 = mod %10
+  %12 = const (1.17549435e-38, 0.0)
+  %13 = lt %11, %12
+  last %13
+  if %13 {
+    %14 = const (0.0, 0.0)
+    last %14
+  } else {
+    %15 = load w
+    %16 = call sqr %15
+    %17 = load t
+    %18 = div %16, %17
+    %19 = const (1.0, 0.0)
+    %20 = add %18, %19
+    %21 = call sqr %20
+    store z, %21
+    %22 = load z
+    %23 = bailtest %22
+    %24 = load z
+    %25 = const (1.0, 0.0)
+    %26 = sub %24, %25
+    %27 = mod %26
+    %28 = const (3.0517578125e-5, 0.0)
+    %29 = ge %27, %28
+    %30 = and %23, %29
+    last %30
+  }

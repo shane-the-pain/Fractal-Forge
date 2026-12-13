@@ -168,7 +168,12 @@ const fn julia_form(
     }
 }
 
-const fn fn_type(name: &'static str, title: &'static str, entry: &'static str, fns: usize) -> BuiltinType {
+const fn fn_type(
+    name: &'static str,
+    title: &'static str,
+    entry: &'static str,
+    fns: usize,
+) -> BuiltinType {
     BuiltinType {
         group: Group::Functions,
         fns,
@@ -208,7 +213,13 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
     },
     BuiltinType {
         smooth: Smooth::Degree(4.0),
-        ..julia_form("julia4", "Julia z^4", "julia4", [0.6, 0.55], Some("mandel4"))
+        ..julia_form(
+            "julia4",
+            "Julia z^4",
+            "julia4",
+            [0.6, 0.55],
+            Some("mandel4"),
+        )
     },
     BuiltinType {
         corners: [-2.2, 1.4, -0.95, 1.75],
@@ -225,65 +236,137 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
         corners: MANDEL_CORNERS,
         symmetry: Symmetry::None,
         smooth: Smooth::Degree(2.0),
-        ..julia_form("manowarj", "Man-o'-War Julia", "manowarj", [0.0, 0.0], Some("manowar"))
+        ..julia_form(
+            "manowarj",
+            "Man-o'-War Julia",
+            "manowarj",
+            [0.0, 0.0],
+            Some("manowar"),
+        )
     },
     BuiltinType {
         symmetry: Symmetry::XYAxisNoParm,
-        ..mandel_form("barnsleym1", "Barnsley M1", "barnsleym1", Some("barnsleyj1"))
+        ..mandel_form(
+            "barnsleym1",
+            "Barnsley M1",
+            "barnsleym1",
+            Some("barnsleyj1"),
+        )
     },
-    julia_form("barnsleyj1", "Barnsley J1", "barnsleyj1", [0.6, 1.1], Some("barnsleym1")),
+    julia_form(
+        "barnsleyj1",
+        "Barnsley J1",
+        "barnsleyj1",
+        [0.6, 1.1],
+        Some("barnsleym1"),
+    ),
     BuiltinType {
         symmetry: Symmetry::YAxisNoParm,
-        ..mandel_form("barnsleym2", "Barnsley M2", "barnsleym2", Some("barnsleyj2"))
+        ..mandel_form(
+            "barnsleym2",
+            "Barnsley M2",
+            "barnsleym2",
+            Some("barnsleyj2"),
+        )
     },
-    julia_form("barnsleyj2", "Barnsley J2", "barnsleyj2", [0.6, 1.1], Some("barnsleym2")),
+    julia_form(
+        "barnsleyj2",
+        "Barnsley J2",
+        "barnsleyj2",
+        [0.6, 1.1],
+        Some("barnsleym2"),
+    ),
     BuiltinType {
         symmetry: Symmetry::XAxisNoParm,
-        ..mandel_form("barnsleym3", "Barnsley M3", "barnsleym3", Some("barnsleyj3"))
+        ..mandel_form(
+            "barnsleym3",
+            "Barnsley M3",
+            "barnsleym3",
+            Some("barnsleyj3"),
+        )
     },
     BuiltinType {
         symmetry: Symmetry::None,
-        ..julia_form("barnsleyj3", "Barnsley J3", "barnsleyj3", [0.1, 0.36], Some("barnsleym3"))
+        ..julia_form(
+            "barnsleyj3",
+            "Barnsley J3",
+            "barnsleyj3",
+            [0.1, 0.36],
+            Some("barnsleym3"),
+        )
     },
     BuiltinType {
         corners: [-1.5, 2.5, -1.5, 1.5],
         symmetry: Symmetry::None,
         smooth: Smooth::Degree(2.0),
-        ..julia_form("lambda", "Lambda", "lambda", [0.85, 0.6], Some("mandellambda"))
+        ..julia_form(
+            "lambda",
+            "Lambda",
+            "lambda",
+            [0.85, 0.6],
+            Some("mandellambda"),
+        )
     },
     BuiltinType {
         corners: [-3.0, 5.0, -3.0, 3.0],
         symmetry: Symmetry::XAxisNoParm,
         smooth: Smooth::Degree(2.0),
-        ..mandel_form("mandellambda", "Mandel-Lambda", "mandellambda", Some("lambda"))
+        ..mandel_form(
+            "mandellambda",
+            "Mandel-Lambda",
+            "mandellambda",
+            Some("lambda"),
+        )
     },
     BuiltinType {
         corners: [-4.0, 4.0, -3.0, 3.0],
         bailout: 100.0,
         bailout_tests: false,
         symmetry: Symmetry::XAxisNoParm,
-        ..mandel_form("magnet1m", "Magnet 1 (Mandelbrot)", "magnet1m", Some("magnet1j"))
+        ..mandel_form(
+            "magnet1m",
+            "Magnet 1 (Mandelbrot)",
+            "magnet1m",
+            Some("magnet1j"),
+        )
     },
     BuiltinType {
         corners: [-8.0, 8.0, -6.0, 6.0],
         bailout: 100.0,
         bailout_tests: false,
         symmetry: Symmetry::XAxisNoImag,
-        ..julia_form("magnet1j", "Magnet 1 (Julia)", "magnet1j", [0.0, 0.0], Some("magnet1m"))
+        ..julia_form(
+            "magnet1j",
+            "Magnet 1 (Julia)",
+            "magnet1j",
+            [0.0, 0.0],
+            Some("magnet1m"),
+        )
     },
     BuiltinType {
         corners: [-1.5, 3.7, -1.95, 1.95],
         bailout: 100.0,
         bailout_tests: false,
         symmetry: Symmetry::XAxisNoParm,
-        ..mandel_form("magnet2m", "Magnet 2 (Mandelbrot)", "magnet2m", Some("magnet2j"))
+        ..mandel_form(
+            "magnet2m",
+            "Magnet 2 (Mandelbrot)",
+            "magnet2m",
+            Some("magnet2j"),
+        )
     },
     BuiltinType {
         corners: [-8.0, 8.0, -6.0, 6.0],
         bailout: 100.0,
         bailout_tests: false,
         symmetry: Symmetry::XAxisNoImag,
-        ..julia_form("magnet2j", "Magnet 2 (Julia)", "magnet2j", [0.0, 0.0], Some("magnet2m"))
+        ..julia_form(
+            "magnet2j",
+            "Magnet 2 (Julia)",
+            "magnet2j",
+            [0.0, 0.0],
+            Some("magnet2m"),
+        )
     },
     BuiltinType {
         corners: MANDEL_CORNERS,
@@ -303,9 +386,21 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
         ..base("phoenix", "Phoenix", "phoenix")
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "Degree", "", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "Degree",
+            "",
+            "",
+            "",
+        ],
         corners: MANDEL_CORNERS,
-        ..mandel_form("mandphoenix", "Mandel-Phoenix", "mandphoenix", Some("phoenix"))
+        ..mandel_form(
+            "mandphoenix",
+            "Mandel-Phoenix",
+            "mandphoenix",
+            Some("phoenix"),
+        )
     },
     BuiltinType {
         params: ["p (re)", "p (im)", "q (re)", "q (im)", "Degree", ""],
@@ -315,62 +410,160 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
         ..base("phoenixcplx", "Complex Phoenix", "phoenixcplx")
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "q (re)", "q (im)", "Degree", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "q (re)",
+            "q (im)",
+            "Degree",
+            "",
+        ],
         defaults: [0.0, 0.0, 0.5, 0.0, 0.0, 0.0],
         corners: MANDEL_CORNERS,
         symmetry: Symmetry::XAxis,
-        ..mandel_form("mandphoenixclx", "Complex Mandel-Phoenix", "mandphoenixclx", Some("phoenixcplx"))
+        ..mandel_form(
+            "mandphoenixclx",
+            "Complex Mandel-Phoenix",
+            "mandphoenixclx",
+            Some("phoenixcplx"),
+        )
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "Exponent (re)", "Exponent (im)", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "Exponent (re)",
+            "Exponent (im)",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
         symmetry: Symmetry::XAxisNoImag,
         smooth: Smooth::ExponentP2,
-        ..mandel_form("manzpower", "Mandelbrot z^p", "manzpower", Some("julzpower"))
+        ..mandel_form(
+            "manzpower",
+            "Mandelbrot z^p",
+            "manzpower",
+            Some("julzpower"),
+        )
     },
     BuiltinType {
-        params: ["Parameter (re)", "Parameter (im)", "Exponent (re)", "Exponent (im)", "", ""],
+        params: [
+            "Parameter (re)",
+            "Parameter (im)",
+            "Exponent (re)",
+            "Exponent (im)",
+            "",
+            "",
+        ],
         smooth: Smooth::ExponentP2,
         defaults: [0.3, 0.6, 2.0, 0.0, 0.0, 0.0],
-        ..julia_form("julzpower", "Julia z^p", "julzpower", [0.3, 0.6], Some("manzpower"))
+        ..julia_form(
+            "julzpower",
+            "Julia z^p",
+            "julzpower",
+            [0.3, 0.6],
+            Some("manzpower"),
+        )
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "Exponent", "", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "Exponent",
+            "",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
         corners: MANDEL_CORNERS,
         symmetry: Symmetry::XAxisNoParm,
-        ..mandel_form("manzzpwr", "Mandelbrot z^z + z^n", "manzzpwr", Some("julzzpwr"))
+        ..mandel_form(
+            "manzzpwr",
+            "Mandelbrot z^z + z^n",
+            "manzzpwr",
+            Some("julzzpwr"),
+        )
     },
     BuiltinType {
         params: ["Parameter (re)", "Parameter (im)", "Exponent", "", "", ""],
         defaults: [-0.3, 0.3, 2.0, 0.0, 0.0, 0.0],
         symmetry: Symmetry::None,
-        ..julia_form("julzzpwr", "Julia z^z + z^n", "julzzpwr", [-0.3, 0.3], Some("manzzpwr"))
+        ..julia_form(
+            "julzzpwr",
+            "Julia z^z + z^n",
+            "julzzpwr",
+            [-0.3, 0.3],
+            Some("manzzpwr"),
+        )
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "Exponent", "", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "Exponent",
+            "",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         smooth: Smooth::Degree(2.0),
-        ..mandel_form("marksmandel", "Marks Mandelbrot", "marksmandel", Some("marksjulia"))
+        ..mandel_form(
+            "marksmandel",
+            "Marks Mandelbrot",
+            "marksmandel",
+            Some("marksjulia"),
+        )
     },
     BuiltinType {
         params: ["Parameter (re)", "Parameter (im)", "Exponent", "", "", ""],
         defaults: [0.1, 0.9, 1.0, 0.0, 0.0, 0.0],
         smooth: Smooth::Degree(2.0),
-        ..julia_form("marksjulia", "Marks Julia", "marksjulia", [0.1, 0.9], Some("marksmandel"))
+        ..julia_form(
+            "marksjulia",
+            "Marks Julia",
+            "marksjulia",
+            [0.1, 0.9],
+            Some("marksmandel"),
+        )
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "Exponent (re)", "Exponent (im)", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "Exponent (re)",
+            "Exponent (im)",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         smooth: Smooth::Degree(2.0),
-        ..mandel_form("cmplxmarksmand", "Complex Marks Mandelbrot", "cmplxmarksmand", Some("cmplxmarksjul"))
+        ..mandel_form(
+            "cmplxmarksmand",
+            "Complex Marks Mandelbrot",
+            "cmplxmarksmand",
+            Some("cmplxmarksjul"),
+        )
     },
     BuiltinType {
-        params: ["Parameter (re)", "Parameter (im)", "Exponent (re)", "Exponent (im)", "", ""],
+        params: [
+            "Parameter (re)",
+            "Parameter (im)",
+            "Exponent (re)",
+            "Exponent (im)",
+            "",
+            "",
+        ],
         defaults: [0.3, 0.6, 1.0, 0.0, 0.0, 0.0],
         symmetry: Symmetry::None,
         smooth: Smooth::Degree(2.0),
-        ..julia_form("cmplxmarksjul", "Complex Marks Julia", "cmplxmarksjul", [0.3, 0.6], Some("cmplxmarksmand"))
+        ..julia_form(
+            "cmplxmarksjul",
+            "Complex Marks Julia",
+            "cmplxmarksjul",
+            [0.3, 0.6],
+            Some("cmplxmarksmand"),
+        )
     },
     BuiltinType {
         corners: [-4.0 / 3.0, 96.0 / 45.0, -0.9, 1.7],
@@ -381,12 +574,26 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
     // ---- Function types ----
     fn_type("fn*fn", "fn*fn", "fn_mul_fn", 2),
     BuiltinType {
-        params: ["fn1 factor (re)", "fn1 factor (im)", "fn2 factor (re)", "fn2 factor (im)", "", ""],
+        params: [
+            "fn1 factor (re)",
+            "fn1 factor (im)",
+            "fn2 factor (re)",
+            "fn2 factor (im)",
+            "",
+            "",
+        ],
         defaults: [1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         ..fn_type("fn+fn", "fn+fn", "fn_plus_fn", 2)
     },
     BuiltinType {
-        params: ["fn1 factor (re)", "fn1 factor (im)", "z factor (re)", "z factor (im)", "", ""],
+        params: [
+            "fn1 factor (re)",
+            "fn1 factor (im)",
+            "z factor (re)",
+            "z factor (im)",
+            "",
+            "",
+        ],
         defaults: [1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         ..fn_type("fn*z+z", "fn*z+z", "fn_z_plus_z", 1)
     },
@@ -401,7 +608,14 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
         ..fn_type("fn(z*z)", "fn(z*z)", "fn_zsqr", 1)
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "fn2 factor (re)", "fn2 factor (im)", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "fn2 factor (re)",
+            "fn2 factor (im)",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         corners: [-3.6, 3.6, -2.7, 2.7],
         symmetry: Symmetry::None,
@@ -474,28 +688,61 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
         ..fn_type("julfn+exp", "Julia fn+exp", "julfn_exp", 1)
     },
     BuiltinType {
-        params: ["Parameter (re)", "Parameter (im)", "Shift value", "", "", ""],
+        params: [
+            "Parameter (re)",
+            "Parameter (im)",
+            "Shift value",
+            "",
+            "",
+            "",
+        ],
         defaults: [1.0, 0.1, 1.0, 0.0, 0.0, 0.0],
         symmetry: Symmetry::Origin,
         mandel: Some("manlam(fn||fn)"),
         ..fn_type("lambda(fn||fn)", "Lambda (fn||fn)", "lambda_fnorfn", 2)
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "Shift value", "", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "Shift value",
+            "",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 10.0, 0.0, 0.0, 0.0],
         symmetry: Symmetry::XAxisNoParm,
         mandel_form: true,
         julia: Some("lambda(fn||fn)"),
-        ..fn_type("manlam(fn||fn)", "Mandel-Lambda (fn||fn)", "manlam_fnorfn", 2)
+        ..fn_type(
+            "manlam(fn||fn)",
+            "Mandel-Lambda (fn||fn)",
+            "manlam_fnorfn",
+            2,
+        )
     },
     BuiltinType {
-        params: ["Parameter (re)", "Parameter (im)", "Shift value", "", "", ""],
+        params: [
+            "Parameter (re)",
+            "Parameter (im)",
+            "Shift value",
+            "",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 8.0, 0.0, 0.0, 0.0],
         mandel: Some("mandel(fn||fn)"),
         ..fn_type("julia(fn||fn)", "Julia (fn||fn)", "julia_fnorfn", 2)
     },
     BuiltinType {
-        params: ["Start offset (re)", "Start offset (im)", "Shift value", "", "", ""],
+        params: [
+            "Start offset (re)",
+            "Start offset (im)",
+            "Shift value",
+            "",
+            "",
+            "",
+        ],
         defaults: [0.0, 0.0, 0.5, 0.0, 0.0, 0.0],
         symmetry: Symmetry::XAxisNoParm,
         mandel_form: true,
@@ -515,12 +762,26 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
         ..newton_type("newtbasin", "Newton basins", "newtbasin")
     },
     BuiltinType {
-        params: ["Degree (re)", "Degree (im)", "Root (re)", "Root (im)", "", ""],
+        params: [
+            "Degree (re)",
+            "Degree (im)",
+            "Root (re)",
+            "Root (im)",
+            "",
+            "",
+        ],
         defaults: [3.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         ..newton_type("complexnewton", "Complex Newton", "complexnewton")
     },
     BuiltinType {
-        params: ["Degree (re)", "Degree (im)", "Root (re)", "Root (im)", "", ""],
+        params: [
+            "Degree (re)",
+            "Degree (im)",
+            "Root (re)",
+            "Root (im)",
+            "",
+            "",
+        ],
         defaults: [3.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         ..newton_type("complexbasin", "Complex Newton basins", "complexbasin")
     },
@@ -529,7 +790,9 @@ pub const BUILTIN_TYPES: &[BuiltinType] = &[
 /// Looks up a built-in type by its Fractint name, ignoring case.
 pub fn find(name: &str) -> Option<&'static BuiltinType> {
     let name = name.trim();
-    BUILTIN_TYPES.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+    BUILTIN_TYPES
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
 }
 
 /// The compiled built-in formulas, by entry name.
@@ -574,7 +837,10 @@ impl BuiltinType {
         match programs().get(entry) {
             Some(p) => Arc::clone(p),
             // `every_type_has_its_entries` keeps this from happening.
-            None => panic!("built-in type `{}` names a missing entry `{entry}`", self.name),
+            None => panic!(
+                "built-in type `{}` names a missing entry `{entry}`",
+                self.name
+            ),
         }
     }
 
@@ -611,7 +877,8 @@ impl BuiltinType {
                 (e.im == 0.0 && e.re > 1.0).then_some(e.re)
             }
         };
-        p.interior_shortcut = self.cardioid && modulus && p.bailout >= 4.0 && p.p[0] == Complex::ZERO;
+        p.interior_shortcut =
+            self.cardioid && modulus && p.bailout >= 4.0 && p.p[0] == Complex::ZERO;
         p
     }
 
@@ -620,7 +887,11 @@ impl BuiltinType {
         match self.variants {
             Variants::One(e) => vec![e],
             Variants::TrigCheck {
-                other, trig, hyp, exp, ..
+                other,
+                trig,
+                hyp,
+                exp,
+                ..
             } => vec![other, trig, hyp, exp],
         }
     }
@@ -652,14 +923,19 @@ mod tests {
             }
             for other in [t.julia, t.mandel].into_iter().flatten() {
                 let o = find(other).unwrap_or_else(|| panic!("{}: no type {other}", t.name));
-                assert!(o.julia == Some(t.name) || o.mandel == Some(t.name), "{} <-> {other}", t.name);
+                assert!(
+                    o.julia == Some(t.name) || o.mandel == Some(t.name),
+                    "{} <-> {other}",
+                    t.name
+                );
             }
             assert!(t.corners[0] < t.corners[1] && t.corners[2] < t.corners[3]);
             let program = t.program(&Func::DEFAULT_FNS);
             assert!(usize::from(program.fn_slots) <= t.fns.max(1), "{}", t.name);
         }
         // Every entry is used by some type.
-        let used: std::collections::HashSet<_> = BUILTIN_TYPES.iter().flat_map(|t| t.entries()).collect();
+        let used: std::collections::HashSet<_> =
+            BUILTIN_TYPES.iter().flat_map(|t| t.entries()).collect();
         for name in programs().keys() {
             assert!(used.contains(name.as_str()), "unused entry {name}");
         }
@@ -717,7 +993,11 @@ mod tests {
         params.interior_shortcut = false;
         let program = t.program(&params.fns);
         let mut it = Interpreter::<f64>::new(&program, &params, &FrameConsts::default());
-        let out = it.run(&PixelInput { pixel, col: 0, row: 0 });
+        let out = it.run(&PixelInput {
+            pixel,
+            col: 0,
+            row: 0,
+        });
         (out.count, out.root)
     }
 
@@ -756,5 +1036,13 @@ mod tests {
         // Near z = 1 the orbit is captured by the attractor, not by the bailout.
         let (n, _) = count("magnet1j", [1.0001, 0.0], 1000);
         assert!(n < 1000, "{n}");
+    }
+
+    #[test]
+    fn bailout_settings_matter_only_where_bailtest_is_used() {
+        let t = find("mandel").unwrap();
+        assert!(t.program(&Func::DEFAULT_FNS).uses_bailtest());
+        let f = crate::FrmFile::parse(None, "Own { z = pixel: z = z * z + pixel, |z| <= 4 }");
+        assert!(!f.compile(&f.entries[0]).unwrap().uses_bailtest());
     }
 }

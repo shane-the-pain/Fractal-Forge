@@ -13,8 +13,8 @@
 //! escaped, and `max_iter` for a pixel that stayed inside.
 
 use ff_core::ir::{
-    BailoutTest, BinOp, Block, FrameConsts, Func, Op, Predef, Program, ProgramParams, Stmt, VarKind,
-    COUNT_SHIFT, MAX_COUNT,
+    BailoutTest, BinOp, Block, FrameConsts, Func, Op, Predef, Program, ProgramParams, Stmt,
+    VarKind, COUNT_SHIFT, MAX_COUNT,
 };
 use ff_core::{random, PixelRecord, RecordFlags};
 
@@ -393,7 +393,11 @@ impl PixelOutcome {
                 flags |= RecordFlags::INTERIOR_SHORTCUT;
             }
             let zmag = (z[0] * z[0] + z[1] * z[1]).min(65504.0);
-            let inside = if self.root != 0.0 { self.root as f32 } else { zmag };
+            let inside = if self.root != 0.0 {
+                self.root as f32
+            } else {
+                zmag
+            };
             PixelRecord::new(-1.0, 0.0, 0.0, inside, 0.0, flags)
         }
     }
@@ -433,7 +437,14 @@ mod tests {
             bailout_sq: 4.0,
             interior_check: false,
         };
-        for &c in &[[1.0, 0.0], [0.3, 0.6], [-2.1, 0.0], [0.0, 0.0], [-0.75, 0.1], [0.26, 0.0]] {
+        for &c in &[
+            [1.0, 0.0],
+            [0.3, 0.6],
+            [-2.1, 0.0],
+            [0.0, 0.0],
+            [-0.75, 0.1],
+            [0.26, 0.0],
+        ] {
             let a = run::<f64>(&prog, &params, c);
             let (n, escaped) = ff_core::reference::mandelbrot_f64(c, &reference);
             assert_eq!(a.escaped, escaped, "{c:?}");

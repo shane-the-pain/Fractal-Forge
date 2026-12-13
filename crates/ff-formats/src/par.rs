@@ -85,13 +85,15 @@ impl ParFile {
         for e in source::scan_entries(text) {
             match e.split_prefix() {
                 (Some("frm:"), _) => {}
-                (None | Some("par:"), name) => entries.push(ParEntry {
-                    name: name.to_string(),
-                    pos: e.pos,
-                    comments: Vec::new(),
-                    args: Vec::new(),
-                }
-                .with_body(&text[e.body.clone()], e.body_pos)),
+                (None | Some("par:"), name) => entries.push(
+                    ParEntry {
+                        name: name.to_string(),
+                        pos: e.pos,
+                        comments: Vec::new(),
+                        args: Vec::new(),
+                    }
+                    .with_body(&text[e.body.clone()], e.body_pos),
+                ),
                 _ => other.push(e),
             }
         }
@@ -105,7 +107,9 @@ impl ParFile {
 
     /// Finds an entry by name, ignoring case.
     pub fn find(&self, name: &str) -> Option<&ParEntry> {
-        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -183,7 +187,10 @@ impl ParEntry {
     /// The last value given for `key` (case insensitive), as later arguments
     /// override earlier ones.
     pub fn get(&self, key: &str) -> Option<&ParArg> {
-        self.args.iter().rev().find(|a| a.key.eq_ignore_ascii_case(key))
+        self.args
+            .iter()
+            .rev()
+            .find(|a| a.key.eq_ignore_ascii_case(key))
     }
 
     /// The settings the renderer uses, with a warning for each value that
@@ -199,7 +206,11 @@ impl ParEntry {
 
 fn split_arg(text: &str, pos: Pos) -> ParArg {
     // Fractint looks for `=` from the second character on, and reads `:=` as `=`.
-    let eq = text.char_indices().skip(1).find(|&(_, c)| c == '=').map(|(i, _)| i);
+    let eq = text
+        .char_indices()
+        .skip(1)
+        .find(|&(_, c)| c == '=')
+        .map(|(i, _)| i);
     match eq {
         Some(i) => {
             let key = text[..i].strip_suffix(':').unwrap_or(&text[..i]);
@@ -326,7 +337,9 @@ impl ParView {
             "formulafile" => self.formula_file = Some(value.to_string()),
             "formulaname" => self.formula_name = Some(value.to_string()),
             "maxiter" => match numbers(value).ok().and_then(|n| n.first().copied()) {
-                Some(v) if (2.0..=f64::from(u32::MAX)).contains(&v) => self.max_iter = Some(v as u32),
+                Some(v) if (2.0..=f64::from(u32::MAX)).contains(&v) => {
+                    self.max_iter = Some(v as u32)
+                }
                 _ => self.warn(arg, "needs a number of at least 2"),
             },
             "bailout" => match numbers(value).ok().and_then(|n| n.first().copied()) {
@@ -375,8 +388,14 @@ Rotated {
         let s = f.find("spiral").expect("Spiral");
         assert_eq!(s.comments, ["first comment", "second"]);
         let keys: Vec<&str> = s.args.iter().map(|a| a.key.as_str()).collect();
-        assert_eq!(keys, ["reset", "type", "corners", "params", "maxiter", "colors"]);
-        assert_eq!(s.get("colors").map(|a| a.value.as_str()), Some("000<3>zzzAAA"));
+        assert_eq!(
+            keys,
+            ["reset", "type", "corners", "params", "maxiter", "colors"]
+        );
+        assert_eq!(
+            s.get("colors").map(|a| a.value.as_str()),
+            Some("000<3>zzzAAA")
+        );
         assert_eq!(s.get("type").map(|a| a.pos), Some(Pos { line: 3, col: 14 }));
         let v = s.view();
         assert!(v.warnings.is_empty(), "{:?}", v.warnings);
@@ -439,8 +458,17 @@ Rotated {
     #[test]
     fn odd_input_does_not_panic() {
         for text in [
-            "", "{", "}", "A {", "A { = }", "A { \\", "A { ;", "A { é=ü }", "A { k== }",
-            "A { a=1\\\r\n b=2 }", "\u{1a}A { x }",
+            "",
+            "{",
+            "}",
+            "A {",
+            "A { = }",
+            "A { \\",
+            "A { ;",
+            "A { é=ü }",
+            "A { k== }",
+            "A { a=1\\\r\n b=2 }",
+            "\u{1a}A { x }",
         ] {
             let f = ParFile::parse(None, text);
             for e in &f.entries {

@@ -33,7 +33,11 @@ fn corpus_parses_with_located_errors() {
         return;
     };
     let files = frm_files(Path::new(&dir));
-    assert!(!files.is_empty(), "no .frm files in {}", Path::new(&dir).display());
+    assert!(
+        !files.is_empty(),
+        "no .frm files in {}",
+        Path::new(&dir).display()
+    );
     let (mut entries, mut ok) = (0usize, 0usize);
     let mut failures = Vec::new();
     for path in &files {
@@ -54,9 +58,16 @@ fn corpus_parses_with_located_errors() {
             }
         }
     }
-    eprintln!("{} files, {entries} entries, {ok} compiled, {} failed", files.len(), failures.len());
+    eprintln!(
+        "{} files, {entries} entries, {ok} compiled, {} failed",
+        files.len(),
+        failures.len()
+    );
     for f in &failures {
         eprintln!("  {f}");
     }
-    assert!(entries >= 500, "the corpus has only {entries} entries; the acceptance test needs 500");
+    assert!(
+        entries >= 500,
+        "the corpus has only {entries} entries; the acceptance test needs 500"
+    );
 }

@@ -1,0 +1,31 @@
+---
+source: crates/ff-formula/tests/ir_snapshots.rs
+expression: program.to_string()
+---
+program lambdafn_hyp (NOSYM)
+vars: pixel z bailout lim p1
+init:
+  %0 = load pixel
+  store z, %0
+  %1 = load bailout
+  %2 = call sqrt %1
+  store lim, %2
+body:
+  %3 = load z
+  %4 = call real %3
+  %5 = call abs %4
+  %6 = load lim
+  %7 = ge %5, %6
+  last %7
+  if %7 {
+    %8 = const (0.0, 0.0)
+    last %8
+  } else {
+    %9 = load p1
+    %10 = load z
+    %11 = call cosh %10
+    %12 = mul %9, %11
+    store z, %12
+    %13 = const (1.0, 0.0)
+    last %13
+  }

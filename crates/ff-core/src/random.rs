@@ -28,9 +28,7 @@ pub fn pixel_state(seed: u32, col: u32, row: u32) -> u32 {
 
 /// Advances `state` and returns the next random 32-bit word.
 pub fn next_u32(state: &mut u32) -> u32 {
-    *state = state
-        .wrapping_mul(747_796_405)
-        .wrapping_add(2_891_336_453);
+    *state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
     let s = *state;
     let word = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
     (word >> 22) ^ word

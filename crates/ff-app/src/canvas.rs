@@ -5,10 +5,11 @@
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Vec2};
 use eframe::egui_wgpu::{self, wgpu};
 use ff_color::{ColorPass, ColorSettings, Gradient};
+use ff_core::ir::ProgramParams;
 use ff_core::{Complex, Viewport};
-use ff_render::{GpuTimer, MandelbrotParams, MandelbrotPass, RenderTarget};
+use ff_render::{FormulaPass, GpuTimer, RenderTarget};
 
-use crate::document::{scroll_action, Document, ScrollAction, ScrollSource, ScrollUnit};
+use crate::document::{scroll_action, Document, ScrollAction, ScrollSource, ScrollUnit, Source};
 
 /// Render-target capacities are rounded up to this many pixels so that dragging a
 /// window edge does not reallocate GPU memory every frame.
@@ -18,16 +19,17 @@ const CAPACITY_STEP: u32 = 256;
 const STEP_ZOOM: f64 = 2.0;
 
 /// What the last render was made from.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct IterateKey {
     viewport: Viewport,
-    max_iter: u32,
+    source: Source,
+    params: ProgramParams,
 }
 
 /// GPU state behind the canvas.
 pub struct CanvasRenderer {
     render_state: egui_wgpu::RenderState,
-    iterate: MandelbrotPass,
+    iterate: FormulaPass,
     color: ColorPass,
     timer: Option<GpuTimer>,
     target: Option<RenderTarget>,
@@ -37,6 +39,8 @@ pub struct CanvasRenderer {
     max_pixels: u64,
     /// GPU time of the most recent timed frame, in milliseconds.
     pub last_gpu_ms: Option<f64>,
+    /// Why the last shader could not be built, if it could not.
+    pub error: Option<String>,
     /// Size actually rendered last, in pixels (smaller than the canvas only if the
     /// GPU cannot hold that many records).
     pub rendered_size: [u32; 2],
@@ -57,7 +61,7 @@ impl CanvasRenderer {
         let device = &render_state.device;
         let queue = &render_state.queue;
         Self {
-            iterate: MandelbrotPass::new(device),
+            iterate: FormulaPass::new(device),
             color: ColorPass::new(device, queue, &Gradient::forge()),
             timer: GpuTimer::new(device, queue),
             target: None,
@@ -66,6 +70,7 @@ impl CanvasRenderer {
             last_colors: None,
             max_pixels: RenderTarget::max_pixels(&device.limits()),
             last_gpu_ms: None,
+            error: None,
             rendered_size: [0, 0],
             render_state: render_state.clone(),
         }
@@ -138,16 +143,35 @@ impl CanvasRenderer {
         let target = self.target.as_ref()?;
         let texture = self.texture?;
 
+        let params = doc.formula_params(render_size);
         let key = IterateKey {
             viewport: Viewport::new(doc.view, render_size[0], render_size[1]),
-            max_iter: doc.max_iter(),
+            source: doc.source.clone(),
+            params: params.program.clone(),
         };
-        let iterate = self.last_iterate != Some(key);
+        let mut iterate = self.last_iterate.as_ref() != Some(&key);
         let recolor = iterate || self.last_colors != Some(doc.colors);
 
         let device = &self.render_state.device;
         let queue = &self.render_state.queue;
-        if recolor {
+        let shader = if iterate {
+            match self.iterate.shader(device, &doc.program(), &params.program) {
+                Ok(shader) => {
+                    self.error = None;
+                    Some(shader)
+                }
+                Err(e) => {
+                    // Keep showing the last image; the error goes on screen.
+                    self.error = Some(e.to_string());
+                    self.last_iterate = Some(key.clone());
+                    iterate = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if recolor && (iterate || self.last_iterate.is_some()) {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("canvas frame"),
             });
@@ -156,10 +180,9 @@ impl CanvasRenderer {
                 Some(w) => (Some(w.first), Some(w.last), Some(w.only)),
                 None => (None, None, None),
             };
-            let params = MandelbrotParams::from_viewport(&key.viewport, key.max_iter);
-            if iterate {
+            if let (true, Some(shader)) = (iterate, &shader) {
                 self.iterate
-                    .encode(device, queue, &mut encoder, target, &params, first);
+                    .encode(device, queue, &mut encoder, target, shader, &params, first);
             }
             self.color.encode(
                 device,
@@ -328,6 +351,15 @@ pub fn canvas_ui(
         Some(renderer) => {
             if let Some((texture, uv)) = renderer.prepare(doc, size_px) {
                 painter.image(texture, rect, uv, Color32::WHITE);
+            }
+            if let Some(error) = &renderer.error {
+                painter.text(
+                    rect.left_top() + Vec2::new(12.0, 12.0),
+                    egui::Align2::LEFT_TOP,
+                    error,
+                    egui::FontId::monospace(13.0),
+                    Color32::from_rgb(255, 120, 100),
+                );
             }
             if renderer.timer_pending() {
                 ui.ctx()

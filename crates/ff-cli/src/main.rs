@@ -9,8 +9,12 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use ff_cli::{parse_center_mag, BenchResult, HeadlessRenderer, RenderRequest};
-use ff_core::View;
+use ff_cli::cpu::{render_cpu, CpuPrecision};
+use ff_cli::{parse_center_mag, BenchResult, Fractal, HeadlessRenderer, RenderRequest};
+use ff_core::ir::{BailoutTest, Func};
+use ff_core::{Complex, Location};
+use ff_formula::builtins::{self, BUILTIN_TYPES};
+use ff_formula::FrmFile;
 use ff_render::BackendChoice;
 
 #[derive(Debug, Parser)]
@@ -22,13 +26,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Render the built-in Mandelbrot to a PNG (.par entries arrive in M1/M3).
+    /// Render to a PNG: a .par entry (`ff-cli render file.par entry`), a
+    /// built-in type (`--type julia`), or the Mandelbrot set by default.
     Render {
         #[command(flatten)]
         image: ImageArgs,
         /// Output PNG path.
         #[arg(short, long, default_value = "out.png")]
         output: PathBuf,
+        /// Render on the CPU with the formula interpreter instead of the GPU.
+        #[arg(long, value_parser = ["f32", "f64"])]
+        cpu: Option<String>,
     },
     /// Time the iterate and color passes (M0 target: 1920×1080 under 16 ms).
     Bench {
@@ -47,6 +55,22 @@ enum Command {
         #[arg(long)]
         markdown: bool,
     },
+    /// Parse and compile every formula in .frm files; report errors with line and column.
+    CheckFrm {
+        /// The .frm files.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Print every error, not just the totals.
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// List the built-in fractal types.
+    Types,
+    /// Print the WGSL shader generated for a type or a .par entry.
+    Shader {
+        #[command(flatten)]
+        fractal: FractalArgs,
+    },
     /// List the GPU adapters wgpu can see on each backend.
     Adapters,
     /// Compare two PNGs perceptually (SSIM on luma).
@@ -61,18 +85,104 @@ enum Command {
     },
 }
 
+/// What to render.
+#[derive(Debug, Args)]
+struct FractalArgs {
+    /// A .par file to take the image from.
+    par: Option<PathBuf>,
+    /// The entry in the .par file.
+    entry: Option<String>,
+    /// A built-in type instead of a .par entry (see `ff-cli types`).
+    #[arg(long = "type", conflicts_with = "par")]
+    type_name: Option<String>,
+    /// With --type: parameters as Fractint's params=, e.g. 0.3/0.6.
+    #[arg(long, requires = "type_name", allow_hyphen_values = true)]
+    params: Option<String>,
+    /// With --type: functions as Fractint's function=, e.g. sin/cos.
+    #[arg(long = "fn", requires = "type_name")]
+    functions: Option<String>,
+    /// With --type: the bailout value.
+    #[arg(long, requires = "type_name")]
+    bailout: Option<f64>,
+    /// With --type: the bailout test (mod, real, imag, or, and, manh, manr).
+    #[arg(long, requires = "type_name")]
+    bailoutest: Option<String>,
+    /// Extra directories to look for formula files in (after the .par file's own).
+    #[arg(long = "formula-dir")]
+    formula_dirs: Vec<PathBuf>,
+}
+
+impl FractalArgs {
+    /// The fractal and its default location and iteration limit.
+    fn fractal(&self) -> Result<Option<(Fractal, Location, Option<u32>)>> {
+        if let Some(par) = &self.par {
+            let Some(entry) = self.entry.as_deref() else {
+                bail!("name the entry to render after the .par file");
+            };
+            let r = ff_formats::disk::load_par_entry(par, entry, &self.formula_dirs)
+                .map_err(anyhow::Error::msg)?;
+            for w in &r.warnings {
+                eprintln!("warning: {}: {w}", par.display());
+            }
+            let max_iter = r.params.max_iter;
+            let fractal = Fractal {
+                title: r.title,
+                program: r.program,
+                params: r.params,
+            };
+            return Ok(Some((fractal, r.location, Some(max_iter))));
+        }
+        let Some(name) = &self.type_name else {
+            return Ok(None);
+        };
+        let Some(t) = builtins::find(name) else {
+            bail!("unknown type `{name}`; `ff-cli types` lists them");
+        };
+        let mut params = t.default_params();
+        if let Some(p) = &self.params {
+            let values = ff_formats::par::numbers(p).map_err(anyhow::Error::msg)?;
+            if values.len() > 10 {
+                bail!("--params takes at most 10 values");
+            }
+            let mut all = [0.0; 10];
+            all[..values.len()].copy_from_slice(&values);
+            params.p = std::array::from_fn(|i| Complex::new(all[2 * i], all[2 * i + 1]));
+        }
+        if let Some(fns) = &self.functions {
+            for (slot, name) in params.fns.iter_mut().zip(fns.split('/')) {
+                *slot = Func::fn_choice(&name.trim().to_ascii_lowercase())
+                    .with_context(|| format!("unknown function `{name}`"))?;
+            }
+        }
+        if let Some(b) = self.bailout {
+            params.bailout = b;
+        }
+        if let Some(test) = &self.bailoutest {
+            params.bailout_test = BailoutTest::from_name(&test.to_ascii_lowercase())
+                .with_context(|| format!("unknown bailout test `{test}`"))?;
+        }
+        let location = Location::Corners {
+            corners: t.corners,
+            third: None,
+        };
+        Ok(Some((Fractal::builtin_with(t, &params), location, None)))
+    }
+}
+
 #[derive(Debug, Args)]
 struct ImageArgs {
+    #[command(flatten)]
+    fractal: FractalArgs,
     /// Image width in pixels.
     #[arg(long, default_value_t = 1920)]
     width: u32,
     /// Image height in pixels.
     #[arg(long, default_value_t = 1080)]
     height: u32,
-    /// Location as Fractint's x/y/mag.
+    /// Location as Fractint's x/y/mag[/xmag[/rotation[/skew]]].
     #[arg(long, value_parser = parse_center_mag, allow_hyphen_values = true)]
-    center_mag: Option<View>,
-    /// Iteration limit (default: 500 at the default view, scaled with depth).
+    center_mag: Option<Location>,
+    /// Iteration limit (default: the .par file's, else 500 at the default view, scaled with depth).
     #[arg(long)]
     max_iter: Option<u32>,
     /// GPU backend: auto, vulkan, metal, dx12 or gl.
@@ -86,10 +196,20 @@ impl ImageArgs {
             bail!("width and height must be at least 1");
         }
         let mut req = RenderRequest::default_view(self.width, self.height);
-        if let Some(view) = self.center_mag {
-            req.view = view;
+        if let Some((fractal, location, max_iter)) = self.fractal.fractal()? {
+            req.fractal = fractal;
+            req.location = location;
+            req.max_iter = max_iter;
         }
-        req.max_iter = self.max_iter;
+        if let Some(location) = self.center_mag {
+            req.location = location;
+        }
+        if let Some(m) = self.max_iter {
+            req.max_iter = Some(m);
+        }
+        if req.max_iter() < 2 {
+            bail!("the iteration limit must be at least 2");
+        }
         Ok(req)
     }
 
@@ -117,10 +237,19 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Render { image, output } => {
+        Command::Render { image, output, cpu } => {
             let req = image.request()?;
-            let mut renderer = image.renderer()?;
-            let img = renderer.render(&req);
+            let img = match cpu.as_deref() {
+                Some(p) => render_cpu(
+                    &req,
+                    if p == "f32" {
+                        CpuPrecision::F32
+                    } else {
+                        CpuPrecision::F64
+                    },
+                ),
+                None => image.renderer()?.render(&req)?,
+            };
             if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)
                     .with_context(|| format!("creating {}", dir.display()))?;
@@ -128,8 +257,9 @@ fn run(cli: Cli) -> Result<()> {
             img.save(&output)
                 .with_context(|| format!("writing {}", output.display()))?;
             println!(
-                "wrote {} ({}×{}, max_iter {})",
+                "wrote {} ({}, {}×{}, max_iter {})",
                 output.display(),
+                req.fractal.title,
                 req.width,
                 req.height,
                 req.max_iter()
@@ -147,8 +277,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             let req = image.request()?;
             let mut renderer = image.renderer()?;
-            let result = renderer.bench(&req, warmup, frames);
-            print_bench(&result, markdown);
+            let result = renderer.bench(&req, warmup, frames)?;
+            print_bench(&req, &result, markdown);
             if let Some(limit) = max_median_ms {
                 if result.wall_ms.median > limit {
                     bail!(
@@ -157,6 +287,25 @@ fn run(cli: Cli) -> Result<()> {
                     );
                 }
             }
+        }
+        Command::CheckFrm { files, verbose } => check_frm(&files, verbose)?,
+        Command::Types => {
+            for t in BUILTIN_TYPES {
+                let fns = if t.fns > 0 {
+                    format!("  ({} fn)", t.fns)
+                } else {
+                    String::new()
+                };
+                println!("{:<16} {}{fns}", t.name, t.title);
+            }
+        }
+        Command::Shader { fractal } => {
+            let Some((f, _, _)) = fractal.fractal()? else {
+                bail!("give a .par entry or --type");
+            };
+            let bound = f.program.bind_fns(&f.params.fns);
+            let wgsl = ff_render::generate(&bound, ff_render::shader_options(&f.params))?;
+            print!("{wgsl}");
         }
         Command::Adapters => list_adapters(),
         Command::Compare { a, b, min_ssim } => {
@@ -180,7 +329,42 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn print_bench(r: &BenchResult, markdown: bool) {
+fn check_frm(files: &[PathBuf], verbose: bool) -> Result<()> {
+    let (mut total, mut failed) = (0usize, 0usize);
+    for path in files {
+        let text = ff_formats::disk::read_text(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let file = FrmFile::parse(name.as_deref(), &text);
+        let mut file_failed = 0;
+        for entry in &file.entries {
+            total += 1;
+            if let Err(e) = file.compile(entry) {
+                failed += 1;
+                file_failed += 1;
+                if verbose {
+                    println!("{e}");
+                }
+            }
+        }
+        println!(
+            "{}: {} formulas, {} with errors",
+            path.display(),
+            file.entries.len(),
+            file_failed
+        );
+    }
+    println!(
+        "total: {total} formulas, {} compiled, {failed} with errors",
+        total - failed
+    );
+    if failed > 0 && !verbose {
+        println!("(run with --verbose to see each error with its line and column)");
+    }
+    Ok(())
+}
+
+fn print_bench(req: &RenderRequest, r: &BenchResult, markdown: bool) {
     let fmt = |s: &ff_cli::Stats| {
         format!(
             "min {:.2}  median {:.2}  p95 {:.2}  mean {:.2} ms",
@@ -188,8 +372,8 @@ fn print_bench(r: &BenchResult, markdown: bool) {
         )
     };
     println!(
-        "{}×{} default view, max_iter {}, {} frames on {}",
-        r.size[0], r.size[1], r.max_iter, r.frames, r.adapter
+        "{}×{} {}, max_iter {}, {} frames on {}",
+        r.size[0], r.size[1], req.fractal.title, r.max_iter, r.frames, r.adapter
     );
     println!("wall (submit to done): {}", fmt(&r.wall_ms));
     match &r.gpu_ms {
@@ -202,12 +386,19 @@ fn print_bench(r: &BenchResult, markdown: bool) {
             .map_or("n/a".to_string(), |g| format!("{:.2}", g.median));
         println!();
         println!(
-            "| Adapter | Size | Max iter | Wall median (ms) | Wall p95 (ms) | GPU median (ms) |"
+            "| Adapter | Fractal | Size | Max iter | Wall median (ms) | Wall p95 (ms) | GPU median (ms) |"
         );
-        println!("| --- | --- | --- | --- | --- | --- |");
+        println!("| --- | --- | --- | --- | --- | --- | --- |");
         println!(
-            "| {} | {}×{} | {} | {:.2} | {:.2} | {} |",
-            r.adapter, r.size[0], r.size[1], r.max_iter, r.wall_ms.median, r.wall_ms.p95, gpu
+            "| {} | {} | {}×{} | {} | {:.2} | {:.2} | {} |",
+            r.adapter,
+            req.fractal.title,
+            r.size[0],
+            r.size[1],
+            r.max_iter,
+            r.wall_ms.median,
+            r.wall_ms.p95,
+            gpu
         );
     }
 }

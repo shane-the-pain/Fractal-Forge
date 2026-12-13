@@ -706,6 +706,20 @@ impl Program {
         found
     }
 
+    /// Whether the program applies the selectable bailout test (`bailtest`), so
+    /// [`ProgramParams::bailout`] and [`ProgramParams::bailout_test`] matter.
+    pub fn uses_bailtest(&self) -> bool {
+        let mut found = false;
+        let mut check = |s: &Stmt| {
+            if matches!(s, Stmt::Def(_, Op::BailTest(_))) {
+                found = true;
+            }
+        };
+        self.init.walk(&mut check);
+        self.body.walk(&mut check);
+        found
+    }
+
     /// A stable 64-bit fingerprint of the program text, for caching compiled shaders.
     pub fn fingerprint(&self) -> u64 {
         let mut h = Fnv1a::default();
@@ -943,7 +957,10 @@ mod tests {
 
     #[test]
     fn symmetry_and_bailout_names_parse() {
-        assert_eq!(Symmetry::from_tag("xaxis_noparm"), Some(Symmetry::XAxisNoParm));
+        assert_eq!(
+            Symmetry::from_tag("xaxis_noparm"),
+            Some(Symmetry::XAxisNoParm)
+        );
         assert_eq!(Symmetry::from_tag("bogus"), None);
         for s in [Symmetry::None, Symmetry::PiSym, Symmetry::Origin] {
             assert_eq!(Symmetry::from_tag(s.tag()), Some(s));

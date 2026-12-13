@@ -29,7 +29,7 @@ pub const LN2_HI: f32 = 0.6933594;
 /// See [`LN2_HI`].
 pub const LN2_LO: f32 = -0.00021219444;
 /// `log₂ e`.
-pub const LOG2E: f32 = 1.442695;
+pub const LOG2E: f32 = std::f32::consts::LOG2_E;
 /// `√½`.
 pub const SQRT_HALF: f32 = 0.70710677;
 /// `tan(3π/8)`.
@@ -213,13 +213,20 @@ mod tests {
 
     /// Largest error over `samples` points in `[lo, hi]`, in units of the f32
     /// spacing at the true value (with a floor for values near zero).
-    fn max_err(lo: f64, hi: f64, samples: u32, f: impl Fn(f32) -> f32, g: impl Fn(f64) -> f64) -> f64 {
+    fn max_err(
+        lo: f64,
+        hi: f64,
+        samples: u32,
+        f: impl Fn(f32) -> f32,
+        g: impl Fn(f64) -> f64,
+    ) -> f64 {
         let mut worst: f64 = 0.0;
         for i in 0..=samples {
             let x = (lo + (hi - lo) * f64::from(i) / f64::from(samples)) as f32;
             let want = g(f64::from(x));
             let got = f64::from(f(x));
-            let ulp = (want.abs().max(1e-6) * f64::from(f32::EPSILON)).max(f64::from(f32::MIN_POSITIVE));
+            let ulp =
+                (want.abs().max(1e-6) * f64::from(f32::EPSILON)).max(f64::from(f32::MIN_POSITIVE));
             worst = worst.max((got - want).abs() / ulp);
         }
         worst
@@ -249,7 +256,14 @@ mod tests {
     #[test]
     fn atan_family_is_accurate() {
         assert!(max_err(-100.0, 100.0, 20_001, atan, f64::atan) < 4.0);
-        for (y, x) in [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0), (0.3, -2.0), (5.0, 0.1)] {
+        for (y, x) in [
+            (1.0f32, 1.0f32),
+            (1.0, -1.0),
+            (-1.0, -1.0),
+            (-1.0, 1.0),
+            (0.3, -2.0),
+            (5.0, 0.1),
+        ] {
             let want = f64::from(y).atan2(f64::from(x));
             assert!((f64::from(atan2(y, x)) - want).abs() < 1e-6, "{y} {x}");
         }

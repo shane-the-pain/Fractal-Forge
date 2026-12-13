@@ -2,13 +2,17 @@
 
 //! The application shell: toolbar, docked panels, status bar.
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, RichText, Theme};
 use egui_dock::{DockArea, DockState, NodeIndex, Style as DockStyle, TabViewer};
 use ff_color::Mapping;
-use ff_core::{PrecisionMode, View, Viewport};
+use ff_core::ir::{BailoutTest, Func};
+use ff_core::{Location, PrecisionMode, Viewport};
 
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer};
-use crate::document::Document;
+use crate::document::{Document, Source};
+use crate::library::Library;
 use crate::theme;
 
 /// The dockable panels.
@@ -46,6 +50,7 @@ pub fn default_dock() -> DockState<Tab> {
 pub struct ForgeApp {
     dock: DockState<Tab>,
     doc: Document,
+    library: Library,
     renderer: Option<CanvasRenderer>,
     gpu_error: Option<String>,
     canvas: CanvasInfo,
@@ -61,8 +66,13 @@ impl std::fmt::Debug for ForgeApp {
 }
 
 impl ForgeApp {
-    /// Builds the app on eframe's wgpu device.
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// Builds the app on eframe's wgpu device, opening `file` (and its entry
+    /// `entry`) if given.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        file: Option<PathBuf>,
+        entry: Option<String>,
+    ) -> Self {
         theme::install(&cc.egui_ctx);
         let (renderer, gpu_error) = match cc.wgpu_render_state.as_ref() {
             Some(rs) => {
@@ -83,17 +93,39 @@ impl ForgeApp {
         if let Some(r) = &renderer {
             log::info!("GPU: {}", r.adapter_summary());
         }
-        Self {
+        let mut app = Self {
             dock: default_dock(),
             doc: Document::default(),
+            library: Library::default(),
             renderer,
             gpu_error,
             canvas: CanvasInfo::default(),
+        };
+        if let Some(file) = file {
+            app.library
+                .open_and_apply(&file, entry.as_deref(), &mut app.doc);
         }
+        app
     }
 
     fn reset_view(&mut self) {
-        self.doc.view = View::MANDELBROT_DEFAULT;
+        let corners = match &self.doc.source {
+            Source::Builtin(t) => t.corners,
+            Source::Formula { .. } => ff_formats::resolve::FORMULA_CORNERS,
+        };
+        self.doc.view = Location::Corners {
+            corners,
+            third: None,
+        }
+        .view();
+    }
+
+    fn open_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            self.library.open(&path);
+        }
     }
 
     fn zoom_centre(&mut self, factor: f64) {
@@ -121,6 +153,15 @@ impl ForgeApp {
                 .clicked()
             {
                 self.zoom_centre(0.5);
+            }
+            if let Some(other) = self.doc.counterpart() {
+                if ui
+                    .button(format!("⇄ {}", other.name))
+                    .on_hover_text("Mandelbrot/Julia toggle, using the point at the centre (Space)")
+                    .clicked()
+                {
+                    self.doc.toggle_julia();
+                }
             }
             ui.separator();
             ui.label(
@@ -188,9 +229,15 @@ impl ForgeApp {
 
 impl eframe::App for ForgeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Home)) {
-            self.reset_view();
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+                self.reset_view();
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Space)) {
+                self.doc.toggle_julia();
+            }
         }
+        self.open_dropped_files(ui.ctx());
         let bar = egui::Frame::new()
             .fill(theme::bar_fill(ui.ctx()))
             .inner_margin(egui::Margin::symmetric(10, 4));
@@ -205,6 +252,7 @@ impl eframe::App for ForgeApp {
 
         let mut viewer = Viewer {
             doc: &mut self.doc,
+            library: &mut self.library,
             renderer: self.renderer.as_mut(),
             gpu_error: self.gpu_error.as_deref(),
             canvas: &mut self.canvas,
@@ -223,6 +271,7 @@ impl eframe::App for ForgeApp {
 
 struct Viewer<'a> {
     doc: &'a mut Document,
+    library: &'a mut Library,
     renderer: Option<&'a mut CanvasRenderer>,
     gpu_error: Option<&'a str>,
     canvas: &'a mut CanvasInfo,
@@ -245,8 +294,11 @@ impl TabViewer for Viewer<'_> {
                 *self.canvas =
                     canvas_ui(ui, self.doc, self.renderer.as_deref_mut(), self.gpu_error);
             }
-            Tab::Library => library_ui(ui),
-            Tab::Inspector => inspector_ui(ui, self.doc),
+            Tab::Library => self.library.ui(ui, self.doc),
+            Tab::Inspector => {
+                self.library.message_ui(ui);
+                inspector_ui(ui, self.doc);
+            }
         }
     }
 
@@ -270,61 +322,11 @@ fn soon(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).weak().italics());
 }
 
-fn library_ui(ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new("Classic types")
-        .default_open(true)
-        .show(ui, |ui| {
-            let _ = ui
-                .selectable_label(true, "mandel")
-                .on_hover_text("The Mandelbrot set");
-            soon(ui, "julia, burning ship, newton… in M1");
-        });
-    egui::CollapsingHeader::new("Formula files (.frm)")
-        .default_open(true)
-        .show(ui, |ui| soon(ui, "Arrive in M1"));
-    egui::CollapsingHeader::new("Parameter files (.par)")
-        .default_open(true)
-        .show(ui, |ui| soon(ui, "Arrive in M3"));
-    egui::CollapsingHeader::new("L-systems, IFS, attractors")
-        .default_open(false)
-        .show(ui, |ui| soon(ui, "Arrive in M6"));
-    egui::CollapsingHeader::new("Bookmarks and history")
-        .default_open(false)
-        .show(ui, |ui| soon(ui, "Arrive in M5"));
-}
-
 fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document) {
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Parameters")
         .default_open(true)
-        .show(ui, |ui| {
-            egui::Grid::new("params").num_columns(2).show(ui, |ui| {
-                ui.label("Type");
-                ui.label("mandel");
-                ui.end_row();
-                ui.label("Max iterations")
-                    .on_hover_text("Drag to scrub, or type a value");
-                ui.add(
-                    egui::DragValue::new(&mut doc.base_max_iter)
-                        .speed(5.0)
-                        .range(16..=1_000_000),
-                );
-                ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut doc.auto_max_iter, "Scale with depth")
-                    .on_hover_text("Raise max iterations as you zoom in");
-                ui.end_row();
-                if doc.auto_max_iter {
-                    ui.label("In use");
-                    ui.label(doc.max_iter().to_string());
-                    ui.end_row();
-                }
-                ui.label("Bailout");
-                ui.label("|z|² > 10⁶");
-                ui.end_row();
-            });
-        });
+        .show(ui, |ui| parameters_ui(ui, doc));
     egui::CollapsingHeader::new("Location")
         .default_open(true)
         .show(ui, |ui| {
@@ -393,6 +395,103 @@ fn inspector_ui(ui: &mut egui::Ui, doc: &mut Document) {
             });
             soon(ui, "Recoloring never re-iterates. Palettes, cycling and inside/outside modes arrive in M2.");
         });
+}
+
+fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
+    let builtin = doc.builtin();
+    egui::Grid::new("params").num_columns(2).show(ui, |ui| {
+        ui.label("Type");
+        ui.label(RichText::new(doc.title()).strong());
+        ui.end_row();
+
+        // p1..p3 for built-in types (only those the type uses), p1..p5 for formulas.
+        let labels: Vec<(usize, String)> = match builtin {
+            Some(t) => (0..6)
+                .filter(|&i| !t.params[i].is_empty())
+                .map(|i| (i, t.params[i].to_string()))
+                .collect(),
+            None => (0..10)
+                .map(|i| {
+                    (
+                        i,
+                        format!("p{} ({})", i / 2 + 1, if i % 2 == 0 { "re" } else { "im" }),
+                    )
+                })
+                .collect(),
+        };
+        for (i, label) in labels {
+            ui.label(label);
+            let c = &mut doc.params.p[i / 2];
+            let v = if i % 2 == 0 { &mut c.re } else { &mut c.im };
+            ui.add(egui::DragValue::new(v).speed(0.001).max_decimals(12));
+            ui.end_row();
+        }
+
+        for slot in 0..doc.fn_count().min(4) {
+            ui.label(format!("fn{}", slot + 1));
+            let current = doc.params.fns[slot];
+            egui::ComboBox::from_id_salt(("fn", slot))
+                .selected_text(current.name())
+                .show_ui(ui, |ui| {
+                    for f in Func::FN_CHOICES {
+                        ui.selectable_value(&mut doc.params.fns[slot], f, f.name());
+                    }
+                });
+            ui.end_row();
+        }
+
+        // User formulas test for escape themselves unless they call `bailtest`.
+        let uses_bailout = builtin.is_some() || doc.program().uses_bailtest();
+        if uses_bailout {
+            ui.label("Bailout");
+            ui.add(
+                egui::DragValue::new(&mut doc.params.bailout)
+                    .speed(0.5)
+                    .range(1.0..=1e12),
+            );
+            ui.end_row();
+        }
+        if uses_bailout && builtin.is_none_or(|t| t.bailout_tests) {
+            ui.label("Bailout test");
+            egui::ComboBox::from_id_salt("bailoutest")
+                .selected_text(doc.params.bailout_test.name())
+                .show_ui(ui, |ui| {
+                    for t in BailoutTest::ALL {
+                        ui.selectable_value(&mut doc.params.bailout_test, t, t.name());
+                    }
+                });
+            ui.end_row();
+        }
+
+        ui.label("Max iterations")
+            .on_hover_text("Drag to scrub, or type a value");
+        ui.add(
+            egui::DragValue::new(&mut doc.base_max_iter)
+                .speed(5.0)
+                .range(2..=10_000_000),
+        );
+        ui.end_row();
+        ui.label("");
+        ui.checkbox(&mut doc.auto_max_iter, "Scale with depth")
+            .on_hover_text("Raise max iterations as you zoom in");
+        ui.end_row();
+        if doc.auto_max_iter {
+            ui.label("In use");
+            ui.label(doc.max_iter().to_string());
+            ui.end_row();
+        }
+    });
+    if let Some(t) = builtin {
+        if ui
+            .button("Reset parameters")
+            .on_hover_text("Back to the type's defaults")
+            .clicked()
+        {
+            let fns = doc.params.fns;
+            doc.params = t.default_params();
+            doc.params.fns = fns;
+        }
+    }
 }
 
 #[cfg(test)]

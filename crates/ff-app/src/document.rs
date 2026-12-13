@@ -2,11 +2,49 @@
 
 //! The document: everything that defines the image, independent of the GUI.
 
+use std::sync::Arc;
+
 use ff_color::ColorSettings;
-use ff_core::{View, DEFAULT_MAX_ITER};
+use ff_core::ir::{FrameConsts, Program, ProgramParams};
+use ff_core::{Location, View, Viewport, DEFAULT_MAX_ITER};
+use ff_formula::builtins::{self, BuiltinType};
+use ff_render::FormulaParams;
+
+/// Where the program comes from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A built-in type.
+    Builtin(&'static BuiltinType),
+    /// A formula from a file.
+    Formula {
+        /// The compiled formula, `fn` slots unbound.
+        program: Arc<Program>,
+        /// The file it came from, for display.
+        file: String,
+    },
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Source::Builtin(a), Source::Builtin(b)) => a.name == b.name,
+            (
+                Source::Formula {
+                    program: a,
+                    file: fa,
+                },
+                Source::Formula {
+                    program: b,
+                    file: fb,
+                },
+            ) => Arc::ptr_eq(a, b) && fa == fb,
+            _ => false,
+        }
+    }
+}
 
 /// What is being explored.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     /// Location.
     pub view: View,
@@ -16,15 +54,22 @@ pub struct Document {
     pub auto_max_iter: bool,
     /// Color pass settings.
     pub colors: ColorSettings,
+    /// The fractal type or formula.
+    pub source: Source,
+    /// Parameters as the user set them (the type's rules apply on top).
+    pub params: ProgramParams,
 }
 
 impl Default for Document {
     fn default() -> Self {
+        let mandel = builtins::find("mandel").expect("mandel is built in");
         Self {
             view: View::MANDELBROT_DEFAULT,
             base_max_iter: DEFAULT_MAX_ITER,
             auto_max_iter: true,
             colors: ColorSettings::default(),
+            source: Source::Builtin(mandel),
+            params: mandel.default_params(),
         }
     }
 }
@@ -36,6 +81,153 @@ impl Document {
             self.view.auto_max_iter(self.base_max_iter)
         } else {
             self.base_max_iter
+        }
+    }
+
+    /// The built-in type, if the source is one.
+    pub fn builtin(&self) -> Option<&'static BuiltinType> {
+        match self.source {
+            Source::Builtin(t) => Some(t),
+            Source::Formula { .. } => None,
+        }
+    }
+
+    /// The type or formula name, for display.
+    pub fn title(&self) -> String {
+        match &self.source {
+            Source::Builtin(t) => t.title.to_string(),
+            Source::Formula { program, file } => format!("{} ({file})", program.name),
+        }
+    }
+
+    /// The program to run, `fn` slots unbound.
+    pub fn program(&self) -> Arc<Program> {
+        match &self.source {
+            Source::Builtin(t) => t.program(&self.params.fns),
+            Source::Formula { program, .. } => Arc::clone(program),
+        }
+    }
+
+    /// How many `fn` slots the program uses.
+    pub fn fn_count(&self) -> usize {
+        match &self.source {
+            Source::Builtin(t) => t.fns,
+            Source::Formula { program, .. } => usize::from(program.fn_slots),
+        }
+    }
+
+    /// The parameters the renderer uses.
+    pub fn effective_params(&self) -> ProgramParams {
+        let mut p = match self.source {
+            Source::Builtin(t) => t.effective_params(&self.params),
+            Source::Formula { .. } => self.params.clone(),
+        };
+        p.max_iter = self.max_iter();
+        p
+    }
+
+    /// Everything the iterate pass needs for a canvas of `size` pixels.
+    pub fn formula_params(&self, size: [u32; 2]) -> FormulaParams {
+        let viewport = Viewport::new(self.view, size[0], size[1]);
+        FormulaParams {
+            map: viewport.pixel_map(),
+            program: self.effective_params(),
+            frame: FrameConsts {
+                size,
+                center: self.view.center,
+                magxmag: [self.view.mag, 1.0],
+                rotskew: [0.0, 0.0],
+            },
+        }
+    }
+
+    /// Switches to a built-in type with its default parameters and view.
+    pub fn set_builtin(&mut self, t: &'static BuiltinType) {
+        self.source = Source::Builtin(t);
+        self.params = t.default_params();
+        self.params.max_iter = self.base_max_iter;
+        self.view = Location::Corners {
+            corners: t.corners,
+            third: None,
+        }
+        .view();
+    }
+
+    /// Switches to a formula with default parameters at Fractint's formula view.
+    pub fn set_formula(&mut self, program: Arc<Program>, file: String) {
+        self.source = Source::Formula { program, file };
+        self.params = ProgramParams::default();
+        self.view = Location::Corners {
+            corners: ff_formats::resolve::FORMULA_CORNERS,
+            third: None,
+        }
+        .view();
+    }
+
+    /// Applies a resolved `.par` entry.
+    pub fn apply_resolved(&mut self, r: &ff_formats::Resolved) {
+        self.source = match r.builtin {
+            Some(t) => Source::Builtin(t),
+            None => Source::Formula {
+                program: Arc::clone(&r.program),
+                file: r.formula_file.clone().unwrap_or_default(),
+            },
+        };
+        self.params = r.params.clone();
+        self.view = r.location.view();
+        self.base_max_iter = r.params.max_iter;
+        self.auto_max_iter = false;
+    }
+
+    /// The type to switch to with the Mandelbrot/Julia toggle, if any.
+    pub fn counterpart(&self) -> Option<&'static BuiltinType> {
+        let t = self.builtin()?;
+        t.julia.or(t.mandel).and_then(builtins::find)
+    }
+
+    /// Fractint's Mandelbrot/Julia toggle: from a Mandelbrot-form type, the
+    /// Julia set for the point at the centre of the view; back again, the
+    /// Mandelbrot form with that point in view.
+    pub fn toggle_julia(&mut self) {
+        let Some(other) = self.counterpart() else {
+            return;
+        };
+        let Some(current) = self.builtin() else {
+            return;
+        };
+        let fns = self.params.fns;
+        let point = self.view.center;
+        if current.mandel_form {
+            let mut params = other.default_params();
+            params.p[0] = point;
+            params.p[1..].copy_from_slice(&self.params.p[1..]);
+            params.fns = fns;
+            params.bailout = self.params.bailout;
+            params.bailout_test = self.params.bailout_test;
+            self.source = Source::Builtin(other);
+            self.params = params;
+            self.view = Location::Corners {
+                corners: other.corners,
+                third: None,
+            }
+            .view();
+        } else {
+            let julia_point = self.params.p[0];
+            let mut params = other.default_params();
+            params.p[1..].copy_from_slice(&self.params.p[1..]);
+            params.fns = fns;
+            params.bailout = self.params.bailout;
+            params.bailout_test = self.params.bailout_test;
+            self.source = Source::Builtin(other);
+            self.params = params;
+            let mut view = Location::Corners {
+                corners: other.corners,
+                third: None,
+            }
+            .view();
+            view.center = julia_point;
+            view.mag *= 4.0;
+            self.view = view;
         }
     }
 
@@ -148,6 +340,27 @@ pub fn scroll_action(
 mod tests {
     use super::*;
     use ff_core::Complex;
+
+    #[test]
+    fn types_switch_and_julia_toggles() {
+        let mut d = Document::default();
+        assert_eq!(d.title(), "Mandelbrot");
+        d.view.center = Complex::new(-0.75, 0.1);
+        d.toggle_julia();
+        assert_eq!(d.builtin().map(|t| t.name), Some("julia"));
+        assert_eq!(d.params.p[0], Complex::new(-0.75, 0.1));
+        assert!(!d.effective_params().ismand);
+        d.toggle_julia();
+        assert_eq!(d.builtin().map(|t| t.name), Some("mandel"));
+        assert_eq!(d.view.center, Complex::new(-0.75, 0.1));
+        let newton = builtins::find("newton").unwrap();
+        d.set_builtin(newton);
+        assert_eq!(d.counterpart().map(|t| t.name), None);
+        assert_eq!(d.program().name, "newton");
+        let fp = d.formula_params([64, 48]);
+        assert_eq!(fp.map.size, [64, 48]);
+        assert_eq!(fp.program.max_iter, d.max_iter());
+    }
 
     #[test]
     fn default_document() {

@@ -31,6 +31,8 @@ pub struct Resolved {
     pub location: Location,
     /// The built-in type, unless this is a formula.
     pub builtin: Option<&'static BuiltinType>,
+    /// For a formula: the file it came from.
+    pub formula_file: Option<String>,
     /// Settings that were ignored.
     pub warnings: Vec<String>,
 }
@@ -96,6 +98,7 @@ pub fn resolve_builtin(t: &'static BuiltinType, view: &ParView) -> Resolved {
             third: None,
         }),
         builtin: Some(t),
+        formula_file: None,
         warnings,
     }
 }
@@ -110,17 +113,25 @@ pub fn resolve(
 ) -> Result<Resolved, ResolveError> {
     let type_name = view.fractal_type.as_deref().unwrap_or("mandel");
     if type_name != "formula" {
-        let t = builtins::find(type_name).ok_or_else(|| ResolveError::UnknownType(type_name.to_string()))?;
+        let t = builtins::find(type_name)
+            .ok_or_else(|| ResolveError::UnknownType(type_name.to_string()))?;
         return Ok(resolve_builtin(t, view));
     }
 
-    let name = view
-        .formula_name
-        .as_deref()
-        .ok_or_else(|| ResolveError::MissingFormula("`type=formula` needs `formulaname=`".into()))?;
+    let name = view.formula_name.as_deref().ok_or_else(|| {
+        ResolveError::MissingFormula("`type=formula` needs `formulaname=`".into())
+    })?;
     let (program, source) = if embedded.find(name).is_some() {
-        let p = embedded.compile_named(name).map_err(ResolveError::Formula)?;
-        (p, "this file".to_string())
+        let p = embedded
+            .compile_named(name)
+            .map_err(ResolveError::Formula)?;
+        (
+            p,
+            embedded
+                .file_name
+                .clone()
+                .unwrap_or_else(|| "this file".to_string()),
+        )
     } else {
         let file_name = view.formula_file.as_deref().unwrap_or("fractint.frm");
         let file = open_frm(file_name).map_err(ResolveError::MissingFormula)?;
@@ -150,6 +161,7 @@ pub fn resolve(
             third: None,
         }),
         builtin: None,
+        formula_file: Some(source),
         warnings,
     })
 }
@@ -171,7 +183,10 @@ frm:Squarer { z = pixel: z = sqr(z) + p1, |z| <= 4 }
 
     fn open(name: &str) -> Result<FrmFile, String> {
         match name {
-            "mine.frm" => Ok(FrmFile::parse(Some(name), "Cuber { z = pixel: z = z^3 + p1, |z| <= 4 }")),
+            "mine.frm" => Ok(FrmFile::parse(
+                Some(name),
+                "Cuber { z = pixel: z = z^3 + p1, |z| <= 4 }",
+            )),
             _ => Err(format!("cannot open `{name}`")),
         }
     }
@@ -199,11 +214,15 @@ frm:Squarer { z = pixel: z = sqr(z) + p1, |z| <= 4 }
     #[test]
     fn formulas_come_from_the_file_or_a_formula_file() {
         let e = get("Embedded").unwrap();
-        assert_eq!(e.title, "Squarer (this file)");
+        assert_eq!(e.title, "Squarer (t.par)");
+        assert_eq!(e.formula_file.as_deref(), Some("t.par"));
         assert_eq!(e.params.p[1], Complex::new(3.0, 0.0));
         let x = get("External").unwrap();
         assert_eq!(x.title, "Cuber (mine.frm)");
-        assert!(matches!(get("Missing"), Err(ResolveError::MissingFormula(_))));
+        assert!(matches!(
+            get("Missing"),
+            Err(ResolveError::MissingFormula(_))
+        ));
         assert!(matches!(get("Unknown"), Err(ResolveError::UnknownType(_))));
     }
 }

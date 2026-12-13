@@ -9,13 +9,14 @@ members = [
     "crates/ff-app",
     "crates/ff-cli",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/shane-the-pain/fractal-forge"
+repository = "https://github.com/shane-the-pain/Fractal-Forge"
 publish = false
 
 [workspace.dependencies]
@@ -23,6 +24,7 @@ publish = false
 # using another (cargo warns about unused dependencies).
 ff-core = { path = "crates/ff-core" }
 ff-formula = { path = "crates/ff-formula" }
+ff-formats = { path = "crates/ff-formats" }
 ff-render = { path = "crates/ff-render" }
 ff-color = { path = "crates/ff-color" }
 
@@ -37,6 +39,7 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
+insta = "1"
 half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"

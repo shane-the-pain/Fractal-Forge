@@ -224,11 +224,15 @@ impl Location {
     pub fn is_plain(&self) -> bool {
         match *self {
             Location::CenterMag {
-                xmag, rotation, skew, ..
+                xmag,
+                rotation,
+                skew,
+                ..
             } => (xmag == 1.0 || xmag == 0.0) && rotation == 0.0 && skew == 0.0,
             Location::Corners { corners, third } => {
                 let [xmin, xmax, ymin, ymax] = corners;
-                let square = ((xmax - xmin) * 0.75 - (ymax - ymin)).abs() <= 1e-9 * (ymax - ymin).abs();
+                let square =
+                    ((xmax - xmin) * 0.75 - (ymax - ymin)).abs() <= 1e-9 * (ymax - ymin).abs();
                 square && third.is_none_or(|t| t == [xmin, ymin])
             }
         }
@@ -244,7 +248,10 @@ impl Location {
                 rotation,
                 skew,
                 ..
-            } => ([mag, if xmag == 0.0 { 1.0 } else { xmag }], [rotation, skew]),
+            } => (
+                [mag, if xmag == 0.0 { 1.0 } else { xmag }],
+                [rotation, skew],
+            ),
             Location::Corners { .. } => ([self.view().mag, 1.0], [0.0, 0.0]),
         }
     }
@@ -317,7 +324,12 @@ impl PixelMap {
         let top_left = rot(-w + h * t, h);
         let bottom_right = rot(w - h * t, -h);
         let bottom_left = rot(-w - h * t, -h);
-        Self::fit(size, center, bottom_right - bottom_left, top_left - bottom_left)
+        Self::fit(
+            size,
+            center,
+            bottom_right - bottom_left,
+            top_left - bottom_left,
+        )
     }
 
     /// The map for Fractint's `corners=xmin/xmax/ymin/ymax[/x3rd/y3rd]`, where
@@ -449,11 +461,15 @@ mod tests {
         for &(x, y) in &[(0.0, 0.0), (640.5, 100.25), (1280.0, 720.0)] {
             let a = vp.pixel_to_complex(x, y);
             for b in [map.to_complex(x, y), from_cm.to_complex(x, y)] {
-                assert!(close(a.re, b.re, 1e-12) && close(a.im, b.im, 1e-12), "{a:?} {b:?}");
+                assert!(
+                    close(a.re, b.re, 1e-12) && close(a.im, b.im, 1e-12),
+                    "{a:?} {b:?}"
+                );
             }
         }
         let tall = Viewport::new(View::MANDELBROT_DEFAULT, 300, 900);
-        let tall_cm = PixelMap::from_center_mag([300, 900], tall.view.center, 2.0 / 3.0, 0.0, 0.0, 0.0);
+        let tall_cm =
+            PixelMap::from_center_mag([300, 900], tall.view.center, 2.0 / 3.0, 0.0, 0.0, 0.0);
         assert!(close(tall.pixel_step(), tall_cm.step_x.re, 1e-12));
         assert!(close(tall.pixel_step(), tall_cm.step_y.im, 1e-12));
     }
@@ -476,9 +492,23 @@ mod tests {
     fn corners_and_center_mag_agree() {
         // Fractint's default Mandelbrot corners, on a 4:3 image.
         let a = PixelMap::from_corners([640, 480], [-2.5, 1.5, -1.5, 1.5], None);
-        let b = PixelMap::from_center_mag([640, 480], Complex::new(-0.5, 0.0), 2.0 / 3.0, 1.0, 0.0, 0.0);
-        for (p, q) in [(a.step_x, b.step_x), (a.step_y, b.step_y), (a.center, b.center)] {
-            assert!(close(p.re, q.re, 1e-12) && close(p.im, q.im, 1e-12), "{p:?} {q:?}");
+        let b = PixelMap::from_center_mag(
+            [640, 480],
+            Complex::new(-0.5, 0.0),
+            2.0 / 3.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        for (p, q) in [
+            (a.step_x, b.step_x),
+            (a.step_y, b.step_y),
+            (a.center, b.center),
+        ] {
+            assert!(
+                close(p.re, q.re, 1e-12) && close(p.im, q.im, 1e-12),
+                "{p:?} {q:?}"
+            );
         }
         let tl = a.to_complex(0.0, 0.0);
         assert!(close(tl.re, -2.5, 1e-12) && close(tl.im, 1.5, 1e-12));
@@ -506,8 +536,15 @@ mod tests {
         let br = s.to_complex(400.0, 300.0);
         let bl = s.to_complex(0.0, 300.0);
         let c = PixelMap::from_corners(size, [tl.re, br.re, br.im, tl.im], Some([bl.re, bl.im]));
-        for (p, q) in [(c.step_x, s.step_x), (c.step_y, s.step_y), (c.center, s.center)] {
-            assert!(close(p.re, q.re, 1e-9) && close(p.im, q.im, 1e-9), "{p:?} {q:?}");
+        for (p, q) in [
+            (c.step_x, s.step_x),
+            (c.step_y, s.step_y),
+            (c.center, s.center),
+        ] {
+            assert!(
+                close(p.re, q.re, 1e-9) && close(p.im, q.im, 1e-9),
+                "{p:?} {q:?}"
+            );
         }
     }
 

@@ -230,7 +230,9 @@ impl FormulaPass {
         let validation = pollster::block_on(validation.pop());
         let internal = pollster::block_on(internal.pop());
         match validation.or(internal) {
-            Some(e) => Err(CodegenError(format!("the GPU driver rejected `{name}`: {e}"))),
+            Some(e) => Err(CodegenError(format!(
+                "the GPU driver rejected `{name}`: {e}"
+            ))),
             None => Ok(pipeline),
         }
     }

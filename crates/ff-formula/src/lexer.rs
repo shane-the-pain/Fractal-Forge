@@ -292,13 +292,11 @@ impl Lexer {
                 )),
                 // Fractint requires a statement end after else/endif; `}` is
                 // accepted too.
-                _ if matches!(next, None | Some(',' | '\n' | ':' | '}')) => {
-                    Ok(if name == "else" {
-                        TokKind::Else
-                    } else {
-                        TokKind::Endif
-                    })
-                }
+                _ if matches!(next, None | Some(',' | '\n' | ':' | '}')) => Ok(if name == "else" {
+                    TokKind::Else
+                } else {
+                    TokKind::Endif
+                }),
                 _ => Err(err(
                     pos,
                     format!("nothing may follow `{name}` on the same statement"),
@@ -523,7 +521,13 @@ mod tests {
     #[test]
     fn numbers_and_complex_constants() {
         // Spaces are dropped before lexing, so `1 000` is one number.
-        for (src, v) in [("1.5e3", 1500.0), (".5", 0.5), ("2.", 2.0), ("1e-2", 0.01), ("1 000", 1000.0)] {
+        for (src, v) in [
+            ("1.5e3", 1500.0),
+            (".5", 0.5),
+            ("2.", 2.0),
+            ("1e-2", 0.01),
+            ("1 000", 1000.0),
+        ] {
             assert_eq!(kinds(&format!("{src} }}")), vec![Num(v), End], "{src}");
         }
         assert_eq!(
@@ -563,7 +567,9 @@ mod tests {
         assert!(lex_err("z = a & b }").message.contains("unknown operator"));
         assert!(lex_err("z = a ! b }").message.contains("unknown operator"));
         assert!(lex_err("z = z.x }").message.contains("cannot contain"));
-        assert!(lex_err("z = 1.2.3 }").message.contains("second decimal point"));
+        assert!(lex_err("z = 1.2.3 }")
+            .message
+            .contains("second decimal point"));
         assert!(lex_err("z = 1e }").message.contains("exponent"));
         assert!(lex_err("z = $ }").message.contains("not allowed"));
         assert!(lex_err("z = 1").message.contains("closing"));

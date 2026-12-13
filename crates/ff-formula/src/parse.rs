@@ -24,7 +24,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use ff_core::ir::{BinOp, Block, Func, Op, Predef, Program, Stmt, Symmetry, Val, Var, VarInfo, VarKind};
+use ff_core::ir::{
+    BinOp, Block, Func, Op, Predef, Program, Stmt, Symmetry, Val, Var, VarInfo, VarKind,
+};
 use ff_core::Complex;
 
 use crate::lexer::{TokKind, Token};
@@ -251,7 +253,11 @@ fn statements(tokens: &[Token]) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     (init, body)
 }
 
-fn nest(tokens: &[Token], stmts: &[Range<usize>], i: &mut usize) -> Result<Vec<Node>, FormulaError> {
+fn nest(
+    tokens: &[Token],
+    stmts: &[Range<usize>],
+    i: &mut usize,
+) -> Result<Vec<Node>, FormulaError> {
     let mut out = Vec::new();
     while let Some(range) = stmts.get(*i) {
         let first = &tokens[range.start];
@@ -334,8 +340,20 @@ fn prioritize(tokens: &[Token]) -> Vec<PrioOp> {
     // between a load and `^`, so `a^-b` reads as `a^(-b)`.
     for tok in tokens {
         let level = 15 * (paren + equals);
-        let after_pow = matches!(ops.last(), Some(PrioOp { op: RpnOp::Bin(BinOp::Pow), .. }));
-        let mut push = |op, prio: i32| ops.push(PrioOp { op, prio: 2 * prio, pos: tok.pos });
+        let after_pow = matches!(
+            ops.last(),
+            Some(PrioOp {
+                op: RpnOp::Bin(BinOp::Pow),
+                ..
+            })
+        );
+        let mut push = |op, prio: i32| {
+            ops.push(PrioOp {
+                op,
+                prio: 2 * prio,
+                pos: tok.pos,
+            })
+        };
         match &tok.kind {
             Num(v) => {
                 push(RpnOp::LoadConst(*v, 0.0), 1 - level);
@@ -490,7 +508,12 @@ impl Lowerer<'_> {
         }
     }
 
-    fn pop(&mut self, out: &mut Vec<Stmt>, stack: &mut SymStack, pos: Pos) -> Result<Val, FormulaError> {
+    fn pop(
+        &mut self,
+        out: &mut Vec<Stmt>,
+        stack: &mut SymStack,
+        pos: Pos,
+    ) -> Result<Val, FormulaError> {
         let slot = stack
             .pop()
             .ok_or_else(|| err(pos, "this operator is missing an operand"))?;
@@ -551,7 +574,9 @@ impl Lowerer<'_> {
                         }
                         other => match Func::callable(other, self.builtin) {
                             Some(f) => Op::Call(f, a),
-                            None => return Err(err(pos, format!("`{other}` is not a known function"))),
+                            None => {
+                                return Err(err(pos, format!("`{other}` is not a known function")))
+                            }
                         },
                     }
                 }
@@ -577,7 +602,12 @@ impl Lowerer<'_> {
         (ops, order)
     }
 
-    fn statement_value(&mut self, out: &mut Vec<Stmt>, stack: &mut SymStack, range: &Range<usize>) -> Result<Val, FormulaError> {
+    fn statement_value(
+        &mut self,
+        out: &mut Vec<Stmt>,
+        stack: &mut SymStack,
+        range: &Range<usize>,
+    ) -> Result<Val, FormulaError> {
         self.top(out, stack)
             .ok_or_else(|| err(self.tokens[range.start].pos, "this statement has no value"))
     }
@@ -646,7 +676,12 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    fn lower_block(&mut self, nodes: &[Node], tail: bool, mut prev: Option<Val>) -> Result<Block, FormulaError> {
+    fn lower_block(
+        &mut self,
+        nodes: &[Node],
+        tail: bool,
+        mut prev: Option<Val>,
+    ) -> Result<Block, FormulaError> {
         let mut out = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
             let is_tail = tail && i + 1 == nodes.len();
@@ -847,10 +882,22 @@ mod tests {
             ("z |z|\n}", (1, 3), "expected an operator"),
             ("z + 1 = 2 }", (1, 7), "`=` must follow a variable"),
             ("1 = 2 }", (1, 3), "`=` must follow a variable"),
-            ("z = 1\n if (z)\n z = 2\n}", (4, 1), "without a matching `endif`"),
+            (
+                "z = 1\n if (z)\n z = 2\n}",
+                (4, 1),
+                "without a matching `endif`",
+            ),
             ("endif\n }", (1, 1), "`endif` without"),
-            ("if (z)\n else\n elseif (z)\n endif }", (3, 2), "only `endif`"),
-            ("if (z)\n z = 1:\n endif }", (2, 7), "needs its `endif` before `:`"),
+            (
+                "if (z)\n else\n elseif (z)\n endif }",
+                (3, 2),
+                "only `endif`",
+            ),
+            (
+                "if (z)\n z = 1:\n endif }",
+                (2, 7),
+                "needs its `endif` before `:`",
+            ),
             ("z = 1: z = 2: z = 3 }", (1, 13), "only one `:`"),
             ("z = (1) if (z)\n endif }", (1, 9), "must start a statement"),
             ("}", (1, 1), "empty"),
