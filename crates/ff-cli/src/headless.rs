@@ -548,6 +548,8 @@ pub struct HeadlessRenderer {
     /// enough that no single dispatch runs long enough to trip a GPU
     /// watchdog. Point sampling depends on it (each batch reseeds).
     pub drawn_batch_units: u64,
+    /// The target movie frames render into, kept between frames.
+    frame_target: Option<([u32; 2], RenderTarget)>,
 }
 
 /// [`HeadlessRenderer::drawn_batch_units`] by default.
@@ -574,6 +576,7 @@ impl HeadlessRenderer {
             perturb_options: PerturbOptions::default(),
             max_corrections: MAX_CORRECTIONS,
             drawn_batch_units: DRAWN_BATCH_UNITS,
+            frame_target: None,
         })
     }
 
@@ -718,10 +721,14 @@ impl HeadlessRenderer {
     pub fn render(&mut self, req: &RenderRequest) -> Result<RgbaImage, CodegenError> {
         let target = RenderTarget::new(&self.ctx.device, req.width, req.height);
         self.encode_and_submit(&target, req, false)?;
+        Ok(self.read_image(&target, req))
+    }
+
+    fn read_image(&self, target: &RenderTarget, req: &RenderRequest) -> RgbaImage {
         let pixels = read_output_rgba(
             &self.ctx.device,
             &self.ctx.queue,
-            &target,
+            target,
             req.width,
             req.height,
         );
@@ -729,7 +736,60 @@ impl HeadlessRenderer {
         for (dst, src) in img.pixels_mut().zip(pixels) {
             *dst = image::Rgba(src.map(ff_color::to_u8));
         }
-        Ok(img)
+        img
+    }
+
+    /// Renders one frame of a movie into a target kept from frame to frame.
+    /// With `recolor`, only the color pass runs, on the records the last
+    /// frame left: color cycling at a location that has not moved.
+    pub fn render_frame(
+        &mut self,
+        req: &RenderRequest,
+        recolor: bool,
+    ) -> Result<RgbaImage, CodegenError> {
+        let size = [req.width, req.height];
+        let (target, kept) = match self.frame_target.take() {
+            Some((s, t)) if s == size => (t, true),
+            _ => (
+                RenderTarget::new(&self.ctx.device, req.width, req.height),
+                false,
+            ),
+        };
+        let drawn = if recolor && kept {
+            self.recolor(&target, req);
+            Ok(())
+        } else {
+            self.encode_and_submit(&target, req, false)
+        };
+        let result = drawn.map(|()| self.read_image(&target, req));
+        self.frame_target = Some((size, target));
+        result
+    }
+
+    /// Runs only the color pass over `target`'s records.
+    fn recolor(&mut self, target: &RenderTarget, req: &RenderRequest) {
+        self.use_palette(&req.palette);
+        let frame = if req.drawn.is_some() {
+            ColorFrame::DRAWN
+        } else {
+            ColorFrame::for_params(&req.formula_params().program)
+        };
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+        let mut encoder = device.create_command_encoder(&wgpu_encoder_desc());
+        self.color.encode(
+            device,
+            queue,
+            &mut encoder,
+            target.records(),
+            target.output_view(),
+            target.generation(),
+            [req.width, req.height],
+            &req.colors,
+            &frame,
+            None,
+        );
+        queue.submit([encoder.finish()]);
     }
 
     /// Runs the passes and returns the per-pixel records.

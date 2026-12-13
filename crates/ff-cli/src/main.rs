@@ -56,6 +56,56 @@ enum Command {
         #[arg(long, default_value = "ff_cli_render")]
         name: String,
     },
+    /// Export a movie: a zoom from the type's whole view (or --from),
+    /// through any --via locations, to the image's location; or with
+    /// --cycle-loop, color cycling at that location that loops seamlessly.
+    /// MP4 and GIF are encoded by ffmpeg, which must be installed (or named
+    /// by FF_FFMPEG); an output path without an extension gets a folder of
+    /// numbered PNG frames instead.
+    /// Example: `ff-cli movie --center-mag=-0.7436439/0.1318259/1e7 -o zoom.mp4`
+    Movie {
+        #[command(flatten)]
+        image: ImageArgs,
+        /// Output: a .mp4 or .gif file, or a folder for PNG frames.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Length in seconds.
+        #[arg(long, default_value_t = 10.0)]
+        seconds: f64,
+        /// Frames per second.
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Where the zoom starts, as x/y/mag[/xmag[/rotation]] (default: the
+        /// type's whole view).
+        #[arg(long, allow_hyphen_values = true)]
+        from: Option<String>,
+        /// A location to pass through on the way, as x/y/mag[/xmag[/rotation]];
+        /// repeat for more, in order.
+        #[arg(long, allow_hyphen_values = true)]
+        via: Vec<String>,
+        /// Instead of zooming, cycle the colors at the image's location for
+        /// this many whole turns of the palette, so the movie loops seamlessly.
+        #[arg(long, conflicts_with_all = ["from", "via"])]
+        cycle_loop: Option<u32>,
+        /// Color cycling during a zoom, in palette entries per second.
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        cycle_speed: f32,
+        /// Fraction of a zoom spent speeding up at the start and slowing
+        /// down at the end (0 to 0.5).
+        #[arg(long, default_value_t = 0.1)]
+        ease: f64,
+        /// MP4 quality as x264's constant rate factor: lower is better, and
+        /// 18 looks lossless to most eyes.
+        #[arg(long, default_value_t = 18)]
+        crf: u32,
+        /// After writing, check the file with ffprobe and fail unless it
+        /// has every frame at the right size and length.
+        #[arg(long)]
+        verify: bool,
+        /// Also print the result as Markdown (for CI job summaries).
+        #[arg(long)]
+        markdown: bool,
+    },
     /// Print the .par text stored in a PNG saved by Fractal Forge.
     ParFromPng {
         /// The PNG file.
@@ -487,6 +537,175 @@ fn main() -> ExitCode {
     }
 }
 
+/// The `movie` command's settings beyond the image.
+struct MovieArgs {
+    seconds: f64,
+    fps: u32,
+    from: Option<String>,
+    via: Vec<String>,
+    cycle_loop: Option<u32>,
+    cycle_speed: f32,
+    ease: f64,
+    crf: u32,
+    verify: bool,
+    markdown: bool,
+}
+
+fn movie(image: &ImageArgs, output: &std::path::Path, args: MovieArgs) -> Result<()> {
+    use ff_cli::movie::{export_movie, home_location, keyframe_of, MoviePlan};
+    use ff_formats::video::{self, VideoFormat, VideoSettings};
+
+    if !(args.seconds.is_finite() && args.seconds > 0.0 && args.seconds <= 3600.0) {
+        bail!("--seconds must be above 0 and at most 3600");
+    }
+    if args.fps == 0 || args.fps > 240 {
+        bail!("--fps must be 1 to 240");
+    }
+    let format = VideoFormat::from_path(output).map_err(anyhow::Error::msg)?;
+    let ffmpeg = video::find_ffmpeg();
+    if format.needs_ffmpeg() && ffmpeg.is_none() {
+        bail!(
+            "{} needs ffmpeg, which was not found on the PATH (or in FF_FFMPEG). {}",
+            format.label(),
+            video::install_hint()
+        );
+    }
+    let base = image.request()?;
+    let keyframe = |text: &str, what: &str| -> Result<_> {
+        let (location, center_text) =
+            parse_center_mag_text(text).map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
+        Ok(keyframe_of(&location, center_text.as_ref()))
+    };
+    let plan = match args.cycle_loop {
+        Some(turns) => MoviePlan::cycle_loop(base, turns, args.seconds, args.fps),
+        None => {
+            let start = match &args.from {
+                Some(text) => keyframe(text, "--from")?,
+                None => keyframe_of(&home_location(&base), None),
+            };
+            let via = args
+                .via
+                .iter()
+                .map(|t| keyframe(t, "--via"))
+                .collect::<Result<Vec<_>>>()?;
+            let mut plan = MoviePlan::zoom(base, start, via, args.seconds, args.fps, args.ease)
+                .map_err(anyhow::Error::msg)?;
+            plan.cycle_speed = args.cycle_speed;
+            plan
+        }
+    };
+    let size = [plan.base.width, plan.base.height];
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut renderer = image.renderer()?;
+    let settings = VideoSettings {
+        size,
+        fps: plan.fps,
+        crf: args.crf,
+        ffmpeg: ffmpeg.clone(),
+    };
+    let started = std::time::Instant::now();
+    let mut next_note = 0.0;
+    let mut progress = |done: u32, total: u32| {
+        let elapsed = started.elapsed().as_secs_f64();
+        if done == total || elapsed >= next_note {
+            let left = elapsed / f64::from(done) * f64::from(total - done);
+            eprintln!(
+                "frame {done}/{total} ({:.0}%), {elapsed:.1} s so far, about {left:.0} s left",
+                100.0 * f64::from(done) / f64::from(total)
+            );
+            next_note = elapsed + 5.0;
+        }
+    };
+    let report = export_movie(
+        &mut renderer,
+        &plan,
+        output,
+        format,
+        &settings,
+        &mut progress,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let encoder = report.encoder.as_deref().unwrap_or("png");
+    println!(
+        "wrote {}: {} frames of {}×{} at {} fps ({:.1} s), {}, in {:.1} s ({:.0} ms a frame; {} iterated, the rest recolored) on {}",
+        report.path.display(),
+        report.frames,
+        size[0],
+        size[1],
+        plan.fps,
+        report.seconds,
+        encoder,
+        report.elapsed,
+        report.elapsed * 1e3 / f64::from(report.frames),
+        report.iterated,
+        renderer.adapter_summary(),
+    );
+    let mut checked = None;
+    if args.verify && format.needs_ffmpeg() {
+        let ffmpeg = ffmpeg.as_deref().expect("checked above");
+        let info = video::probe(&report.path, ffmpeg).map_err(anyhow::Error::msg)?;
+        println!(
+            "ffprobe: {}, {}×{}, {} frames, {:.2} s",
+            info.codec, info.size[0], info.size[1], info.frames, info.seconds
+        );
+        let even = size.map(|v| v + v % 2);
+        let size_ok = info.size == size || (format == VideoFormat::Mp4 && info.size == even);
+        // GIF frame delays are whole hundredths of a second, so its length
+        // can drift from the requested rate.
+        let tolerance = if format == VideoFormat::Gif {
+            0.1 * report.seconds
+        } else {
+            1.5 / f64::from(plan.fps)
+        };
+        if info.frames != u64::from(report.frames)
+            || !size_ok
+            || (info.seconds - report.seconds).abs() > tolerance
+        {
+            bail!(
+                "the movie is not as written: expected {} frames of {}×{} lasting {:.2} s",
+                report.frames,
+                size[0],
+                size[1],
+                report.seconds
+            );
+        }
+        checked = Some(info);
+    }
+    if args.markdown {
+        let start = plan.path.keyframes()[0].mag;
+        let end = plan.path.keyframes().last().map_or(start, |k| k.mag);
+        let what = if args.cycle_loop.is_some() {
+            "color cycling loop".to_string()
+        } else {
+            format!("zoom from 10^{:.1} to 10^{:.1}", start.log10(), end.log10())
+        };
+        println!();
+        println!(
+            "| Movie | Size | Frames | Length | Export time | Per frame | Encoder | Checked |"
+        );
+        println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+        println!(
+            "| {what} | {}×{} at {} fps | {} | {:.1} s | {:.1} s | {:.0} ms | {encoder} | {} |",
+            size[0],
+            size[1],
+            plan.fps,
+            report.frames,
+            report.seconds,
+            report.elapsed,
+            report.elapsed * 1e3 / f64::from(report.frames),
+            checked.map_or("no".to_string(), |i| format!(
+                "ffprobe: {} frames, {:.2} s, {}",
+                i.frames, i.seconds, i.codec
+            )),
+        );
+        println!();
+        println!("Adapter: {}", renderer.adapter_summary());
+    }
+    Ok(())
+}
+
 /// Whether `path` names a `.l` or `.ifs` file.
 fn is_drawn_file(path: &std::path::Path) -> bool {
     matches!(
@@ -544,6 +763,35 @@ fn run(cli: Cli) -> Result<()> {
                 req.precision().label()
             );
         }
+        Command::Movie {
+            image,
+            output,
+            seconds,
+            fps,
+            from,
+            via,
+            cycle_loop,
+            cycle_speed,
+            ease,
+            crf,
+            verify,
+            markdown,
+        } => movie(
+            &image,
+            &output,
+            MovieArgs {
+                seconds,
+                fps,
+                from,
+                via,
+                cycle_loop,
+                cycle_speed,
+                ease,
+                crf,
+                verify,
+                markdown,
+            },
+        )?,
         Command::Bench {
             image,
             frames,

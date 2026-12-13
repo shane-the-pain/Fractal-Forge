@@ -14,6 +14,7 @@
 //! * [`colors`]: Fractint's inline `colors=` encoding.
 //! * [`png_meta`]: parameters stored in PNG text chunks.
 //! * [`lsys`]: `.l` L-systems; [`ifs`]: `.ifs` iterated function systems.
+//! * [`video`]: movie files, encoded by the system's `ffmpeg`.
 
 pub mod colors;
 pub mod disk;
@@ -25,6 +26,7 @@ pub mod par;
 pub mod png_meta;
 pub mod resolve;
 pub mod save;
+pub mod video;
 
 pub use map::{MapFile, MapFill, MapWarning};
 pub use par::{Embedded, EmbeddedKind, ParArg, ParEntry, ParFile, ParView, ParWarning};
