@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Fractal Forge GUI mockup</title>
+<style>
+:root{--bg:#14161a;--panel:#1b1e24;--panel2:#22262e;--line:#2d323c;--text:#e6e8ec;--dim:#8b93a1;--acc:#5aa9ff;--acc2:#ffb347}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.35 "Inter","Segoe UI",system-ui,sans-serif;width:1600px;height:1000px;overflow:hidden}
+.app{display:grid;grid-template-rows:40px 44px 1fr 28px;height:1000px}
+.menubar{display:flex;align-items:center;gap:18px;padding:0 14px;background:#101216;border-bottom:1px solid var(--line);color:var(--dim)}
+.menubar b{color:var(--text);margin-right:10px;letter-spacing:.3px}.menubar .doc{margin-left:auto;color:var(--dim)}
+.toolbar{display:flex;align-items:center;gap:6px;padding:0 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+.tb{height:30px;min-width:30px;padding:0 10px;border-radius:6px;background:var(--panel2);border:1px solid var(--line);display:flex;align-items:center;gap:6px;color:var(--text);font-size:12px}
+.tb.on{background:rgba(90,169,255,.16);border-color:var(--acc);color:#cfe5ff}.sep{width:1px;height:22px;background:var(--line);margin:0 6px}
+.kbd{font:11px ui-monospace,monospace;color:var(--dim);border:1px solid var(--line);border-radius:3px;padding:0 4px}
+.main{display:grid;grid-template-columns:260px 1fr 320px;min-height:0}
+.left,.right{background:var(--panel);border-right:1px solid var(--line);overflow:hidden;display:flex;flex-direction:column}
+.right{border-right:0;border-left:1px solid var(--line)}
+.ph{padding:10px 12px 6px;font-size:11px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;color:var(--dim)}
+.search{margin:0 12px 8px;height:28px;border-radius:6px;background:var(--panel2);border:1px solid var(--line);color:var(--dim);display:flex;align-items:center;padding:0 10px}
+.tree{padding:0 6px}.ti{padding:4px 8px;border-radius:5px;display:flex;gap:6px;color:var(--text)}.ti.sub{padding-left:26px;color:#c4c9d2}.ti.sel{background:rgba(90,169,255,.18);color:#fff}
+.ti .c{margin-left:auto;color:var(--dim);font-size:11px}
+.hist{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:4px 12px 12px}.hist canvas{width:100%;aspect-ratio:1;border-radius:5px;border:1px solid var(--line)}
+.canvaswrap{position:relative;background:#000;overflow:hidden}
+#main{position:absolute;inset:0;width:100%;height:100%}
+.zbox{position:absolute;left:46%;top:40%;width:170px;height:122px;border:1.5px dashed rgba(255,255,255,.85);box-shadow:0 0 0 9999px rgba(0,0,0,.18)}
+.mini{position:absolute;right:14px;bottom:14px;width:210px;background:rgba(20,22,26,.88);border:1px solid var(--line);border-radius:8px;padding:8px}
+.mini canvas{width:194px;height:194px;display:block;border-radius:4px}.mini .t{font-size:11px;color:var(--dim);margin-bottom:6px;display:flex}.mini .t span{margin-left:auto}
+.cross{position:absolute;left:58%;top:52%;width:16px;height:16px;margin:-8px;border:1.5px solid #fff;border-radius:50%}
+.orbit{position:absolute;inset:0;pointer-events:none}
+.tabs{display:flex;gap:2px;padding:8px 10px 0;border-bottom:1px solid var(--line)}.tab{padding:6px 10px;border-radius:6px 6px 0 0;color:var(--dim);font-size:12px}.tab.on{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-bottom-color:var(--panel2);margin-bottom:-1px}
+.sec{padding:10px 14px;border-bottom:1px solid var(--line)}.sec h4{margin:0 0 8px;font-size:11px;letter-spacing:.8px;text-transform:uppercase;color:var(--dim)}
+.row{display:grid;grid-template-columns:96px 1fr;align-items:center;gap:8px;margin:6px 0}.row label{color:#b9bfc9;cursor:ew-resize}
+.f{height:26px;border-radius:5px;background:var(--panel2);border:1px solid var(--line);display:flex;align-items:center;padding:0 8px;font:12px ui-monospace,SFMono-Regular,monospace;color:var(--text)}
+.f.sel::after{content:"▾";margin-left:auto;color:var(--dim)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#pal{width:100%;height:26px;border-radius:5px;border:1px solid var(--line);display:block}
+.stops{position:relative;height:12px;margin-top:2px}.stops i{position:absolute;top:0;width:10px;height:10px;margin-left:-5px;transform:rotate(45deg);border:1.5px solid #fff;background:#333}
+.cyc{display:flex;gap:6px;align-items:center;margin-top:10px}.slider{flex:1;height:4px;background:var(--line);border-radius:2px;position:relative}.slider b{position:absolute;left:0;top:0;height:4px;width:38%;background:var(--acc);border-radius:2px}.slider b::after{content:"";position:absolute;right:-6px;top:-4px;width:12px;height:12px;border-radius:50%;background:#fff}
+.status{display:flex;align-items:center;gap:22px;padding:0 14px;background:#101216;border-top:1px solid var(--line);font:11.5px ui-monospace,monospace;color:var(--dim)}
+.status .v{color:var(--text)}.pill{padding:1px 8px;border-radius:9px;background:rgba(255,179,71,.15);color:var(--acc2);border:1px solid rgba(255,179,71,.4)}
+.prog{width:120px;height:4px;background:var(--line);border-radius:2px;overflow:hidden}.prog b{display:block;height:100%;width:72%;background:var(--acc)}
+</style></head><body>
+<div class="app">
+ <div class="menubar"><b>◈ Fractal Forge</b><span>File</span><span>Edit</span><span>View</span><span>Fractal</span><span>Color</span><span>Render</span><span>Help</span><span class="doc">seahorse-valley.par : SeahorseDeep — 1.8e+04×</span></div>
+ <div class="toolbar">
+  <div class="tb">📂 Open</div><div class="tb">💾 Save .par</div><div class="tb">⤓ Export</div><div class="sep"></div>
+  <div class="tb">↶</div><div class="tb">↷</div><div class="sep"></div>
+  <div class="tb on">▭ Zoom box <span class="kbd">PgUp</span></div><div class="tb">✥ Pan</div><div class="tb">⊕ Click zoom</div><div class="sep"></div>
+  <div class="tb">J Julia <span class="kbd">Space</span></div><div class="tb">∿ Orbits <span class="kbd">O</span></div><div class="tb on">▶ Cycle <span class="kbd">C</span></div><div class="sep"></div>
+  <div class="tb">Quality: Auto</div><div class="tb">Supersample 2×</div>
+ </div>
+ <div class="main">
+  <div class="left">
+   <div class="ph">Library</div><div class="search">🔍&nbsp; Search types, formulas, .par</div>
+   <div class="tree">
+    <div class="ti">▾ Classic types <span class="c">58</span></div>
+    <div class="ti sub sel">mandel</div><div class="ti sub">julia</div><div class="ti sub">burning ship</div><div class="ti sub">newton</div><div class="ti sub">phoenix</div><div class="ti sub">manowar</div>
+    <div class="ti">▸ Formula files <span class="c">12</span></div>
+    <div class="ti">▾ Parameter files</div>
+    <div class="ti sub">seahorse-valley.par <span class="c">24</span></div><div class="ti sub">spirals.par <span class="c">41</span></div>
+    <div class="ti">▸ L-systems (.l)</div><div class="ti">▸ IFS (.ifs)</div><div class="ti">▸ Attractors</div><div class="ti">▸ Palettes (.map) <span class="c">86</span></div>
+   </div>
+   <div class="ph" style="margin-top:10px">History</div>
+   <div class="hist"><canvas id="h1" width="72" height="72"></canvas><canvas id="h2" width="72" height="72"></canvas><canvas id="h3" width="72" height="72"></canvas><canvas id="h4" width="72" height="72"></canvas><canvas id="h5" width="72" height="72"></canvas><canvas id="h6" width="72" height="72"></canvas></div>
+   <div class="ph">Bookmarks</div>
+   <div class="tree"><div class="ti">★ Double spiral 1e-12</div><div class="ti">★ Mini-brot at 3.1e-21</div><div class="ti">★ Elephant valley</div></div>
+  </div>
+  <div class="canvaswrap"><canvas id="main"></canvas><div class="zbox"></div>
+   <div class="mini"><div class="t">Julia preview <span>c = −0.7436 + 0.1318i</span></div><canvas id="jul" width="194" height="194"></canvas></div></div>
+  <div class="right">
+   <div class="tabs"><div class="tab on">Parameters</div><div class="tab">Location</div><div class="tab">Coloring</div><div class="tab">Palette</div></div>
+   <div class="sec"><h4>Fractal</h4>
+    <div class="row"><label>Type</label><div class="f sel">mandel</div></div>
+    <div class="row"><label>Formula</label><div class="f" style="color:var(--dim)">built-in · z = z² + c</div></div>
+    <div class="row"><label>p1 (re / im)</label><div class="two"><div class="f">0.0</div><div class="f">0.0</div></div></div>
+    <div class="row"><label>Max iter</label><div class="f">2400 &nbsp;<span style="color:var(--dim)">auto</span></div></div>
+    <div class="row"><label>Bailout</label><div class="two"><div class="f">4.0</div><div class="f sel">mod</div></div></div>
+   </div>
+   <div class="sec"><h4>Location</h4>
+    <div class="row"><label>Center re</label><div class="f">−0.74364388703</div></div>
+    <div class="row"><label>Center im</label><div class="f">+0.13182590421</div></div>
+    <div class="row"><label>Magnification</label><div class="f">1.80e+04</div></div>
+    <div class="row"><label>Rotation</label><div class="f">0.0°</div></div>
+   </div>
+   <div class="sec"><h4>Coloring</h4>
+    <div class="row"><label>Outside</label><div class="f sel">smooth iteration</div></div>
+    <div class="row"><label>Inside</label><div class="f sel">bof60</div></div>
+    <div class="row"><label>Density</label><div class="f">0.35</div></div>
+   </div>
+   <div class="sec"><h4>Palette · altern.map</h4>
+    <canvas id="pal" width="290" height="26"></canvas>
+    <div class="stops"><i style="left:2%"></i><i style="left:22%"></i><i style="left:41%;background:#fff"></i><i style="left:58%"></i><i style="left:79%"></i><i style="left:97%"></i></div>
+    <div class="cyc"><div class="tb on">▶</div><div class="tb">⇄</div><span style="color:var(--dim);font-size:11px">Speed</span><div class="slider"><b></b></div><span class="kbd">36/s</span></div>
+    <div class="cyc"><div class="tb">Edit…</div><div class="tb">Randomize</div><div class="tb">Load .map</div></div>
+   </div>
+  </div>
+ </div>
+ <div class="status"><span>x <span class="v">−0.7435912</span> y <span class="v">+0.1317254</span></span><span>mag <span class="v">10^4.26</span></span><span>iter <span class="v">2400</span></span><span class="pill">f32 · perturbation</span><span style="display:flex;gap:8px;align-items:center">tiles <div class="prog"><b></b></div></span><span>frame <span class="v">11.8 ms</span></span><span style="margin-left:auto">GPU: Apple M2 Pro · Metal</span></div>
+</div>
+<script>
+const stops=[[0,[8,10,40]],[.16,[20,70,160]],[.33,[90,190,235]],[.42,[245,250,255]],[.55,[255,190,70]],[.7,[200,70,20]],[.85,[60,10,40]],[1,[8,10,40]]];
+function pal(t){t=((t%1)+1)%1;for(let i=1;i<stops.length;i++){if(t<=stops[i][0]){const a=stops[i-1],b=stops[i],u=(t-a[0])/(b[0]-a[0]);return a[1].map((v,k)=>v+(b[1][k]-v)*u)}}return stops[0][1]}
+function render(cv,cx,cy,w,maxit,julia,jc,dens,off){const W=cv.width,H=cv.height,ctx=cv.getContext('2d'),img=ctx.createImageData(W,H),h=w*H/W;
+ for(let py=0;py<H;py++)for(let px=0;px<W;px++){let x0=cx-w/2+w*px/W,y0=cy+h/2-h*py/H,zx,zy,cr,ci;
+  if(julia){zx=x0;zy=y0;cr=jc[0];ci=jc[1]}else{zx=0;zy=0;cr=x0;ci=y0}
+  let i=0,x2=zx*zx,y2=zy*zy;while(x2+y2<1e6&&i<maxit){zy=2*zx*zy+ci;zx=x2-y2+cr;x2=zx*zx;y2=zy*zy;i++}
+  const o=(py*W+px)*4;let c;if(i>=maxit){c=[4,4,10]}else{const s=i+1-Math.log(Math.log(x2+y2)/2/Math.log(2))/Math.log(2);c=pal(Math.log(s)*dens+off)}
+  img.data[o]=c[0];img.data[o+1]=c[1];img.data[o+2]=c[2];img.data[o+3]=255}
+ ctx.putImageData(img,0,0)}
+const m=document.getElementById('main');m.width=m.clientWidth;m.height=m.clientHeight;
+const CX=-0.743643887,CY=0.131825904,WID=0.0055;
+render(m,CX,CY,WID,2400,false,null,1.25,0.15);
+render(document.getElementById('jul'),0,0,3.2,400,true,[-0.7436,0.1318],1.2,0.1);
+const views=[[-0.5,0,3.2,80],[-0.75,0.1,0.6,150],[-0.745,0.13,0.12,300],[-0.7437,0.1318,0.03,800],[-0.74364,0.13183,0.012,1500],[CX,CY,WID,2400]];
+views.forEach((v,k)=>render(document.getElementById('h'+(k+1)),v[0],v[1],v[2],v[3],false,null,1.25,0.15));
+const p=document.getElementById('pal'),pc=p.getContext('2d');for(let x=0;x<p.width;x++){const c=pal(x/p.width);pc.fillStyle=`rgb(${c.map(Math.round)})`;pc.fillRect(x,0,1,p.height)}
+// orbit overlay for the hovered point
+const W=m.width,H=m.height,hh=WID*H/W,ox=CX-WID/2+WID*0.58,oy=CY+hh/2-hh*0.52;let zx=0,zy=0,pts=[];
+for(let i=0;i<60;i++){const t=zx*zx-zy*zy+ox;zy=2*zx*zy+oy;zx=t;const sx=(zx-(CX-0.9))/1.8*W,sy=(CY+0.9*H/W-zy)/(1.8*H/W)*H;pts.push(sx.toFixed(1)+','+sy.toFixed(1))}
+
+</script></body></html>
