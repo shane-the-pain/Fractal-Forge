@@ -159,7 +159,7 @@ jobs:
             ./target/release/ff-cli bench-progressive --backend ${{ matrix.backend }} --markdown $limit \
               --center-mag=-0.74364/0.13182/800 --max-iter 20000
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Panning (M8 target the picture follows every frame at 2560x1600, on this shared runner the median frame under 16.7 ms and p95 under 33.4 ms; the margin leaves the visible image within 5%; deep drags keep their reference, strips within 250 ms, a preview within 100 ms of a zoom)
+      - name: Panning (M8 target the picture follows every frame at 2560x1600, on this shared runner the median frame under 16.7 ms and p95 under 33.4 ms; the margin leaves the visible image within 5%; deep drags keep their reference, strips within 250 ms, a preview within 150 ms of a zoom on this shared runner)
         run: |
           # The app's canvas renderer, dragged 1 to 40 pixels a frame for 60
           # frames, then new images timed with and without the 128 px margin,
@@ -186,14 +186,16 @@ jobs:
           # Deep panning (M8b): MinibrotE100, 1e-100 deep, dragged with the
           # margin and without it, then zoomed. No drag may compute a
           # reference orbit, on any adapter; the time limits hold on the
-          # macOS runner alone (on the median of three drags, as above), and
-          # software adapters drag a smaller canvas. The first run also
+          # macOS runner alone (on the median of three drags, as above; the
+          # preview within 150 ms there, the spec's 100 ms being for the
+          # MacBook, DECISIONS.md), and software adapters drag a smaller
+          # canvas. The first run also
           # times new deep images with and without the margin, for the
           # margin's cost per image.
           deep="--width 960 --height 540"
           first="--first-image-runs 1"
           if [ "${{ matrix.backend }}" = "metal" ]; then
-            deep="--width 1920 --height 1080 --drag-runs 3 --max-median-ms 16.7 --max-p95-ms 33.4 --max-gap-ms 250 --max-preview-ms 100"
+            deep="--width 1920 --height 1080 --drag-runs 3 --max-median-ms 16.7 --max-p95-ms 33.4 --max-gap-ms 250 --max-preview-ms 150"
             first="--first-image-runs 3"
           fi
           {
