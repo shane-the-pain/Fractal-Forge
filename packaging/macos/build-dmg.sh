@@ -61,10 +61,12 @@ cp LICENSE NOTICE.md "$app/Contents/Resources/"
 
 # The icon (the Mandelbrot set on a rounded tile) is drawn by ff-cli from
 # the same code that sets the running app's Dock icon, so no image file is
-# committed.
+# committed. The .icns gets the full-bleed square: macOS 26 masks that to
+# its own icon shape, but shows an icon with a transparent margin or rounded
+# corners shrunken inside a grey frame.
 icon_work=$(mktemp -d)
 cargo build --release --locked -p ff-cli
-./target/release/ff-cli icon --size 1024 -o "$icon_work/icon.png"
+./target/release/ff-cli icon --full-bleed --size 1024 -o "$icon_work/icon.png"
 iconset="$icon_work/AppIcon.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do

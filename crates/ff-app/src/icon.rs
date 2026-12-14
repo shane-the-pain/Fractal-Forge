@@ -6,8 +6,8 @@
 //!
 //! It is drawn on the CPU from the formula, so no image file is committed and
 //! every size is sharp. The app sets it as the window and Dock icon at start,
-//! and `ff-cli icon` writes it as a PNG for the macOS `.icns`
-//! (`packaging/macos/build-dmg.sh`).
+//! and `ff-cli icon --full-bleed` writes the square, unmasked version for the
+//! macOS `.icns` (`packaging/macos/build-dmg.sh`).
 //!
 //! The layout follows the macOS icon grid: on a 1024 px canvas the tile is a
 //! rounded square (a superellipse, close to Apple's continuous corners)
@@ -81,6 +81,41 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
             };
             out.extend(color.map(|c| c.round().clamp(0.0, 255.0) as u8));
             out.push((alpha * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+/// Renders only the tile's artwork as an opaque square, edge to edge, with
+/// no rounded corners, margin or shadow: what a macOS bundle's `.icns`
+/// needs. macOS 26 masks a full-bleed square to its own icon shape itself,
+/// but shrinks anything with a transparent margin into a grey frame.
+pub fn render_full_bleed_rgba(size: u32) -> Vec<u8> {
+    const SS: u32 = 3;
+    let n = f64::from(size);
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let mut rgb = [0.0; 3];
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    // The square spans the tile's width, so the set sits
+                    // in it exactly as it does on the rounded tile.
+                    let u = (((f64::from(px) + (f64::from(sx) + 0.5) / f64::from(SS)) / n) * 2.0
+                        - 1.0)
+                        * TILE;
+                    let v = (((f64::from(py) + (f64::from(sy) + 0.5) / f64::from(SS)) / n) * 2.0
+                        - 1.0)
+                        * TILE;
+                    let c = shade(CENTER.0 + u * WIDTH / 2.0, CENTER.1 - v * WIDTH / 2.0);
+                    for (acc, ch) in rgb.iter_mut().zip(c) {
+                        *acc += ch;
+                    }
+                }
+            }
+            let samples = f64::from(SS * SS);
+            out.extend(rgb.map(|c| (c / samples).round().clamp(0.0, 255.0) as u8));
+            out.push(255);
         }
     }
     out
@@ -184,6 +219,19 @@ mod tests {
         let x = ((0.0 - CENTER.0) / WIDTH * f64::from(size) + f64::from(size) / 2.0) as u32;
         let p = pixel(&rgba, size, x, size / 2);
         assert_eq!(p, [4, 4, 14, 255]);
+    }
+
+    #[test]
+    fn full_bleed_is_opaque_to_the_corners() {
+        let size = 32;
+        let rgba = render_full_bleed_rgba(size);
+        assert_eq!(rgba.len(), (size * size * 4) as usize);
+        assert!(rgba.chunks(4).all(|p| p[3] == 255));
+        let corner = pixel(&rgba, size, 0, 0);
+        assert!(
+            corner[2] > corner[0],
+            "{corner:?} is not the blue background"
+        );
     }
 
     #[test]

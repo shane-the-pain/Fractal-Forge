@@ -209,6 +209,11 @@ enum Command {
         /// Output PNG path.
         #[arg(short, long, default_value = "icon.png")]
         output: PathBuf,
+        /// An opaque square with no rounded corners, margin or shadow, for a
+        /// macOS `.icns`: macOS rounds it itself, and puts an icon that is
+        /// already rounded inside a grey frame.
+        #[arg(long)]
+        full_bleed: bool,
     },
     /// Time the iterate and color passes (M0 target: 1920×1080 under 16 ms).
     Bench {
@@ -1151,8 +1156,16 @@ fn is_drawn_file(path: &std::path::Path) -> bool {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Icon { size, output } => {
-            let rgba = ff_app::icon::render_rgba(size);
+        Command::Icon {
+            size,
+            output,
+            full_bleed,
+        } => {
+            let rgba = if full_bleed {
+                ff_app::icon::render_full_bleed_rgba(size)
+            } else {
+                ff_app::icon::render_rgba(size)
+            };
             image::RgbaImage::from_raw(size, size, rgba)
                 .context("icon buffer has the wrong size")?
                 .save(&output)
