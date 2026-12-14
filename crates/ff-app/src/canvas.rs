@@ -436,6 +436,26 @@ fn learned(frames: u64, sent: Instant) -> Learned {
     }
 }
 
+impl Learned {
+    /// Sizes the batch after one of `pixels` from what it says.
+    fn apply(self, sizer: &mut BatchSizer, pixels: u64) {
+        match self {
+            Learned::Grow => sizer.grow(),
+            Learned::Took(ms) => sizer.record(pixels, ms),
+        }
+    }
+}
+
+/// Sizes the next batch from one of `pixels` that the GPU timer measured:
+/// from its GPU time `ms`, or, where the timer gave none worth having (some
+/// GPUs read zero, and a reading can be lost), from what the frames saw.
+fn size_from_timer(sizer: &mut BatchSizer, pixels: u64, ms: Option<f64>, frames: Learned) {
+    match ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+        Some(ms) => sizer.record(pixels, ms),
+        None => frames.apply(sizer, pixels),
+    }
+}
+
 /// How finely the canvas renders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Quality {
@@ -585,24 +605,28 @@ fn uv_of(size: [u32; 2], capacity: [u32; 2]) -> Rect {
     )
 }
 
-/// A copy of the last whole image, shown scaled and moved while a zoom
-/// renders (docs/specs/smooth-navigation.md).
+/// A copy of the image a new one replaces, shown scaled and moved while a
+/// zoom renders (docs/specs/smooth-navigation.md).
 #[derive(Default)]
 struct Stand {
     texture: Option<(wgpu::Texture, egui::TextureId, [u32; 2])>,
-    /// Where the copy is, and its size; `None` while there is none to show.
-    place: Option<Place>,
+    /// Where the copy is (and its size), and the fractal it shows; `None`
+    /// while there is none to show.
+    held: Option<(Place, Source)>,
 }
 
 impl Stand {
-    /// Copies the `size` image at the top left of `target`'s output.
+    /// Copies the image of `source` at `origin` in `target`'s output, as
+    /// big as `place` says.
     fn capture(
         &mut self,
         render_state: &egui_wgpu::RenderState,
         target: &RenderTarget,
-        size: [u32; 2],
+        origin: [u32; 2],
         place: Place,
+        source: Source,
     ) {
+        let size = place.map.size;
         let device = &render_state.device;
         let fits = self
             .texture
@@ -648,8 +672,14 @@ impl Stand {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stand-in copy"),
         });
+        let mut from = target.output_texture().as_image_copy();
+        from.origin = wgpu::Origin3d {
+            x: origin[0],
+            y: origin[1],
+            z: 0,
+        };
         encoder.copy_texture_to_texture(
-            target.output_texture().as_image_copy(),
+            from,
             texture.as_image_copy(),
             wgpu::Extent3d {
                 width: size[0],
@@ -658,13 +688,13 @@ impl Stand {
             },
         );
         render_state.queue.submit([encoder.finish()]);
-        self.place = Some(place);
+        self.held = Some((place, source));
     }
 }
 
 /// One image to paint on the canvas: its texture, the part of it holding
-/// the image, and where that lands in canvas pixels (`[x0, y0, x1, y1]`,
-/// render pixels; may reach past the canvas, which clips it).
+/// the image, and where that lands in the canvas's pixels (`[x0, y0, x1,
+/// y1]`; may reach past the canvas, which clips it).
 pub type Painted = (egui::TextureId, Rect, [f64; 4]);
 
 /// What to paint on the canvas this frame, back to front.
@@ -689,6 +719,9 @@ pub const DEFAULT_OVERSCAN: u32 = 128;
 /// The margins the settings offer.
 pub const OVERSCAN_CHOICES: [u32; 4] = [0, 64, 128, 256];
 
+/// The largest margin, as loaded from a settings file.
+pub const MAX_OVERSCAN: u32 = 256;
+
 impl Default for Overscan {
     fn default() -> Self {
         Self {
@@ -711,9 +744,9 @@ pub struct CanvasRenderer {
     sizer: BatchSizer,
     /// Frames prepared so far (to tell whether a batch kept up).
     frame_no: u64,
-    /// Pixels of the batch whose GPU time the timer is measuring, if it is
-    /// measuring a batch.
-    timed_batch: Option<u64>,
+    /// The batch whose GPU time the timer is measuring, if it is measuring
+    /// a batch: when it was sent, its pixels, and the frame that sent it.
+    timed_batch: Option<(Instant, u64, u64)>,
     color: ColorPass,
     preview_color: ColorPass,
     timer: Option<GpuTimer>,
@@ -729,6 +762,11 @@ pub struct CanvasRenderer {
     /// What the full target holds (or is being filled with), in which mode,
     /// and whether the part the canvas shows is complete.
     image: Option<(IterateKey, PrecisionMode, bool)>,
+    /// The view whose image could not start (its shader did not build) or
+    /// stopped on an error. It is not tried again until the view changes;
+    /// and if the target holds its image, that image has holes, so a pan
+    /// starts over instead of moving them into view.
+    failed: Option<IterateKey>,
     /// The margin of `image` still holds whatever was there before: an
     /// `f32` image clears it only once it is needed (before the margin is
     /// rendered or shifted into view, so by the frame that shows the image),
@@ -803,6 +841,7 @@ impl CanvasRenderer {
             last_colors: None,
             max_pixels: RenderTarget::max_pixels(&device.limits()),
             image: None,
+            failed: None,
             margin_stale: false,
             last_gpu_ms: None,
             last_render_s: None,
@@ -870,8 +909,9 @@ impl CanvasRenderer {
         if doc.program().uses_pixel_position() {
             return 0;
         }
-        let pixels = u64::from(size[0] + 2 * m) * u64::from(size[1] + 2 * m);
-        if pixels > self.max_pixels {
+        // In u64: a margin from a settings file edited by hand may be huge.
+        let side = |v: u32| u64::from(v) + 2 * u64::from(m);
+        if side(size[0]).saturating_mul(side(size[1])) > self.max_pixels {
             return 0;
         }
         m
@@ -886,7 +926,7 @@ impl CanvasRenderer {
                 *shown = true;
             }
         }
-        self.stand.place = None;
+        self.stand.held = None;
     }
 
     /// Renders `doc` for a canvas of `size` pixels if anything changed, a
@@ -956,16 +996,26 @@ impl CanvasRenderer {
             recolor = true;
         }
 
-        let shown = self.last_iterate.as_ref() == Some(&key);
+        // Shown only if the target still holds it: after a zoom undone
+        // before it lands, the target holds the zoomed image, still coming in.
+        let shown = self.last_iterate.as_ref() == Some(&key)
+            && self.image.as_ref().is_some_and(|(k, _, _)| *k == key);
         let in_progress = self.deep.as_ref().is_some_and(|j| j.key == key)
             || self.f32_job.as_ref().is_some_and(|j| j.key == key)
             || self.drawn_job.as_ref().is_some_and(|j| j.key == key);
-        if !shown && !in_progress {
+        let failed = self.failed.as_ref() == Some(&key);
+        if !shown && !in_progress && !failed {
             if self.try_shift(doc, &key, &params, mode, &frame) {
                 recolor = true;
             } else {
                 self.start(doc, &key, &params, mode, &frame);
             }
+        }
+        // An error is about the view that made it: once the canvas is on
+        // another view, it goes, and that view may be tried again.
+        if self.failed.as_ref().is_some_and(|f| *f != key) {
+            self.failed = None;
+            self.error = None;
         }
 
         let device = self.render_state.device.clone();
@@ -999,7 +1049,10 @@ impl CanvasRenderer {
                     recolor = true;
                 }
                 Err(e) => {
+                    // The image stays as far as it got (it can be saved as
+                    // it is), but it is not tried again, nor moved by a pan.
                     self.error = Some(e);
+                    self.failed = Some(job.key.clone());
                     self.last_iterate = Some(job.key.clone());
                     self.deep = None;
                 }
@@ -1065,24 +1118,31 @@ impl CanvasRenderer {
             if timer.is_pending() {
                 // Fires map callbacks without blocking.
                 let _ = device.poll(wgpu::PollType::Poll);
-                if let Some(ms) = timer.try_take_ms() {
+                let ms = timer.try_take_ms();
+                if let Some(ms) = ms {
                     self.last_gpu_ms = Some(ms);
-                    // A batch's own GPU time sizes the next ones.
-                    if let Some(pixels) = self.timed_batch.take() {
-                        self.sizer.record(pixels, ms);
+                }
+                // Once the reading is in (or lost), a batch's own GPU time
+                // sizes the next ones.
+                if ms.is_some() || !timer.is_pending() {
+                    if let Some((sent, pixels, frame_no)) = self.timed_batch.take() {
+                        let frames = learned(self.frame_no - frame_no, sent);
+                        size_from_timer(&mut self.sizer, pixels, ms, frames);
                     }
                 }
                 ctx.request_repaint_after(Duration::from_millis(30));
             }
         }
 
-        self.layers(&key)
+        self.layers(&key, size)
     }
 
-    /// What to paint for the canvas showing `key`, back to front: the
-    /// stand-in from before a zoom, the preview of the image coming in, and
-    /// the image (transparent where it is not computed yet).
-    fn layers(&self, key: &IterateKey) -> Frame {
+    /// What to paint on a canvas of `size` pixels showing `key`, back to
+    /// front: the stand-in from before a zoom, the preview of the image
+    /// coming in, and the image (transparent where it is not computed yet).
+    /// The image may be rendered smaller than the canvas (`fit_size`), so
+    /// its pixels are scaled to the canvas's.
+    fn layers(&self, key: &IterateKey, size: [u32; 2]) -> Frame {
         let canvas = key.canvas_place();
         let identity = |p: &Place| {
             let [w, h] = p.map.size.map(f64::from);
@@ -1091,7 +1151,7 @@ impl CanvasRenderer {
             [x0, y0, x0 + w, y0 + h]
         };
         let mut layers = Vec::new();
-        if let (Some((_, id, cap)), Some(p)) = (&self.stand.texture, &self.stand.place) {
+        if let (Some((_, id, cap)), Some((p, _))) = (&self.stand.texture, &self.stand.held) {
             if let Some(r) = place(p, &canvas) {
                 layers.push((*id, uv_of(p.map.size, *cap), r));
             }
@@ -1107,34 +1167,55 @@ impl CanvasRenderer {
             let r = place(&p, &canvas).unwrap_or_else(|| identity(&p));
             layers.push((texture, self.full.uv(p.map.size), r));
         }
+        let [sx, sy] = [0, 1].map(|i| f64::from(size[i]) / f64::from(canvas.map.size[i].max(1)));
+        for (_, _, [x0, y0, x1, y1]) in &mut layers {
+            *x0 *= sx;
+            *x1 *= sx;
+            *y0 *= sy;
+            *y1 *= sy;
+        }
         Frame { layers }
     }
 
-    /// Marks `rects` (`[x0, y0, x1, y1]` in the full target) of the image as
-    /// not computed and paints them transparent, one submission each.
-    fn clear_rects(&mut self, doc: &Document, frame: &ColorFrame, rects: &[[u32; 4]]) {
+    /// Marks `rects` of the image in the full target as not computed and
+    /// paints them transparent, one submission per pass (each writes its
+    /// uniforms). With `around`, the pixels next to them are colored again
+    /// too, once all are clear: distance shading colored them from what was
+    /// there.
+    fn clear_rects(&mut self, doc: &Document, frame: &ColorFrame, rects: &[PixRect], around: bool) {
         let (Some(target), Some((key, _, _))) = (self.full.target.as_ref(), &self.image) else {
             return;
         };
         let size = key.target_map().size;
         let device = &self.render_state.device;
         let queue = &self.render_state.queue;
-        for &[x0, y0, x1, y1] in rects {
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
+        let rects: Vec<PixRect> = rects.iter().copied().filter(|r| !r.is_empty()).collect();
+        for r in &rects {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("canvas clear"),
             });
-            self.shift
-                .clear(device, queue, &mut encoder, target, size, [x0, y0, x1, y1]);
+            self.shift.clear(
+                device,
+                queue,
+                &mut encoder,
+                target,
+                size,
+                [r.x0, r.y0, r.x1, r.y1],
+            );
+            queue.submit([encoder.finish()]);
+        }
+        for r in &rects {
+            let r = if around { r.grown(size) } else { *r };
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("canvas clear colors"),
+            });
             self.color.encode_rect(
                 device,
                 queue,
                 &mut encoder,
                 (target.records(), target.output_view(), target.generation()),
                 size,
-                [y0..y1, x0..x1],
+                [r.rows(), r.cols()],
                 &doc.colors,
                 frame,
                 None,
@@ -1144,7 +1225,8 @@ impl CanvasRenderer {
     }
 
     /// Clears the image's margin if it still holds an older image: before
-    /// the margin is rendered or shifted into view.
+    /// the margin is rendered or shifted into view. The canvas's edge, next
+    /// to it, is colored again.
     fn clear_stale_margin(&mut self, doc: &Document, frame: &ColorFrame) {
         if !std::mem::take(&mut self.margin_stale) {
             return;
@@ -1155,12 +1237,12 @@ impl CanvasRenderer {
         let [w, h] = key.target_map().size;
         let v = key.view();
         let rects = [
-            [0, 0, w, v.y0],
-            [0, v.y1, w, h],
-            [0, v.y0, v.x0, v.y1],
-            [v.x1, v.y0, w, v.y1],
+            PixRect::new(0, 0, w, v.y0),
+            PixRect::new(0, v.y1, w, h),
+            PixRect::new(0, v.y0, v.x0, v.y1),
+            PixRect::new(v.x1, v.y0, w, v.y1),
         ];
-        self.clear_rects(doc, frame, &rects);
+        self.clear_rects(doc, frame, &rects, true);
     }
 
     /// Moves the image already there when `key` is it moved by whole
@@ -1196,9 +1278,8 @@ impl CanvasRenderer {
         {
             return false;
         }
-        if self.f32_job.is_none() && self.deep.is_none() && self.last_iterate.as_ref() != Some(old)
-        {
-            // An image that stopped on an error.
+        // An image that stopped on an error has holes nothing will fill.
+        if self.failed.as_ref() == Some(old) {
             return false;
         }
         let deep = if is_deep(mode) {
@@ -1293,8 +1374,9 @@ impl CanvasRenderer {
 
     /// Starts rendering `key` from scratch: perturbation when the view is
     /// too deep for `f32` (or the user forced it), plain `f32` otherwise.
-    /// The last whole image stays on screen, scaled and moved, until the
-    /// new one covers it.
+    /// What the canvas showed stays on screen, scaled and moved, until the
+    /// new image covers it. If the new image cannot start (its shader does
+    /// not build), nothing changes but the error on screen.
     fn start(
         &mut self,
         doc: &Document,
@@ -1303,47 +1385,82 @@ impl CanvasRenderer {
         mode: PrecisionMode,
         frame: &ColorFrame,
     ) {
+        /// How the new image is made.
+        enum Plan {
+            Drawn,
+            Deep(PerturbParams),
+            F32 {
+                shader: FormulaShader,
+                notice: Option<String>,
+            },
+        }
+        // What can fail comes first, before anything is cleared.
+        let plan = if doc.drawn().is_some() {
+            Plan::Drawn
+        } else {
+            let deep = if is_deep(mode) {
+                deep_params(doc, mode, key.target_map()).map(Some)
+            } else {
+                Ok(None)
+            };
+            match deep {
+                Ok(Some(pp)) => Plan::Deep(pp),
+                deep => {
+                    let device = self.render_state.device.clone();
+                    let shader = match self
+                        .iterate
+                        .shader(&device, &doc.program(), &params.program)
+                    {
+                        Ok(shader) => shader,
+                        Err(e) => {
+                            // The last image stays (and its work goes on);
+                            // the error goes on screen over it.
+                            self.error = Some(e.to_string());
+                            self.failed = Some(key.clone());
+                            return;
+                        }
+                    };
+                    let auto = PrecisionMode::for_map(&params.map);
+                    let notice = match (&deep, auto) {
+                        (Err(reason), _) => Some(format!(
+                            "{reason}; showing f32, which turns blocky at this depth"
+                        )),
+                        (
+                            _,
+                            PrecisionMode::PerturbationF32 | PrecisionMode::PerturbationFloatExp,
+                        ) => Some("f32 is forced; it turns blocky at this depth".into()),
+                        _ => None,
+                    };
+                    Plan::F32 { shader, notice }
+                }
+            }
+        };
+        self.failed = None;
         self.drawn_job = None;
         self.thumbnail = None;
+        self.keep_stand_in(key);
         let size = key.target_map().size;
-        if let (Some((old, _, true)), Some(target)) = (&self.image, self.full.target.as_ref()) {
-            // The frame that shows an image clears its margin.
-            debug_assert!(!self.margin_stale, "a shown image's margin is cleared");
-            if old.source == key.source {
-                let place = old.place();
-                let old_size = place.map.size;
-                self.stand
-                    .capture(&self.render_state, target, old_size, place);
-            }
-        }
         // Only the visible part is cleared now when the margin comes after
         // it (`f32`); deep images and drawings clear everything.
         let defer = key.margin > 0 && !is_deep(mode) && doc.drawn().is_none();
-        let v = key.view();
         let clear = if defer {
-            [v.x0, v.y0, v.x1, v.y1]
+            key.view()
         } else {
-            [0, 0, size[0], size[1]]
+            PixRect::whole(size)
         };
         self.image = Some((key.clone(), mode, false));
         self.margin_stale = false;
-        self.clear_rects(doc, frame, &[clear]);
+        self.clear_rects(doc, frame, &[clear], false);
         self.margin_stale = defer;
-        let device = self.render_state.device.clone();
 
-        if let Some(drawn) = doc.drawn() {
-            self.start_drawn(doc, drawn, key, params);
-            return;
-        }
-        let deep = if is_deep(mode) {
-            deep_params(doc, mode, key.target_map()).map(Some)
-        } else {
-            Ok(None)
-        };
-        let auto = PrecisionMode::for_map(&params.map);
         let work = Work::whole(size, key.view());
-        match deep {
-            Ok(Some(pp)) => {
+        match plan {
+            Plan::Drawn => {
+                if let Some(drawn) = doc.drawn() {
+                    self.start_drawn(doc, drawn, key, params);
+                }
+            }
+            Plan::Deep(pp) => {
                 self.notice = None;
                 self.precision = mode;
                 self.f32_job = None;
@@ -1354,64 +1471,87 @@ impl CanvasRenderer {
                     None => self.deep = Some(DeepJob::start(key.clone(), pp, center, work)),
                 }
             }
-            Ok(None) | Err(_) => {
-                self.notice = match (&deep, auto) {
-                    (Err(reason), _) => Some(format!(
-                        "{reason}; showing f32, which turns blocky at this depth"
-                    )),
-                    (_, PrecisionMode::PerturbationF32 | PrecisionMode::PerturbationFloatExp) => {
-                        Some("f32 is forced; it turns blocky at this depth".into())
-                    }
-                    _ => None,
-                };
+            Plan::F32 { shader, notice } => {
+                self.notice = notice;
                 self.precision = PrecisionMode::F32;
                 // A pan's shift is only for images in the same mode.
                 self.image = Some((key.clone(), PrecisionMode::F32, false));
                 self.deep = None;
                 self.deep_status = None;
-                match self
-                    .iterate
-                    .shader(&device, &doc.program(), &params.program)
-                {
-                    Ok(shader) => {
-                        self.error = None;
-                        let target_params = FormulaParams {
-                            map: key.target_map(),
-                            ..params.clone()
-                        };
-                        // The preview covers the visible image only: the
-                        // margin must not delay the first sharp picture.
-                        let preview = FormulaParams {
-                            map: params.map.resized(preview_size(params.map.size)),
-                            ..params.clone()
-                        };
-                        let preview_place = Place {
-                            center: key.center.clone(),
-                            map: preview.map,
-                        };
-                        self.f32_job = Some(F32Job {
-                            key: key.clone(),
-                            params: target_params,
-                            preview: Some((preview, preview_place)),
-                            shader,
-                            stage: F32Stage::Preview(0),
-                            work,
-                            idle: Arc::new(AtomicBool::new(true)),
-                            batch: None,
-                            started: Instant::now(),
-                            shown: false,
-                        });
-                        self.progress = Some(0.0);
-                    }
-                    Err(e) => {
-                        // Keep showing the last image; the error goes on screen.
-                        self.error = Some(e.to_string());
-                        self.f32_job = None;
-                        self.last_iterate = Some(key.clone());
-                    }
-                }
+                self.error = None;
+                let target_params = FormulaParams {
+                    map: key.target_map(),
+                    ..params.clone()
+                };
+                // The preview covers the visible image only: the margin
+                // must not delay the first sharp picture.
+                let preview = FormulaParams {
+                    map: params.map.resized(preview_size(params.map.size)),
+                    ..params.clone()
+                };
+                let preview_place = Place {
+                    center: key.center.clone(),
+                    map: preview.map,
+                };
+                self.f32_job = Some(F32Job {
+                    key: key.clone(),
+                    params: target_params,
+                    preview: Some((preview, preview_place)),
+                    shader,
+                    stage: F32Stage::Preview(0),
+                    work,
+                    idle: Arc::new(AtomicBool::new(true)),
+                    batch: None,
+                    started: Instant::now(),
+                    shown: false,
+                });
+                self.progress = Some(0.0);
             }
         }
+    }
+
+    /// Before a new image clears the target: keeps a copy of what the
+    /// canvas shows as the stand-in, drawn scaled and moved until the new
+    /// image covers it.
+    fn keep_stand_in(&mut self, key: &IterateKey) {
+        // A stand-in of another fractal would be wrong.
+        if self
+            .stand
+            .held
+            .as_ref()
+            .is_some_and(|(_, source)| *source != key.source)
+        {
+            self.stand.held = None;
+        }
+        let (Some((old, _, shown)), Some(target)) = (&self.image, self.full.target.as_ref()) else {
+            return;
+        };
+        // A whole image, or one part done when there is no stand-in (a zoom
+        // soon after a pan): its pixels not computed yet are transparent. A
+        // stand-in held from an earlier zoom stays through a chain of zooms,
+        // as the images after it never finished.
+        if old.source != key.source || !(*shown || self.stand.held.is_none()) {
+            return;
+        }
+        // The frame that shows an image clears its margin.
+        debug_assert!(
+            !(*shown && self.margin_stale),
+            "a shown image's margin is cleared"
+        );
+        let (origin, place) = if self.margin_stale {
+            // The margin still holds an older image: the canvas's part only.
+            let v = old.view();
+            ([v.x0, v.y0], old.canvas_place())
+        } else {
+            ([0, 0], old.place())
+        };
+        self.stand.capture(
+            &self.render_state,
+            target,
+            origin,
+            place,
+            key.source.clone(),
+        );
     }
 
     /// Starts drawing an L-system, IFS or attractor into the full layer.
@@ -1551,60 +1691,42 @@ impl CanvasRenderer {
             return F32Step::Waiting;
         }
         if let Some((t, pixels, sent)) = job.batch.take() {
-            // With GPU timestamps the timer sizes batches (above).
+            // With GPU timestamps the timer sizes batches (in `prepare`).
             if self.timer.is_none() {
-                match learned(self.frame_no - sent, t) {
-                    Learned::Grow => self.sizer.grow(),
-                    Learned::Took(ms) => self.sizer.record(pixels, ms),
-                }
+                learned(self.frame_no - sent, t).apply(&mut self.sizer, pixels);
+            }
+        }
+        // Once the preview's rows are all done, the image's own rows start
+        // in this same frame: a frame that only moved on to them would be
+        // lost.
+        if let F32Stage::Preview(next) = job.stage {
+            if job
+                .preview
+                .as_ref()
+                .is_none_or(|(preview, _)| next >= preview.map.size[1])
+            {
+                job.stage = F32Stage::Full;
             }
         }
         // The batch: rows of the preview, or rectangles of the image.
         let (params, target, rects, preview) = match (job.stage, &job.preview) {
             (F32Stage::Preview(next), Some((preview, _))) => {
                 let [w, h] = preview.map.size;
-                if next >= h {
-                    job.stage = F32Stage::Full;
-                    return F32Step::Drew(true);
-                }
                 let end = (next + self.sizer.rows(w)).min(h);
                 job.stage = F32Stage::Preview(end);
                 let rect = PixRect::new(0, next, w, end);
                 (preview, self.small.target.as_ref(), vec![rect], true)
             }
-            (F32Stage::Preview(_), None) => {
-                job.stage = F32Stage::Full;
-                return F32Step::Waiting;
-            }
-            (F32Stage::Full, _) => {
+            _ => {
                 // At most a sixteenth of the visible image per batch (see
                 // `BatchSizer::rows_capped`), counted in pixels: the strips
                 // a pan exposes are narrow and tall. The margin does not
                 // change how the visible image comes in.
                 let cap = job.key.view().area() / u64::from(BatchSizer::MIN_BATCHES_PER_IMAGE);
-                let budget = self.sizer.pixels().min(cap).max(1);
-                let mut rects = Vec::new();
-                let mut area = 0;
-                while area < budget && rects.len() < MAX_RECTS_PER_BATCH {
-                    let Some(width) = job.work.next_width() else {
-                        break;
-                    };
-                    let width = u64::from(width.max(1));
-                    let rows = ((budget - area) / width).max(1);
-                    // Whole workgroups of rows unless the batch is smaller.
-                    let rows = if rows >= 8 { rows / 8 * 8 } else { rows };
-                    let Some(rect) = job.work.next_batch(rows.min(u64::from(u32::MAX)) as u32)
-                    else {
-                        break;
-                    };
-                    area += rect.area();
-                    rects.push(rect);
-                    // Stop at the end of the visible work: the canvas shows a
-                    // whole image as soon as it can.
-                    if !job.shown && job.work.visible_done() {
-                        break;
-                    }
-                }
+                let budget = self.sizer.pixels().min(cap);
+                // Until the image is shown, a batch ends with its last
+                // pixels in view: the canvas shows it as soon as it can.
+                let rects = job.work.next_rects(budget, MAX_RECTS_PER_BATCH, !job.shown);
                 if rects.is_empty() {
                     return F32Step::Finished;
                 }
@@ -1615,22 +1737,20 @@ impl CanvasRenderer {
             return F32Step::Waiting;
         };
         let image_size = params.map.size;
+        let count = rects.len();
         let mut area = 0;
-        let mut timed = false;
+        // The whole batch is timed, from its first rectangle's first pass to
+        // its last one's last pass (timestamps carry across submissions):
+        // during a drag the first is often a thin strip, mostly overhead.
+        let writes = self.timer.as_mut().and_then(GpuTimer::frame_writes);
+        let timed = writes.is_some();
+        let mut last_encoder = None;
         for (i, rect) in rects.into_iter().enumerate() {
-            // The first rectangle's passes are timed.
-            let writes = if i == 0 {
-                self.timer.as_mut().and_then(GpuTimer::frame_writes)
-            } else {
-                None
-            };
-            if writes.is_some() {
-                self.timed_batch = Some(rect.area());
-            }
-            let (first, last) = match writes {
-                Some(w) => (Some(w.first), Some(w.last)),
-                None => (None, None),
-            };
+            let first = writes.as_ref().filter(|_| i == 0).map(|w| w.first.clone());
+            let last = writes
+                .as_ref()
+                .filter(|_| i + 1 == count)
+                .map(|w| w.last.clone());
             let band = Band {
                 rows: rect.rows(),
                 cols: Some(rect.cols()),
@@ -1669,24 +1789,29 @@ impl CanvasRenderer {
                 frame,
                 last,
             );
-            if i == 0 {
-                if let Some(timer) = self.timer.as_mut() {
-                    timer.resolve(&mut encoder);
-                    timed = true;
-                }
+            area += rect.area();
+            if i + 1 == count {
+                last_encoder = Some(encoder);
+            } else {
+                queue.submit([encoder.finish()]);
+            }
+        }
+        // The last submission resolves the timestamps.
+        if let Some(mut encoder) = last_encoder {
+            if let Some(timer) = self.timer.as_mut().filter(|_| timed) {
+                timer.resolve(&mut encoder);
             }
             queue.submit([encoder.finish()]);
-            area += rect.area();
         }
-        if timed {
-            if let Some(timer) = self.timer.as_mut() {
-                timer.after_submit();
-            }
+        let sent = Instant::now();
+        if let Some(timer) = self.timer.as_mut().filter(|_| timed) {
+            timer.after_submit();
+            self.timed_batch = Some((sent, area, self.frame_no));
         }
         job.idle.store(false, Ordering::Release);
         let flag = Arc::clone(&job.idle);
         queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
-        job.batch = Some((Instant::now(), area, self.frame_no));
+        job.batch = Some((sent, area, self.frame_no));
         if !preview {
             self.pixels_iterated += area;
         }
@@ -2378,6 +2503,25 @@ mod tests {
         }
         let banded = read_output_rgba(device, queue, &target, size[0], size[1]);
         assert_eq!(whole, banded);
+    }
+
+    #[test]
+    fn a_timer_reading_of_no_use_falls_back_to_the_frames() {
+        let start = BatchSizer::default().pixels();
+        let sized = |ms: Option<f64>, frames: Learned| {
+            let mut sizer = BatchSizer::default();
+            size_from_timer(&mut sizer, start, ms, frames);
+            sizer.pixels()
+        };
+        // A usable reading sizes the batch: 1 ms is well within the budget.
+        assert!(sized(Some(1.0), Learned::Took(40.0)) > start);
+        // Zero, not a number, or lost: the frames say what they saw. Seen
+        // finished 40 ms after it was sent, the batch was too big.
+        for ms in [Some(0.0), Some(f64::NAN), Some(f64::INFINITY), None] {
+            assert!(sized(ms, Learned::Took(40.0)) < start, "{ms:?}");
+            // Seen finished at the very next frame, it kept up.
+            assert_eq!(sized(ms, Learned::Grow), start + start / 2, "{ms:?}");
+        }
     }
 
     #[test]

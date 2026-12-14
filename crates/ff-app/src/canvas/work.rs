@@ -2,8 +2,9 @@
 
 //! The pixels of a canvas image still to compute, as rectangles in the order
 //! they are done: what the canvas shows first, then the margin rendered
-//! ahead of a pan. A pan moves the rectangles with the image and adds the
-//! strips it exposes in front (docs/specs/smooth-navigation.md).
+//! ahead of a pan, nearest the canvas first. A pan moves the rectangles with
+//! the image and adds the strips it exposes, their parts in view in front
+//! (docs/specs/smooth-navigation.md).
 
 use std::collections::VecDeque;
 
@@ -110,6 +111,21 @@ impl PixRect {
             (self.y1 + 1).min(size[1]),
         )
     }
+
+    /// Pixels between this rectangle and `other` along the axis they are
+    /// further apart in, 0 if they touch or overlap: about how far the view
+    /// must pan before one reaches the other.
+    pub fn gap(&self, other: &Self) -> u32 {
+        let x = other
+            .x0
+            .saturating_sub(self.x1)
+            .max(self.x0.saturating_sub(other.x1));
+        let y = other
+            .y0
+            .saturating_sub(self.y1)
+            .max(self.y0.saturating_sub(other.y1));
+        x.max(y)
+    }
 }
 
 /// The strips of a `size` image that a move by `d` pixels exposes (pixels
@@ -164,17 +180,13 @@ impl Work {
                 self.visible.push_back(inside);
             }
         }
-        for part in rect.minus(&self.view) {
-            if front {
-                self.margin.push_front(part);
-            } else {
-                self.margin.push_back(part);
-            }
-        }
+        self.margin.extend(rect.minus(&self.view));
     }
 
     /// The image moved by `d` pixels (see [`exposed`]): what was still to do
-    /// moves with it, and the exposed strips come first.
+    /// moves with it, and the parts of the exposed strips in view come
+    /// first. The margin is done nearest the view first, as that comes into
+    /// view first; the strips a pan exposes are at the far edge.
     pub fn shift(&mut self, d: [i32; 2]) {
         let old_visible = std::mem::take(&mut self.visible);
         let old_margin = std::mem::take(&mut self.margin);
@@ -187,6 +199,9 @@ impl Work {
         for strip in exposed(d, self.size).into_iter().rev() {
             self.add(strip, true);
         }
+        // Stable: parts as near as each other keep their order.
+        let view = self.view;
+        self.margin.make_contiguous().sort_by_key(|r| r.gap(&view));
     }
 
     /// The next batch: up to `rows` whole rows of the first rectangle (the
@@ -207,12 +222,41 @@ impl Work {
         Some(batch)
     }
 
-    /// Width of the next batch's rows (to size it), if any.
-    pub fn next_width(&self) -> Option<u32> {
+    /// The rectangles of the next batch, in order: about `budget` pixels,
+    /// in at most `max` rectangles, each whole workgroups of 8 rows unless
+    /// fewer are left or the budget is smaller. A rectangle the budget cuts
+    /// short ends the batch: a few more of its rows would each need a
+    /// submission of their own. With `end_at_view`, the batch also ends
+    /// with the last pixels in view, so the image can be shown at once.
+    pub fn next_rects(&mut self, budget: u64, max: usize, end_at_view: bool) -> Vec<PixRect> {
+        let budget = budget.max(1);
+        let mut rects = Vec::new();
+        let mut area = 0;
+        while area < budget && rects.len() < max {
+            let Some(front) = self.front() else {
+                break;
+            };
+            let rows = ((budget - area) / u64::from(front.width().max(1))).max(1);
+            let rows = if rows >= 8 { rows / 8 * 8 } else { rows };
+            let rows = rows.min(u64::from(u32::MAX)) as u32;
+            let Some(rect) = self.next_batch(rows) else {
+                break;
+            };
+            area += rect.area();
+            rects.push(rect);
+            if rows < front.height() || (end_at_view && self.visible_done()) {
+                break;
+            }
+        }
+        rects
+    }
+
+    /// The rectangle the next batch starts on, if any.
+    fn front(&self) -> Option<PixRect> {
         self.visible
             .front()
             .or_else(|| self.margin.front())
-            .map(PixRect::width)
+            .copied()
     }
 
     /// Whether every pixel in view is done.
@@ -379,12 +423,93 @@ mod tests {
     }
 
     #[test]
+    fn the_margin_nearest_the_view_comes_first() {
+        // A drag to the right: each move exposes a strip at the left edge,
+        // and the strip exposed before moves nearer the view, which it
+        // enters first.
+        let size = [40, 30];
+        let view = PixRect::new(10, 10, 30, 20);
+        let mut work = Work::none(size, view);
+        work.shift([4, 0]);
+        work.shift([4, 0]);
+        assert_eq!(work.next_batch(100), Some(PixRect::new(4, 0, 8, 30)));
+        assert_eq!(work.next_batch(100), Some(PixRect::new(0, 0, 4, 30)));
+        assert!(work.is_done());
+
+        // Any moves, mid-render or not: the parts of the exposed strips in
+        // view come first, then the margin by its distance from the view.
+        let mut work = Work::whole(size, view);
+        for d in [[3, -2], [-5, 4], [7, 1], [0, -6], [-2, 0]] {
+            work.next_batch(2);
+            work.shift(d);
+            let in_view: Vec<PixRect> = exposed(d, size)
+                .iter()
+                .map(|s| s.intersect(&view))
+                .filter(|r| !r.is_empty())
+                .collect();
+            let ahead: Vec<PixRect> = work.visible.iter().take(in_view.len()).copied().collect();
+            assert_eq!(ahead, in_view, "{d:?}");
+            let gaps: Vec<u32> = work.margin.iter().map(|r| r.gap(&view)).collect();
+            assert!(gaps.is_sorted(), "{d:?}: {gaps:?}");
+        }
+    }
+
+    #[test]
+    fn gaps_count_the_pixels_between_rectangles() {
+        let view = PixRect::new(10, 10, 30, 20);
+        assert_eq!(PixRect::new(0, 0, 4, 30).gap(&view), 6);
+        assert_eq!(PixRect::new(4, 0, 10, 30).gap(&view), 0);
+        assert_eq!(PixRect::new(30, 22, 40, 30).gap(&view), 2);
+        assert_eq!(PixRect::new(35, 0, 40, 3).gap(&view), 7);
+        assert_eq!(view.gap(&view), 0);
+    }
+
+    #[test]
     fn batches_take_whole_rows_of_one_rectangle() {
         let mut work = Work::whole([10, 10], PixRect::whole([10, 10]));
-        assert_eq!(work.next_width(), Some(10));
+        assert_eq!(work.front(), Some(PixRect::whole([10, 10])));
         assert_eq!(work.next_batch(4), Some(PixRect::new(0, 0, 10, 4)));
         assert_eq!(work.next_batch(0), Some(PixRect::new(0, 4, 10, 5)));
         assert_eq!(work.next_batch(100), Some(PixRect::new(0, 5, 10, 10)));
         assert_eq!(work.next_batch(1), None);
+    }
+
+    #[test]
+    fn a_batch_is_whole_workgroups_and_ends_where_the_budget_cuts() {
+        // 25 rows' worth: three workgroups, not those and then one row in a
+        // submission of its own.
+        let size = [64, 40];
+        let mut work = Work::whole(size, PixRect::whole(size));
+        let rects = work.next_rects(25 * 64, 16, true);
+        assert_eq!(rects, [PixRect::new(0, 0, 64, 24)]);
+        // Less than a workgroup's worth: what the budget allows.
+        assert_eq!(
+            work.next_rects(5 * 64, 16, true),
+            [PixRect::new(0, 24, 64, 29)]
+        );
+
+        // A pan's strips: each whole while the budget lasts, then as much of
+        // the next as it allows.
+        let mut work = Work::none(size, PixRect::whole(size));
+        work.shift([6, 4]);
+        let strips = exposed([6, 4], size);
+        assert_eq!(strips.len(), 2);
+        let s = strips[1];
+        let budget = strips[0].area() + 2 * u64::from(s.width());
+        let rects = work.next_rects(budget, 16, true);
+        assert_eq!(rects, [strips[0], PixRect::new(s.x0, s.y0, s.x1, s.y0 + 2)]);
+        let mut work = Work::none(size, PixRect::whole(size));
+        work.shift([6, 4]);
+        assert_eq!(work.next_rects(1 << 20, 1, true), [strips[0]]);
+
+        // Until the image is shown, a batch ends with its last pixels in
+        // view, before the margin; after, it goes on into the margin.
+        let view = PixRect::new(8, 8, 56, 32);
+        let mut work = Work::whole(size, view);
+        assert_eq!(work.next_rects(1 << 20, 16, true), [view]);
+        let mut work = Work::whole(size, view);
+        let rects = work.next_rects(1 << 20, 16, false);
+        assert_eq!(rects[0], view);
+        assert!(rects.len() > 1 && work.is_done());
     }
 }

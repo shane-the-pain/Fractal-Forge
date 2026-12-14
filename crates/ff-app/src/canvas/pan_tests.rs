@@ -21,6 +21,15 @@ fn overscan(margin: u32) -> Overscan {
     Overscan { margin, deep: true }
 }
 
+/// Waits until the GPU has done everything `r` sent it. Real GPUs work
+/// asynchronously: until then, batches sent may still be running.
+fn wait(r: &CanvasRenderer) {
+    let _ = r
+        .render_state
+        .device
+        .poll(wgpu::PollType::wait_indefinitely());
+}
+
 /// Frames until all the work (margin included) is done.
 fn settle(r: &mut CanvasRenderer, doc: &Document, os: Overscan, ctx: &egui::Context) -> Frame {
     for _ in 0..100_000 {
@@ -28,10 +37,7 @@ fn settle(r: &mut CanvasRenderer, doc: &Document, os: Overscan, ctx: &egui::Cont
         if !r.working() {
             return frame;
         }
-        let _ = r
-            .render_state
-            .device
-            .poll(wgpu::PollType::wait_indefinitely());
+        wait(r);
     }
     panic!("the image never finished");
 }
@@ -42,6 +48,44 @@ fn pan(doc: &mut Document, dx: f64, dy: f64) {
     let mut frame = LocalFrame::new(SIZE, doc.view.mag, doc.frame_terms);
     frame.pan(dx, dy);
     doc.move_view(frame.offset, frame.mag);
+}
+
+/// Zooms `doc` in by `factor` about the canvas's centre, as a key does.
+fn zoom(doc: &mut Document, factor: f64) {
+    let frame = LocalFrame::new(SIZE, doc.view.mag, doc.frame_terms);
+    doc.move_view(frame.offset, doc.view.mag * factor);
+}
+
+/// The stand-in's texture, once the renderer has made one.
+fn stand_texture(r: &CanvasRenderer) -> Option<egui::TextureId> {
+    r.stand.texture.as_ref().map(|(_, id, _)| *id)
+}
+
+/// Where a layer lands on the canvas, `[x0, y0, x1, y1]`, to within a
+/// millionth of a pixel.
+fn assert_rect(rect: [f64; 4], want: [f64; 4], what: &str) {
+    assert!(
+        rect.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6),
+        "{what}: {rect:?}, want {want:?}"
+    );
+}
+
+/// `[x0, y0, x1, y1]` of the canvas, grown by `m` pixels on every side.
+fn canvas_rect(m: f64) -> [f64; 4] {
+    let [w, h] = SIZE.map(f64::from);
+    [-m, -m, w + m, h + m]
+}
+
+/// The canvas's `[x0, y0, x1, y1]` grown by `m` pixels on every side and
+/// scaled 2× about its centre: where an image lands after a 2× zoom.
+fn zoomed_rect(m: f64) -> [f64; 4] {
+    let [w, h] = SIZE.map(f64::from);
+    [
+        -w / 2.0 - 2.0 * m,
+        -h / 2.0 - 2.0 * m,
+        1.5 * w + 2.0 * m,
+        1.5 * h + 2.0 * m,
+    ]
 }
 
 /// The image a fresh renderer makes of `doc`.
@@ -60,7 +104,16 @@ fn differing(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
+/// A finished image has every pixel: a pixel not computed is transparent.
+/// (The 1% that `assert_close` allows would hide a missing row or column.)
+fn assert_whole(image: &[u8], what: &str) {
+    let missing = image.chunks(4).filter(|p| p[3] != 255).count();
+    assert_eq!(missing, 0, "{what}: {missing} pixels are not computed");
+}
+
 fn assert_close(reused: &[u8], fresh: &[u8], what: &str) {
+    assert_whole(reused, what);
+    assert_whole(fresh, &format!("{what} (fresh render)"));
     let n = reused.len() / 4;
     let d = differing(reused, fresh);
     // Moving the centre rounds it to f32 differently, which may change a
@@ -106,10 +159,17 @@ fn pans_inside_the_margin_need_no_visible_pixels() {
     for (dx, dy) in [(40.0, 0.0), (48.0, -60.0), (40.0, -68.0)] {
         pan(&mut doc, dx, dy);
         r.prepare(&doc, SIZE, os, &ctx);
-        assert!(
-            !r.busy(),
+        // The margin's batch from the frame before may still be on the GPU,
+        // but no pixel the canvas shows is left to compute.
+        assert_eq!(
+            r.visible_pixels_left(),
+            0,
             "after ({dx}, {dy}) the canvas's part is all there"
         );
+        // Once the GPU has caught up, the image counts as whole.
+        wait(&r);
+        r.prepare(&doc, SIZE, os, &ctx);
+        assert!(!r.busy(), "after ({dx}, {dy}) the image is whole");
     }
 }
 
@@ -136,18 +196,12 @@ fn pans_beyond_the_margin_and_mid_render_match_fresh_renders() {
         doc.sync_precise_center();
         for _ in 0..4 {
             r.prepare(&doc, SIZE, os, &ctx);
-            let _ = r
-                .render_state
-                .device
-                .poll(wgpu::PollType::wait_indefinitely());
+            wait(&r);
         }
         for (dx, dy) in [(7.0, 0.0), (0.0, -12.0), (-3.0, 5.0)] {
             pan(&mut doc, dx, dy);
             r.prepare(&doc, SIZE, os, &ctx);
-            let _ = r
-                .render_state
-                .device
-                .poll(wgpu::PollType::wait_indefinitely());
+            wait(&r);
         }
         settle(&mut r, &doc, os, &ctx);
         let reused = r.read_image().expect("image").2;
@@ -221,28 +275,42 @@ fn zooms_show_the_last_image_scaled_until_the_new_one_lands() {
 
 #[test]
 fn formulas_that_depend_on_the_pixel_start_over() {
-    let Some(mut r) = renderer() else { return };
     let ctx = egui::Context::default();
     let os = overscan(16);
-    let text = "Placed { z = pixel + 0.0005 * scrnpix:\n z = sqr(z) + pixel\n |z| <= 4 }\n";
-    let file = ff_formula::FrmFile::parse(Some("placed.frm"), text);
-    let program = file.compile(&file.entries[0]).expect("compiles");
-    assert!(program.uses_pixel_position());
-    let mut doc = Document {
-        source: Source::Formula {
-            program: Arc::new(program),
-            file: "placed.frm".into(),
-            definition: text.into(),
-        },
-        ..Document::default()
-    };
-    let shown = settle(&mut r, &doc, os, &ctx);
-    // No margin either: it would move every pixel's `scrnpix`.
-    let [x0, ..] = shown.layers.last().unwrap().2;
-    assert!(x0.abs() < 1e-6, "no margin: {x0}");
-    pan(&mut doc, 5.0, 0.0);
-    settle(&mut r, &doc, os, &ctx);
-    assert_eq!(r.shifts, 0);
+    // `scrnpix` follows the pixel's place in the picture and `center` the
+    // view's centre: a pixel a pan moves would keep the old value.
+    for (file, text) in [
+        (
+            "placed.frm",
+            "Placed { z = pixel + 0.0005 * scrnpix:\n z = sqr(z) + pixel\n |z| <= 4 }\n",
+        ),
+        (
+            "centred.frm",
+            "Centred { z = pixel + 0.5 * center:\n z = sqr(z) + pixel\n |z| <= 4 }\n",
+        ),
+    ] {
+        let Some(mut r) = renderer() else { return };
+        let parsed = ff_formula::FrmFile::parse(Some(file), text);
+        let program = parsed.compile(&parsed.entries[0]).expect("compiles");
+        assert!(program.uses_pixel_position(), "{file}");
+        let mut doc = Document {
+            source: Source::Formula {
+                program: Arc::new(program),
+                file: file.into(),
+                definition: text.into(),
+            },
+            ..Document::default()
+        };
+        let shown = settle(&mut r, &doc, os, &ctx);
+        // No margin either: no pan could use it.
+        let [x0, ..] = shown.layers.last().unwrap().2;
+        assert!(x0.abs() < 1e-6, "{file}: no margin: {x0}");
+        pan(&mut doc, 5.0, 0.0);
+        settle(&mut r, &doc, os, &ctx);
+        assert_eq!(r.shifts, 0, "{file}");
+        let image = r.read_image().expect("image").2;
+        assert_close(&image, &fresh(&doc, os), file);
+    }
 }
 
 #[test]
@@ -286,12 +354,6 @@ fn a_pan_before_the_margin_is_rendered_shows_nothing_of_the_image_before() {
     let Some(mut r) = renderer() else { return };
     let ctx = egui::Context::default();
     let os = overscan(16);
-    let wait = |r: &CanvasRenderer| {
-        let _ = r
-            .render_state
-            .device
-            .poll(wgpu::PollType::wait_indefinitely());
-    };
     // A pan part way into the visible image, and one once all of it is
     // computed but before the frame that shows it.
     for visible_done in [false, true] {
@@ -321,6 +383,7 @@ fn a_pan_before_the_margin_is_rendered_shows_nothing_of_the_image_before() {
         // so what is under it shows) or the new image's.
         let shown = on_screen(&r);
         let want = fresh(&doc, os);
+        assert_whole(&want, "the fresh render");
         let wrong = shown
             .iter()
             .zip(want.chunks(4))
@@ -366,10 +429,7 @@ fn the_frame_that_shows_an_image_clears_its_margin() {
     doc.sync_precise_center();
     while {
         r.prepare(&doc, SIZE, os, &ctx);
-        let _ = r
-            .render_state
-            .device
-            .poll(wgpu::PollType::wait_indefinitely());
+        wait(&r);
         r.busy()
     } {}
     assert!(!r.margin_stale);
@@ -379,6 +439,7 @@ fn the_frame_that_shows_an_image_clears_its_margin() {
     let mut want = renderer().expect("GPU");
     settle(&mut want, &doc, os, &ctx);
     let want = whole_target(&want);
+    assert_whole(want.as_flattened(), "the fresh render");
     let wrong = shown
         .iter()
         .zip(&want)
@@ -437,10 +498,7 @@ fn random_pans_in_rotated_and_skewed_frames_match_fresh_renders() {
             r.prepare(&doc, SIZE, os, &ctx);
             // Some pans wait for a few batches, some land mid-render.
             for _ in 0..next(4) {
-                let _ = r
-                    .render_state
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely());
+                wait(&r);
                 r.prepare(&doc, SIZE, os, &ctx);
             }
         }
@@ -449,4 +507,373 @@ fn random_pans_in_rotated_and_skewed_frames_match_fresh_renders() {
         let reused = r.read_image().expect("image").2;
         assert_close(&reused, &fresh(&doc, os), what);
     }
+}
+
+#[test]
+fn a_zoom_soon_after_a_pan_shows_the_panned_image_scaled() {
+    let ctx = egui::Context::default();
+    for margin in [0, 16] {
+        let Some(mut r) = renderer() else { return };
+        let os = overscan(margin);
+        let mut doc = Document::default();
+        settle(&mut r, &doc, os, &ctx);
+        // A pan past the margin: strips of the canvas's part are still to
+        // come, and the image the zoom replaces is not whole.
+        pan(&mut doc, 40.0, 25.0);
+        r.prepare(&doc, SIZE, os, &ctx);
+        assert!(r.busy(), "margin {margin}: the strips are on their way");
+        zoom(&mut doc, 2.0);
+        let first = r.prepare(&doc, SIZE, os, &ctx);
+        // The first frame after the zoom paints the panned image, margin
+        // and all, at twice its size about the centre, under the new one.
+        let stand = stand_texture(&r).expect("a stand-in");
+        assert_eq!(first.layers[0].0, stand, "margin {margin}: a stand-in");
+        let m = f64::from(margin);
+        assert_rect(first.layers[0].2, zoomed_rect(m), "the stand-in");
+        let done = settle(&mut r, &doc, os, &ctx);
+        assert_eq!(done.layers.len(), 1, "margin {margin}: the stand-in goes");
+    }
+}
+
+#[test]
+fn a_zoom_soon_after_a_deep_pan_shows_the_panned_image_scaled() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let mut doc = Document::default();
+    doc.view.mag = 1e18;
+    doc.view.center = Complex::new(-0.743_643_887_037_151, 0.131_825_904_205_33);
+    doc.params.max_iter = 2000;
+    doc.sync_precise_center();
+    settle(&mut r, &doc, os, &ctx);
+    assert!(is_deep(r.precision), "{:?}", r.precision);
+    pan(&mut doc, 23.0, 9.0);
+    r.prepare(&doc, SIZE, os, &ctx);
+    assert!(r.busy(), "the deep image is coming in again");
+    zoom(&mut doc, 2.0);
+    let first = r.prepare(&doc, SIZE, os, &ctx);
+    let stand = stand_texture(&r).expect("a stand-in");
+    assert_eq!(first.layers[0].0, stand, "a stand-in");
+    assert_rect(first.layers[0].2, zoomed_rect(16.0), "the stand-in");
+    let done = settle(&mut r, &doc, os, &ctx);
+    assert_eq!(done.layers.len(), 1, "the stand-in goes");
+}
+
+#[test]
+fn a_zoom_undone_before_it_lands_shows_the_image_before() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let doc = Document::default();
+    settle(&mut r, &doc, os, &ctx);
+    let before = r.image.as_ref().expect("an image").0.clone();
+    // A zoom, undone before the zoomed image is in.
+    let mut zoomed = doc.clone();
+    zoom(&mut zoomed, 2.0);
+    r.prepare(&zoomed, SIZE, os, &ctx);
+    wait(&r);
+    assert!(r.busy(), "the zoomed image is still coming in");
+    let stand = stand_texture(&r).expect("a stand-in");
+    // From the undo on, every frame shows the image before whole: the
+    // stand-in copied from it, then the image itself.
+    for n in 0.. {
+        let frame = r.prepare(&doc, SIZE, os, &ctx);
+        let (texture, _, rect) = frame.layers[0];
+        if texture == stand {
+            assert_rect(rect, canvas_rect(16.0), &format!("frame {n}: the stand-in"));
+        } else {
+            // The image itself, whole, on top (its preview may lie under it
+            // while the margin comes in).
+            assert!(
+                !r.busy(),
+                "frame {n}: no stand-in, and the image is not whole"
+            );
+            let (texture, _, rect) = *frame.layers.last().expect("a layer");
+            assert_eq!(Some(texture), r.full.texture, "frame {n}");
+            assert_rect(rect, canvas_rect(16.0), &format!("frame {n}: the image"));
+        }
+        if !r.working() {
+            break;
+        }
+        wait(&r);
+    }
+    assert_eq!(r.image.as_ref().expect("an image").0, before);
+    let image = r.read_image().expect("image").2;
+    assert_close(&image, &fresh(&doc, os), "after the undo");
+}
+
+#[test]
+fn a_change_of_type_drops_the_stand_in() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let mut doc = Document::default();
+    settle(&mut r, &doc, os, &ctx);
+    zoom(&mut doc, 2.0);
+    r.prepare(&doc, SIZE, os, &ctx);
+    let stand = stand_texture(&r).expect("a stand-in");
+    // Another type before the zoomed image is in: the Mandelbrot set
+    // scaled under a Julia set would be wrong.
+    doc.set_builtin(ff_formula::builtins::find("julia").expect("julia is built in"));
+    doc.sync_precise_center();
+    let frame = r.prepare(&doc, SIZE, os, &ctx);
+    assert!(
+        frame.layers.iter().all(|l| l.0 != stand),
+        "no stand-in: {:?}",
+        frame.layers
+    );
+    // A zoom during the new type's first image: its margin still holds the
+    // image before, so the stand-in is the canvas's part of it only.
+    loop {
+        wait(&r);
+        r.prepare(&doc, SIZE, os, &ctx);
+        let job = r.f32_job.as_ref().expect("an f32 image");
+        if matches!(job.stage, F32Stage::Full) && job.work.visible_left() < job.key.view().area() {
+            break;
+        }
+    }
+    assert!(r.margin_stale && r.busy());
+    zoom(&mut doc, 2.0);
+    let first = r.prepare(&doc, SIZE, os, &ctx);
+    assert_eq!(first.layers[0].0, stand, "the Julia set's stand-in");
+    assert_rect(
+        first.layers[0].2,
+        zoomed_rect(0.0),
+        "no margin in the stand-in",
+    );
+}
+
+#[test]
+fn an_image_rendered_smaller_still_fills_the_canvas() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    // An adapter whose buffers hold a quarter of the canvas's pixels: the
+    // image is rendered at half the size each way.
+    r.max_pixels = u64::from(SIZE[0] * SIZE[1]) / 4;
+    let mut doc = Document::default();
+    let shown = settle(&mut r, &doc, os, &ctx);
+    assert_eq!(r.rendered_size, SIZE.map(|v| v / 2));
+    assert_eq!(shown.layers.len(), 1);
+    assert_rect(shown.layers[0].2, canvas_rect(0.0), "the image");
+    // A zoom's stand-in, scaled the same way.
+    zoom(&mut doc, 2.0);
+    let first = r.prepare(&doc, SIZE, os, &ctx);
+    assert_eq!(Some(first.layers[0].0), stand_texture(&r));
+    assert_rect(first.layers[0].2, zoomed_rect(0.0), "the stand-in");
+    let done = settle(&mut r, &doc, os, &ctx);
+    assert_rect(done.layers[0].2, canvas_rect(0.0), "the zoomed image");
+}
+
+/// A formula whose shader cannot be built: one value is defined twice.
+fn broken_formula() -> Source {
+    let text = "Broken { z = pixel:\n z = sqr(z) + pixel\n |z| <= 4 }\n";
+    let file = ff_formula::FrmFile::parse(Some("broken.frm"), text);
+    let mut program = file.compile(&file.entries[0]).expect("compiles");
+    let def = program
+        .body
+        .0
+        .iter()
+        .find(|s| matches!(s, ff_core::ir::Stmt::Def(..)))
+        .cloned()
+        .expect("a definition");
+    program.body.0.push(def);
+    Source::Formula {
+        program: Arc::new(program),
+        file: "broken.frm".into(),
+        definition: text.into(),
+    }
+}
+
+#[test]
+fn a_formula_that_does_not_build_leaves_the_last_image() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let doc = Document::default();
+    settle(&mut r, &doc, os, &ctx);
+    let before = r.read_image().expect("image").2;
+    let broken = Document {
+        source: broken_formula(),
+        ..doc.clone()
+    };
+    for _ in 0..3 {
+        let frame = r.prepare(&broken, SIZE, os, &ctx);
+        wait(&r);
+        assert!(r.error.is_some(), "the shader does not build");
+        // The last image stays on screen, whole, with the error over it.
+        assert_eq!(frame.layers.len(), 1);
+        assert_rect(frame.layers[0].2, canvas_rect(16.0), "the last image");
+        let still = r.read_image().expect("the last image").2;
+        assert_whole(&still, "the last image");
+        assert_eq!(still, before);
+    }
+    // Back to a formula that builds: the error goes.
+    r.prepare(&doc, SIZE, os, &ctx);
+    assert!(r.error.is_none());
+}
+
+#[test]
+fn a_pan_after_an_error_starts_over() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let mut doc = Document::default();
+    doc.view.mag = 1e18;
+    doc.view.center = Complex::new(-0.743_643_887_037_151, 0.131_825_904_205_33);
+    doc.params.max_iter = 2000;
+    doc.sync_precise_center();
+    r.prepare(&doc, SIZE, os, &ctx);
+    // The reference orbit's thread stops without a result.
+    let (tx, rx) = mpsc::channel();
+    drop(tx);
+    r.deep.as_mut().expect("a deep image").stage = DeepStage::Reference {
+        rx,
+        only_glitched: false,
+    };
+    r.prepare(&doc, SIZE, os, &ctx);
+    assert!(r.error.is_some(), "the image stopped on an error");
+    assert!(!r.working());
+    // The image in the target has holes: a pan starts over instead of
+    // moving them into view.
+    pan(&mut doc, 10.0, 4.0);
+    r.prepare(&doc, SIZE, os, &ctx);
+    assert_eq!(r.shifts, 0, "the holed image was moved");
+    settle(&mut r, &doc, os, &ctx);
+    assert!(r.error.is_none());
+    let image = r.read_image().expect("image").2;
+    assert_close(&image, &fresh(&doc, os), "after the error");
+}
+
+#[test]
+fn the_frame_that_finishes_the_preview_starts_the_image() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let doc = Document::default();
+    let mut previewing = false;
+    loop {
+        let before = r.pixels_iterated;
+        r.prepare(&doc, SIZE, os, &ctx);
+        let job = r.f32_job.as_ref().expect("an f32 image");
+        if previewing && matches!(job.stage, F32Stage::Full) {
+            // No frame is spent only saying the preview is done.
+            assert!(r.pixels_iterated > before, "no batch of the image");
+            break;
+        }
+        previewing = matches!(job.stage, F32Stage::Preview(_));
+        wait(&r);
+    }
+}
+
+#[test]
+fn clearing_the_margin_recolors_the_pixels_next_to_it() {
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    // Distance shading colors each pixel from its neighbours.
+    let mut doc = Document::default();
+    doc.colors.mode = ff_color::ColorMode::Distance;
+    doc.colors.edge_shading = true;
+    let (Some(mut r), Some(mut clean)) = (renderer(), renderer()) else {
+        return;
+    };
+    // `r` had another image before; `clean` had none, so its margin never
+    // held anything.
+    settle(&mut r, &doc, os, &ctx);
+    doc.view.center = Complex::new(-0.75, 0.1);
+    doc.view.mag *= 6.0;
+    doc.sync_precise_center();
+    let frame = ColorFrame::for_params(&doc.formula_params(SIZE).program);
+    let mut shown = Vec::new();
+    for r in [&mut r, &mut clean] {
+        // Up to the canvas's last batch, before the frame that shows it.
+        loop {
+            r.prepare(&doc, SIZE, os, &ctx);
+            wait(r);
+            let job = r.f32_job.as_ref().expect("an f32 image");
+            if matches!(job.stage, F32Stage::Full) && job.work.visible_done() {
+                break;
+            }
+        }
+        assert!(r.margin_stale);
+        r.clear_stale_margin(&doc, &frame);
+        wait(r);
+        let image = on_screen(r);
+        assert_whole(image.as_flattened(), "the canvas's part");
+        shown.push(image);
+    }
+    // The canvas's edge was colored against the image before; clearing the
+    // margin colors it again.
+    let wrong = shown[0]
+        .iter()
+        .zip(&shown[1])
+        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(a, b)| a.abs_diff(*b) > 2))
+        .count();
+    assert_eq!(wrong, 0, "pixels colored against the image before");
+}
+
+#[test]
+fn a_margin_too_big_for_the_gpu_is_left_out() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let doc = Document::default();
+    // A settings file edited by hand: no overflow, and no margin.
+    for margin in [u32::MAX, 1 << 31, 1 << 20] {
+        assert_eq!(
+            r.margin_for(&doc, PrecisionMode::F32, SIZE, overscan(margin)),
+            0
+        );
+    }
+    let shown = settle(&mut r, &doc, overscan(u32::MAX), &ctx);
+    assert_rect(shown.layers[0].2, canvas_rect(0.0), "the image");
+}
+
+#[test]
+fn a_batch_of_several_rectangles_is_timed_whole() {
+    let Some(mut r) = renderer() else { return };
+    if r.timer.is_none() {
+        eprintln!("no GPU timestamps here: nothing to time");
+        return;
+    }
+    let ctx = egui::Context::default();
+    let os = overscan(0);
+    let mut doc = Document::default();
+    // An image part way in.
+    loop {
+        r.prepare(&doc, SIZE, os, &ctx);
+        wait(&r);
+        if r.f32_job
+            .as_ref()
+            .is_some_and(|j| j.stage == F32Stage::Full)
+        {
+            break;
+        }
+    }
+    // A pan while its last batch is still on the GPU: the work moves, and
+    // the strips the pan exposes go first in the next batch.
+    let idle = Arc::clone(&r.f32_job.as_ref().expect("an f32 image").idle);
+    idle.store(false, Ordering::Release);
+    pan(&mut doc, 6.0, 4.0);
+    r.prepare(&doc, SIZE, os, &ctx);
+    assert_eq!(r.shifts, 1);
+    // The timer's last reading is in, so the next batch is timed.
+    wait(&r);
+    if let Some(timer) = r.timer.as_mut().filter(|t| t.is_pending()) {
+        let _ = timer.try_take_ms();
+    }
+    assert!(!r.timer.as_ref().is_some_and(GpuTimer::is_pending));
+    // The next frame's batch: a band and a strip.
+    idle.store(true, Ordering::Release);
+    let before = r.pixels_iterated;
+    let frame = ColorFrame::for_params(&doc.formula_params(SIZE).program);
+    let (device, queue) = (r.render_state.device.clone(), r.render_state.queue.clone());
+    r.advance_f32(&device, &queue, &doc, &frame);
+    let sent = r.pixels_iterated - before;
+    let first = work::exposed([6, 4], SIZE)[0].area();
+    assert!(
+        sent > first,
+        "one batch of several rectangles: {sent} pixels"
+    );
+    // The batch sizer learns from all of it.
+    assert_eq!(r.timed_batch.map(|(_, pixels, _)| pixels), Some(sent));
 }
