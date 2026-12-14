@@ -9,7 +9,7 @@ use ff_core::ir::Func;
 use toml::de::{DeTable, DeValue};
 use toml::Spanned;
 
-use super::text::parse_text;
+use super::text::{parse_text, Piece};
 use super::*;
 
 type Val<'i> = Spanned<DeValue<'i>>;
@@ -285,9 +285,24 @@ impl Reader<'_> {
     /// Demo text: markup and braces are checked here.
     fn rich(&mut self, v: &Val<'_>, what: &str) -> Option<String> {
         let s = self.string(v, what)?;
-        if let Err((_, message)) = parse_text(&s) {
-            self.error(v.span(), format!("`{what}`: {message}"));
-            return None;
+        match parse_text(&s) {
+            Err((_, message)) => {
+                self.error(v.span(), format!("`{what}`: {message}"));
+                return None;
+            }
+            Ok(pieces) => {
+                for p in pieces {
+                    if let Piece::Term { term, .. } = p {
+                        if crate::learn::glossary().find(&term).is_none() {
+                            self.error(
+                                v.span(),
+                                format!("`{what}`: `[[{term}]]` is not in the glossary"),
+                            );
+                            return None;
+                        }
+                    }
+                }
+            }
         }
         Some(s)
     }

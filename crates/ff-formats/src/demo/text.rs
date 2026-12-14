@@ -7,7 +7,8 @@
 //! Braces hold key chips and live values: `{key:Undo}` shows the Undo
 //! command's key on this platform (so text cannot drift from the keymap),
 //! `{mag}` the magnification as it changes, and so on (see [`Live`]).
-//! `{{` and `}}` are literal braces.
+//! `{{` and `}}` are literal braces. `[[orbit]]` links a glossary term
+//! (shown as written), and `[[orbit|orbits]]` shows other words for it.
 
 use super::ACTION_NAMES;
 
@@ -29,6 +30,13 @@ pub enum Piece {
     Key(String),
     /// A live value.
     Live(Live),
+    /// A glossary term, linked: hovering shows its definition.
+    Term {
+        /// The glossary entry, as written (looked up without case).
+        term: String,
+        /// The words shown.
+        text: String,
+    },
     /// A new paragraph starts.
     Paragraph,
     /// A bullet item starts.
@@ -228,6 +236,27 @@ fn inline(b: &mut Builder, line: &str, base: usize) -> Result<(), (usize, String
                 }
                 i += close + 2;
             }
+            '[' if bytes.get(i + 1) == Some(&b'[') => {
+                let Some(close) = line[i + 2..].find("]]") else {
+                    return Err((base + i, "`[[` is not closed with `]]` on this line".into()));
+                };
+                let inner = &line[i + 2..i + 2 + close];
+                let (term, shown) = inner.split_once('|').unwrap_or((inner, inner));
+                let (term, shown) = (term.trim(), shown.trim());
+                if term.is_empty() || shown.is_empty() || inner.contains('[') {
+                    return Err((
+                        base + i,
+                        format!("`[[{inner}]]`: write [[term]] or [[term|words]]"),
+                    ));
+                }
+                b.push_text(&run, false);
+                run.clear();
+                b.pieces.push(Piece::Term {
+                    term: term.to_string(),
+                    text: shown.to_string(),
+                });
+                i += close + 4;
+            }
             '`' => {
                 let Some(close) = line[i + 1..].find('`') else {
                     return Err((base + i, "`` ` `` is not closed on this line".into()));
@@ -271,6 +300,7 @@ pub fn plain(pieces: &[Piece]) -> String {
                 out.push(']');
             }
             Piece::Live(l) => out.push_str(&format!("[{l:?}]")),
+            Piece::Term { text, .. } => out.push_str(text),
             Piece::Paragraph => out.push_str("\n\n"),
             Piece::Bullet => {
                 if !out.is_empty() && !out.ends_with('\n') {
@@ -319,6 +349,28 @@ mod tests {
     }
 
     #[test]
+    fn glossary_terms() {
+        let p = parse_text("Each [[orbit]] of the [[Julia set|Julia sets]] [x].").unwrap();
+        assert_eq!(
+            p,
+            vec![
+                text("Each ", false, false, false),
+                Piece::Term {
+                    term: "orbit".into(),
+                    text: "orbit".into()
+                },
+                text(" of the ", false, false, false),
+                Piece::Term {
+                    term: "Julia set".into(),
+                    text: "Julia sets".into()
+                },
+                text(" [x].", false, false, false),
+            ]
+        );
+        assert_eq!(plain(&p), "Each orbit of the Julia sets [x].");
+    }
+
+    #[test]
     fn paragraphs_bullets_and_code() {
         let p = parse_text("One\nline.\n\nTwo `z*z + c` here.\n- first\n- second").unwrap();
         assert_eq!(
@@ -335,6 +387,9 @@ mod tests {
         assert!(parse_text("a } b").is_err());
         assert!(parse_text("{weird}").unwrap_err().1.contains("unknown"));
         assert_eq!(parse_text("x\n  {bad}").unwrap_err().0, 4);
+        assert_eq!(parse_text("an [[orbit").unwrap_err().0, 3);
+        assert!(parse_text("[[|x]]").is_err());
+        assert!(parse_text("[[a|]]").is_err());
         assert!(parse_text("`open").is_err());
     }
 
@@ -350,6 +405,10 @@ mod tests {
             "}}",
             "é{key:Undo}ü",
             "\r\n- x\r\n",
+            "[[",
+            "[[]]",
+            "[[é|]]",
+            "[[a]]]",
         ] {
             let _ = parse_text(s);
         }

@@ -51,6 +51,10 @@ pub enum Action {
     Orbits,
     /// Crosshair over the canvas.
     Crosshair,
+    /// The Explain panel: what am I looking at?
+    Explain,
+    /// Outlines and labels for the parts of the Mandelbrot set.
+    PartLabels,
     /// Start or stop color cycling.
     CyclePlay,
     /// Full or half resolution.
@@ -79,6 +83,8 @@ pub enum Action {
     Settings,
     /// The keyboard sheet.
     Keyboard,
+    /// The glossary window.
+    Glossary,
     /// The Demo picker: the Tour, the Showcase and demo files.
     Demos,
     /// Start recording a demo, or stop and edit the steps.
@@ -201,6 +207,8 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(JuliaPreview, "Julia preview", "A live Julia set for the point under the cursor", View, true, None, key(NONE, Key::J)),
     action!(Orbits, "Orbits", "Trace the orbit of the point under the cursor", View, true, None, key(NONE, Key::O)),
     action!(Crosshair, "Crosshair", "Lines through the centre of the canvas", View, false, None, key(NONE, Key::K)),
+    action!(Explain, "Explain panel", "What am I looking at? A panel that explains the view in words, and follows you as you explore", View, true, key(CMD_SHIFT, Key::I), None),
+    action!(PartLabels, "Label the set's parts", "Outline the Mandelbrot set's main cardioid and label its bulbs with the length of their cycles", View, false, key(CMD_SHIFT, Key::L), None),
     action!(RenderQuality, "Render quality", "Full resolution, or half for speed", View, true, None, key(NONE, Key::V)),
     action!(Theme, "Light or dark theme", "Switch between the dark and light themes", View, false, key(CMD_SHIFT, Key::T), None),
     action!(ChooseType, "Choose type…", "Pick a fractal type", Fractal, false, None, key(NONE, Key::T)),
@@ -213,6 +221,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(TabPalette, "Palette", "Inspector: palette editor and cycling", Color, false, None, key(NONE, Key::E)),
     action!(CyclePlay, "Color cycling", "Start or stop cycling; while it runs: +/- direction, arrows speed, Enter random palette, Esc stop", Color, true, None, key(NONE, Key::C)),
     action!(Keyboard, "Keyboard", "This list of keys", Help, false, key(NONE, Key::F1), key(NONE, Key::Questionmark)),
+    action!(Glossary, "Glossary", "Words used in the app and about fractals, explained, with links to read more", Help, false, key(CMD_SHIFT, Key::G), None),
     action!(Demos, "Demos…", "The interactive Tour, the hands-free Showcase, and demo files", Help, false, key(CMD_SHIFT, Key::D), None),
 ];
 

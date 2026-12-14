@@ -51,6 +51,31 @@ impl IfsMap {
             self.m[i][0] * v[0] + self.m[i][1] * v[1] + self.m[i][2] * v[2] + self.t[i]
         })
     }
+
+    /// The most the map stretches a distance: the largest singular value
+    /// of its linear part. Below 1 the map is a contraction, which is what
+    /// makes the picture a union of smaller copies of itself.
+    pub fn stretch(&self) -> f64 {
+        // The largest eigenvalue of the symmetric matrix A = MᵀM, by the
+        // closed form for 3×3 symmetric matrices; the answer is its root.
+        let m = &self.m;
+        let a: [[f64; 3]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (0..3).map(|k| m[k][i] * m[k][j]).sum())
+        });
+        let off = a[0][1].powi(2) + a[0][2].powi(2) + a[1][2].powi(2);
+        if off == 0.0 {
+            return a[0][0].max(a[1][1]).max(a[2][2]).max(0.0).sqrt();
+        }
+        let q = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
+        let p2 = (a[0][0] - q).powi(2) + (a[1][1] - q).powi(2) + (a[2][2] - q).powi(2) + 2.0 * off;
+        let p = (p2 / 6.0).sqrt();
+        let b = |i: usize, j: usize| (a[i][j] - if i == j { q } else { 0.0 }) / p;
+        let det = b(0, 0) * (b(1, 1) * b(2, 2) - b(1, 2) * b(2, 1))
+            - b(0, 1) * (b(1, 0) * b(2, 2) - b(1, 2) * b(2, 0))
+            + b(0, 2) * (b(1, 0) * b(2, 1) - b(1, 1) * b(2, 0));
+        let phi = (det / 2.0).clamp(-1.0, 1.0).acos() / 3.0;
+        (q + 2.0 * p * phi.cos()).max(0.0).sqrt()
+    }
 }
 
 /// An iterated function system.
@@ -204,6 +229,40 @@ pub fn robust_bounds(points: &[[f64; 2]]) -> Option<[f64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stretch_is_the_largest_singular_value() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // A scaled rotation stretches every way alike.
+        let m = IfsMap::from_2d([0.85, 0.04, -0.04, 0.85, 0.0, 1.6, 0.85]);
+        assert!(close(m.stretch(), 0.85_f64.hypot(0.04)), "{}", m.stretch());
+        // A squash and a shear.
+        assert!(close(
+            IfsMap::from_2d([2.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0]).stretch(),
+            2.0
+        ));
+        assert!(close(
+            IfsMap::from_2d([0.0, 0.0, 0.0, 0.16, 0.0, 0.0, 0.01]).stretch(),
+            0.16
+        ));
+        // [[1, 1], [0, 1]] has singular values (√5 ± 1) / 2.
+        let shear = IfsMap::from_2d([1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        assert!(
+            close(shear.stretch(), (5.0_f64.sqrt() + 1.0) / 2.0),
+            "{}",
+            shear.stretch()
+        );
+        // 3D: a rotation about z scaled by 0.5, and a stretch along z.
+        let (s, c) = 0.3_f64.sin_cos();
+        let mut m3 = IfsMap::from_3d([0.0; 13]);
+        m3.m = [
+            [0.5 * c, -0.5 * s, 0.0],
+            [0.5 * s, 0.5 * c, 0.0],
+            [0.0, 0.0, 0.9],
+        ];
+        assert!(close(m3.stretch(), 0.9), "{}", m3.stretch());
+        assert!(close(IfsMap::from_3d([0.0; 13]).stretch(), 0.0));
+    }
 
     fn sierpinski() -> Ifs {
         Ifs {

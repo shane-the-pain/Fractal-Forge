@@ -70,7 +70,9 @@ pub fn contents(ui: &mut egui::Ui, player: &Player, values: &LiveValues) {
             );
             ui.add_space(10.0);
             match &current.notes {
-                Some(text) => rich::show(ui, text, values, &style(ui)),
+                Some(text) => {
+                    rich::show(ui, text, values, &style(ui));
+                }
                 None => {
                     ui.label(RichText::new("No notes for this scene.").italics().weak());
                 }
@@ -86,5 +88,8 @@ fn style(ui: &egui::Ui) -> Style {
     s.chip_fill = Color32::from_gray(60);
     s.chip_color = Color32::WHITE;
     s.code_fill = Color32::from_gray(40);
+    s.term = Color32::from_rgb(150, 200, 255);
+    // The Showcase owns the window: terms explain themselves on hover.
+    s.term_click = false;
     s
 }

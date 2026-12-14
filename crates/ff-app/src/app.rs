@@ -29,6 +29,7 @@ use crate::document::Document;
 use crate::evolve::Evolver;
 use crate::export::ExportDialog;
 use crate::history::{History, THUMB_SIZE};
+use crate::learn::{self, Learn, Panel, PanelOut};
 use crate::library::{Library, LibraryAction, Message};
 use crate::movie::MovieDialog;
 use crate::navigate::Tool;
@@ -66,6 +67,8 @@ pub enum Tab {
     Library,
     /// Parameters, location, coloring and palette.
     Inspector,
+    /// What am I looking at? The view explained in words.
+    Explain,
 }
 
 impl Tab {
@@ -74,6 +77,7 @@ impl Tab {
             Self::Canvas => "Canvas",
             Self::Library => "Library",
             Self::Inspector => "Inspector",
+            Self::Explain => "Explain",
         }
     }
 }
@@ -119,14 +123,35 @@ impl InspectorTab {
     }
 }
 
-/// The default layout: library left, canvas centre, inspector right.
-pub fn default_dock() -> DockState<Tab> {
+/// The default layout: library left, canvas centre, inspector right, and
+/// with `explain`, the Explain panel below the inspector.
+pub fn default_dock(explain: bool) -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Canvas]);
     let surface = dock.main_surface_mut();
     // The fraction is the share of the left (or top) side of the split.
     let [canvas, _library] = surface.split_left(NodeIndex::root(), 0.17, vec![Tab::Library]);
     surface.split_right(canvas, 0.75, vec![Tab::Inspector]);
+    if explain {
+        add_explain(&mut dock);
+    }
     dock
+}
+
+/// Share of the right column the inspector keeps above the Explain panel.
+const EXPLAIN_SPLIT: f32 = 0.5;
+
+/// Puts the Explain panel below the inspector (or at the right, if the
+/// inspector has been moved off the main surface).
+fn add_explain(dock: &mut DockState<Tab>) {
+    match dock.find_tab(&Tab::Inspector) {
+        Some(path) => {
+            dock[path.surface].split_below(path.node, EXPLAIN_SPLIT, vec![Tab::Explain]);
+        }
+        None => {
+            dock.main_surface_mut()
+                .split_right(NodeIndex::root(), 0.75, vec![Tab::Explain]);
+        }
+    }
 }
 
 /// Thumbnail tag for a bookmark being made.
@@ -202,6 +227,8 @@ pub struct ForgeApp {
     inspector_tab: InspectorTab,
     julia_preview: bool,
     focus_search: bool,
+    /// The Explain panel, the glossary and their pictures.
+    learn: Learn,
     stats: FrameStats,
     /// The demo playing, if any, and where it came from.
     player: Option<Player>,
@@ -253,6 +280,8 @@ const NOTES_SLIDE: f32 = 0.25;
 const RECORDING_NOTE: &str = "Recording a demo: each view you settle on becomes a step. \
                               Mark a step to start one anywhere; Record demo again stops.";
 
+#[cfg(test)]
+mod explain_tests;
 #[cfg(test)]
 mod harness;
 #[cfg(test)]
@@ -379,8 +408,9 @@ impl ForgeApp {
             margin: settings.overscan,
             deep: settings.overscan_deep,
         };
+        view.part_labels = settings.part_labels;
         Self {
-            dock: default_dock(),
+            dock: default_dock(settings.explain_on_open),
             doc,
             library,
             renderer,
@@ -404,6 +434,7 @@ impl ForgeApp {
             type_picker: None,
             inspector_tab: InspectorTab::default(),
             focus_search: false,
+            learn: Learn::default(),
             stats: FrameStats::default(),
             player: None,
             player_source: None,
@@ -994,6 +1025,13 @@ impl ForgeApp {
                 self.settings.crosshair = self.view.crosshair;
                 self.save_settings();
             }
+            Action::Explain => self.toggle_explain(),
+            Action::PartLabels => {
+                self.view.part_labels = !self.view.part_labels;
+                self.settings.part_labels = self.view.part_labels;
+                self.save_settings();
+            }
+            Action::Glossary => self.learn.glossary.toggle(),
             Action::CyclePlay => self.colors.toggle_cycling(),
             Action::RenderQuality => {
                 self.view.quality = self.view.quality.toggled();
@@ -1096,6 +1134,54 @@ impl ForgeApp {
         }
     }
 
+    /// Keeps the Explain panel's text about the view on screen: worked out
+    /// again once the view has settled, and the map's renderer made when it
+    /// is first needed.
+    fn follow_view(&mut self, ctx: &egui::Context, now: Instant) {
+        if !self.explain_open() {
+            return;
+        }
+        let subject = learn::subject(&self.doc, self.view.size);
+        self.learn.explain.observe(subject, now);
+        if self.learn.explain.unsettled() {
+            ctx.request_repaint_after(crate::history::SETTLE);
+        }
+        if self.learn.explain.opacity(now, false) < 1.0 {
+            ctx.request_repaint();
+        }
+        if self.learn.cmap.is_none() && learn::map_doc(&self.doc).is_some() {
+            if let Some(r) = &self.renderer {
+                self.learn.cmap = Some(learn::CMap::new(r.render_state()));
+            }
+        }
+    }
+
+    /// What was done in the Explain panel.
+    fn learn_action(&mut self, out: PanelOut) {
+        if let Some(term) = out.glossary {
+            self.learn.glossary.show_term(term.as_deref());
+        }
+        if out.settings_changed {
+            self.save_settings();
+        }
+    }
+
+    /// Opens or closes the Explain panel.
+    fn toggle_explain(&mut self) {
+        match self.dock.find_tab(&Tab::Explain) {
+            Some(path) => {
+                self.dock.remove_tab(path);
+                self.learn.explain.reset();
+            }
+            None => add_explain(&mut self.dock),
+        }
+    }
+
+    /// Whether the Explain panel is in the layout.
+    fn explain_open(&self) -> bool {
+        self.dock.find_tab(&Tab::Explain).is_some()
+    }
+
     fn set_tool(&mut self, tool: Tool) {
         self.view.tool = tool;
         self.settings.tool = tool;
@@ -1112,6 +1198,8 @@ impl ForgeApp {
             Action::JuliaPreview => self.julia_preview,
             Action::Orbits => self.view.orbits,
             Action::Crosshair => self.view.crosshair,
+            Action::Explain => self.explain_open(),
+            Action::PartLabels => self.view.part_labels,
             Action::CyclePlay => self.colors.cycling.playing,
             Action::RenderQuality => self.view.quality == crate::canvas::Quality::Half,
             Action::TabParameters => self.inspector_tab == InspectorTab::Parameters,
@@ -1256,7 +1344,7 @@ impl ForgeApp {
             });
             anchors::record_action(ui.ctx(), Action::SavePar, save.response.rect);
             anchors::record_action(ui.ctx(), Action::SaveImage, save.response.rect);
-            let groups: [&[(Action, &str)]; 5] = [
+            let groups: [&[(Action, &str)]; 6] = [
                 &[(Action::Export, "📤"), (Action::Bookmark, "⭐")],
                 &[(Action::Undo, "⟲"), (Action::Redo, "⟳")],
                 &[
@@ -1273,6 +1361,7 @@ impl ForgeApp {
                     (Action::Orbits, "〰"),
                 ],
                 &[(Action::CyclePlay, "🎨"), (Action::RenderQuality, "½")],
+                &[(Action::Explain, "💡")],
             ];
             for group in groups {
                 ui.separator();
@@ -1556,7 +1645,25 @@ impl ForgeApp {
                             changed |= ui
                                 .checkbox(&mut self.julia_preview, "Julia preview")
                                 .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.view.part_labels,
+                                    "Label the parts of the Mandelbrot set",
+                                )
+                                .changed();
                         });
+                        ui.end_row();
+                        ui.label("Explain panel");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.settings.explain_on_open,
+                                "Show it when the app opens",
+                            )
+                            .on_hover_text(
+                                "The panel that explains what is on screen. View > Explain \
+                                 panel opens and closes it at any time.",
+                            )
+                            .changed();
                         ui.end_row();
                         ui.label("Demos");
                         ui.vertical(|ui| {
@@ -1672,6 +1779,7 @@ impl ForgeApp {
             self.settings.tool = self.view.tool;
             self.settings.crosshair = self.view.crosshair;
             self.settings.julia_preview = self.julia_preview;
+            self.settings.part_labels = self.view.part_labels;
             self.save_settings();
         }
         if let Some(i) = remove {
@@ -1930,11 +2038,12 @@ impl ForgeApp {
         } else {
             // Esc closes the keyboard sheet or the settings window before
             // it does anything else.
-            if (self.show_keyboard || self.show_settings)
+            if (self.show_keyboard || self.show_settings || self.learn.glossary.open)
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 self.show_keyboard = false;
                 self.show_settings = false;
+                self.learn.glossary.open = false;
             }
             self.colors.frame(&ctx, &mut self.doc, dt);
             let skip: Vec<Action> = if self.type_picker.is_some() {
@@ -2026,6 +2135,7 @@ impl ForgeApp {
             self.record_editor_ui(&ctx);
             self.keyboard_window(&ctx);
             self.settings_window(&ctx);
+            self.learn.glossary.ui(&ctx);
             self.type_window(&ctx);
             let notes = self.settings.demo_notes;
             let gpu = self.renderer.as_ref().map(CanvasRenderer::render_state);
@@ -2055,6 +2165,7 @@ impl ForgeApp {
         let mut library_action = LibraryAction::None;
         let mut bookmark_action = BookmarkAction::None;
         let mut history_pick = None;
+        let mut learn_out = PanelOut::default();
         if stage {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let live = match (self.live.as_mut(), &self.renderer, self.player.as_mut()) {
@@ -2081,6 +2192,10 @@ impl ForgeApp {
                 self.bookmarks
                     .matching(&self.library.search.trim().to_lowercase())
             };
+            let now = self.now();
+            self.follow_view(&ctx, now);
+            let values = self.live_values();
+            let calm = self.settings.calmer(self.reduce_motion);
             let mut viewer = Viewer {
                 doc: &mut self.doc,
                 library: &mut self.library,
@@ -2097,6 +2212,12 @@ impl ForgeApp {
                 colors: &mut self.colors,
                 tab: &mut self.inspector_tab,
                 focus_search: std::mem::take(&mut self.focus_search),
+                learn: &mut self.learn,
+                settings: &mut self.settings,
+                values: &values,
+                learn_out: &mut learn_out,
+                now,
+                calm,
             };
             let style = DockStyle::from_egui(ui.style().as_ref());
             egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -2109,6 +2230,7 @@ impl ForgeApp {
             });
         }
         if !showcase {
+            self.learn_action(learn_out);
             if let Some(pick) = self.canvas.dropped.take() {
                 self.library.apply(pick, &mut self.doc);
             }
@@ -2298,6 +2420,12 @@ struct Viewer<'a> {
     colors: &'a mut ColorTools,
     tab: &'a mut InspectorTab,
     focus_search: bool,
+    learn: &'a mut Learn,
+    settings: &'a mut Settings,
+    values: &'a demo::LiveValues,
+    learn_out: &'a mut PanelOut,
+    now: Instant,
+    calm: bool,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -2403,6 +2531,21 @@ impl TabViewer for Viewer<'_> {
                     InspectorTab::Palette => self.colors.palette_ui(ui, self.doc),
                 }
             }
+            Tab::Explain => {
+                *self.learn_out = learn::panel_ui(
+                    ui,
+                    Panel {
+                        explain: &self.learn.explain,
+                        settings: self.settings,
+                        values: self.values,
+                        doc: self.doc,
+                        cmap: self.learn.cmap.as_mut(),
+                        part_labels: &mut self.view.part_labels,
+                        now: self.now,
+                        calm: self.calm,
+                    },
+                );
+            }
         }
     }
 
@@ -2416,8 +2559,8 @@ impl TabViewer for Viewer<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            // The Library scrolls its own panes.
-            Tab::Canvas | Tab::Library => [false, false],
+            // The Library and the Explain panel scroll their own panes.
+            Tab::Canvas | Tab::Library | Tab::Explain => [false, false],
             Tab::Inspector => [false, true],
         }
     }
@@ -2809,11 +2952,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_dock_has_three_tabs() {
-        let dock = default_dock();
-        let mut tabs: Vec<Tab> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
-        tabs.sort_by_key(|t| t.title());
-        assert_eq!(tabs, vec![Tab::Canvas, Tab::Inspector, Tab::Library]);
+    fn default_dock_has_its_panels() {
+        let tabs = |dock: &DockState<Tab>| {
+            let mut tabs: Vec<Tab> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
+            tabs.sort_by_key(|t| t.title());
+            tabs
+        };
+        assert_eq!(
+            tabs(&default_dock(false)),
+            vec![Tab::Canvas, Tab::Inspector, Tab::Library]
+        );
+        let dock = default_dock(true);
+        assert_eq!(
+            tabs(&dock),
+            vec![Tab::Canvas, Tab::Explain, Tab::Inspector, Tab::Library]
+        );
+        // Below the inspector, in a pane of its own.
+        let inspector = dock.find_tab(&Tab::Inspector).unwrap();
+        let explain = dock.find_tab(&Tab::Explain).unwrap();
+        assert_ne!(inspector.node, explain.node);
     }
 
     #[test]

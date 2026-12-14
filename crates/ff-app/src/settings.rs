@@ -61,6 +61,48 @@ pub struct Settings {
     /// Whether deep-zoom images get that margin too (it adds to every
     /// deep image's time).
     pub overscan_deep: bool,
+    /// The Explain panel ("What am I looking at?") is open when the app
+    /// starts (its "Don't show this on opening" box clears this).
+    pub explain_on_open: bool,
+    /// How much the Explain panel says.
+    pub explain_depth: ExplainDepth,
+    /// Labels on the Mandelbrot set's cardioid and bulbs.
+    pub part_labels: bool,
+}
+
+/// How much the Explain panel says (stored by name).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExplainDepth {
+    /// A museum label.
+    #[default]
+    Plain,
+    /// A popular-science book.
+    More,
+    /// Lecture notes.
+    Math,
+}
+
+impl ExplainDepth {
+    /// As the learning content's depth.
+    pub fn depth(self) -> ff_formats::learn::Depth {
+        use ff_formats::learn::Depth;
+        match self {
+            ExplainDepth::Plain => Depth::Plain,
+            ExplainDepth::More => Depth::More,
+            ExplainDepth::Math => Depth::Math,
+        }
+    }
+
+    /// From the learning content's depth.
+    pub fn from_depth(d: ff_formats::learn::Depth) -> Self {
+        use ff_formats::learn::Depth;
+        match d {
+            Depth::Plain => ExplainDepth::Plain,
+            Depth::More => ExplainDepth::More,
+            Depth::Math => ExplainDepth::Math,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -85,6 +127,9 @@ impl Default for Settings {
             calmer_demos: None,
             overscan: crate::canvas::DEFAULT_OVERSCAN,
             overscan_deep: true,
+            explain_on_open: true,
+            explain_depth: ExplainDepth::Plain,
+            part_labels: false,
         }
     }
 }
@@ -210,6 +255,9 @@ mod tests {
             calmer_demos: Some(true),
             overscan: 64,
             overscan_deep: false,
+            explain_on_open: false,
+            explain_depth: ExplainDepth::Math,
+            part_labels: true,
         };
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), s);
@@ -225,6 +273,9 @@ mod tests {
         assert!(loaded.attract && !loaded.demo_notes);
         assert_eq!(loaded.attract_after(), 300.0);
         assert!(loaded.calmer(true) && !loaded.calmer(false));
+        // From before the Explain panel: it opens, in plain words.
+        assert!(loaded.explain_on_open && !loaded.part_labels);
+        assert_eq!(loaded.explain_depth, ExplainDepth::Plain);
         assert_eq!(loaded.overscan, crate::canvas::DEFAULT_OVERSCAN);
         // A margin edited by hand is kept within the largest one offered.
         std::fs::write(&path, "overscan = 4000000000\n").unwrap();

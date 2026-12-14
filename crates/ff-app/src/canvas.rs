@@ -2015,6 +2015,8 @@ pub struct CanvasState {
     pub orbits: bool,
     /// Lines through the centre.
     pub crosshair: bool,
+    /// Outlines and labels for the parts of the Mandelbrot set.
+    pub part_labels: bool,
     /// Fractint's keyboard zoom box, while it is up.
     pub zoom_box: Option<ZoomBox>,
     /// The canvas size in render pixels, as of the last frame.
@@ -2334,6 +2336,9 @@ pub fn canvas_ui(
             [Pos2::new(c.x, rect.top()), Pos2::new(c.x, rect.bottom())],
             stroke,
         );
+    }
+    if state.part_labels && crate::learn::parts::applies(doc) {
+        crate::learn::parts::draw(&painter, doc, &frame, rect, from_px);
     }
     let cursor = response.hover_pos().map(|p| {
         let (x, y) = to_px(p);
