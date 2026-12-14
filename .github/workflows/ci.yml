@@ -145,6 +145,19 @@ jobs:
             ./target/release/ff-cli bench-cycle --backend ${{ matrix.backend }} \
               --width 3840 --height 2160 --frames 120 --markdown $limit
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Formula editor preview (M10a target 500 ms from the last keystroke)
+        run: |
+          # The editor's 300 ms pause plus parse, compile, shader build and a
+          # 1280x800 render, median of 5 edits per template. The macOS
+          # runner's GPU is shared, so a slow median there is a warning, not
+          # a failure; elsewhere the numbers are only printed.
+          warn=""
+          if [ "${{ matrix.backend }}" = "metal" ]; then warn="500"; fi
+          {
+            echo
+            FF_PREVIEW_WARN_MS=$warn cargo test --release -p ff-cli --test formula_editor \
+              preview_time_after_typing -- --nocapture --quiet | grep -E '^(\||::warning)' || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Progressive rendering (M5 target UI frames under 16 ms while rendering)
         run: |
           # The canvas gives the GPU one batch of rows per frame; this times

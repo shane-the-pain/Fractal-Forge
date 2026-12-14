@@ -96,6 +96,22 @@ const FUNCTIONS: &[&str] = &[
 /// Extra functions of the built-in dialect.
 const BUILTIN_FUNCTIONS: &[&str] = &["ident", "recip", "zero", "one", "bailtest"];
 
+/// The functions a classic formula may call, `fn1`..`fn4` included.
+pub fn function_names() -> impl Iterator<Item = &'static str> {
+    FUNCTIONS
+        .iter()
+        .copied()
+        .chain(["fn1", "fn2", "fn3", "fn4"])
+}
+
+/// "`name` is not a known function", with a suggestion when one is close.
+pub fn unknown_function(name: &str) -> String {
+    match crate::vocab::suggest(name) {
+        Some(s) => format!("`{name}` is not a known function; did you mean `{s}`?"),
+        None => format!("`{name}` is not a known function"),
+    }
+}
+
 /// Whether `name` is a function in the given dialect.
 pub fn is_function(name: &str, builtin: bool) -> bool {
     FUNCTIONS.contains(&name)
@@ -275,7 +291,7 @@ impl Lexer {
                     format!("`{name}` must be on its own, not followed by `(`"),
                 )),
                 _ if is_fn => Ok(TokKind::Func(name)),
-                _ => Err(err(pos, format!("`{name}` is not a known function"))),
+                _ => Err(err(pos, unknown_function(&name))),
             };
         }
         if is_fn {

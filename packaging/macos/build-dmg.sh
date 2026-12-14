@@ -59,6 +59,30 @@ sed -e "s/@VERSION@/$version/g" -e "s/@BUNDLE_ID@/$bundle_id/g" \
 plutil -lint "$app/Contents/Info.plist"
 cp LICENSE NOTICE.md "$app/Contents/Resources/"
 
+# License texts of the third-party crates that NOTICE.md lists (MIT asks for
+# the notice to travel with copies of the app). They are read from the
+# crates Cargo downloaded, so their texts are not copied into this
+# repository.
+third_party="$app/Contents/Resources/THIRD-PARTY-LICENSES.txt"
+cargo metadata --locked --format-version 1 > "$dist/metadata.json"
+python3 - "$dist/metadata.json" egui_code_editor opener > "$third_party" <<'PY'
+import json, pathlib, sys
+
+packages = json.load(open(sys.argv[1]))["packages"]
+print("Fractal Forge includes these crates under their own licenses.\n")
+for name in sys.argv[2:]:
+    pkg = next(p for p in packages if p["name"] == name)
+    folder = pathlib.Path(pkg["manifest_path"]).parent
+    texts = [f for f in sorted(folder.iterdir()) if f.name.upper().startswith("LICENSE")]
+    if not texts:
+        sys.exit(f"{name}: no license file in the crate")
+    print(f"{name} {pkg['version']} ({pkg['license']}) {pkg.get('repository') or ''}")
+    print("=" * 72)
+    for f in texts:
+        print(f"--- {f.name} ---\n{f.read_text().rstrip()}\n")
+PY
+rm "$dist/metadata.json"
+
 # The icon (the Mandelbrot set on a rounded tile) is drawn by ff-cli from
 # the same code that sets the running app's Dock icon, so no image file is
 # committed.

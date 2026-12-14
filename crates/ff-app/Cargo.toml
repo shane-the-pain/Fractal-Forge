@@ -24,6 +24,7 @@ ff-formula.workspace = true
 ff-render.workspace = true
 clap.workspace = true
 eframe.workspace = true
+egui_code_editor.workspace = true
 egui_dock.workspace = true
 env_logger.workspace = true
 half.workspace = true
