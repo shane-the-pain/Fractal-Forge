@@ -49,7 +49,7 @@ Recommendation: build 1 to 4 as M9a to M9d, in that order. Idea 1 creates the "f
 
 ## M9a: the Explain panel ("What am I looking at?")
 
-A new dockable panel, **Explain**, in the right dock next to the Inspector (toggle: View > Explain, Cmd/Ctrl+Shift+I for "info" (Cmd+Shift+E is already Export), and a toolbar lightbulb button; Fractint had no equivalent, so no classic key is added). It has three parts, top to bottom:
+A new dockable panel, **Explain**, in the right dock next to the Inspector (toggle: View > Explain, Cmd/Ctrl+Shift+I for "info" (Cmd+Shift+E is already Export), and a toolbar lightbulb button; Fractint had no equivalent, so no classic key is added). It is open by default when the app starts, with a "Don't show this on opening" checkbox (owner decision 2). It has three parts, top to bottom:
 
 1. **This view**: two to five short paragraphs about what is on screen now, at the chosen depth.
 2. **Facts**: a compact list of computed values with one-line meanings (see table below), each with a glossary link.
@@ -112,6 +112,7 @@ The panel shows every block whose `when` matches, ordered by a `priority`, at mo
 - [ ] The honesty rule is tested: for every built-in type, every block the panel would show has its `when` facts decided for that type (no connectedness claims for non-unicritical types)
 - [ ] `explain.toml` and `glossary.toml` validate (`learn::tests::bundled_content_validates`); a broken fixture gives located errors; both files get fuzz targets
 - [ ] The panel updates within 500 ms of the view settling and costs the canvas no frames (frame-time test while panning, as M5's UI test)
+- [ ] The panel opens on start by default; ticking "Don't show this on opening" keeps it closed on the next start, and the Settings option reopens it (settings round-trip test)
 - [ ] Screenshots of the panel at all three depths for a Mandelbrot, Julia, Newton and IFS view (`docs/screenshots/m9-explain-*.png`)
 - [ ] Content review: every statement in the bundled blocks is checked against a cited source in `docs/learn-sources.md` (see Content)
 
@@ -162,7 +163,7 @@ Lessons are demos (`kind = "lesson"`) run by the existing player: coach marks, `
 
 - **Notes on the side**: lesson steps use the Notes panel (open by default for lessons) for the explanation, and the coach mark for the instruction ("Drag the marker into the big bulb on the left").
 - **Fact conditions**: `until` can wait on facts from M9a, for example `until = { fact = "c_in_set", is = false }` ("move c outside the set and watch the Julia set fall apart") or `{ fact = "c_period", is = 3 }`.
-- **Check yourself**: an optional step type with a question and two to four answers, where the right answer is checked against facts when possible ("Will this Julia set be connected?" answered before the view reveals it). No scores are stored; it is a nudge, not a test.
+- **Check yourself**: an optional step type with a question and two to four answers, where the right answer is checked against facts when possible ("Will this Julia set be connected?" answered before the view reveals it). No scores are stored; it is a nudge, not a test. Questions can be turned off (owner decision 4).
 
 First lessons (each 5 to 10 minutes, original content):
 
@@ -179,6 +180,7 @@ A Help > Learn hub lists lessons with their length and a tick for ones finished 
 
 - [ ] Every lesson's steps are met by a simulated user action and by Show me (as M7b's tour tests)
 - [ ] Fact conditions are unit tested with synthetic views
+- [ ] With "Questions in lessons" off, every lesson plays through with its question steps skipped (test per lesson)
 - [ ] Every anchor resolves at 1280×800 and 2560×1600 (screenshots)
 - [ ] Owner check: someone new to fractals finishes lesson 2 and can explain in one sentence why some Julia sets are connected (hallway test, recorded in PROGRESS.md)
 
@@ -213,12 +215,12 @@ No new dependencies are needed.
 | --- | --- | --- |
 | Wrong statements about the image | Teaches errors, loses trust | Honesty rule, facts with certainty levels, tested facts, sourced content review |
 | Writing volume (about 30 guide pages, 6 lessons, 100+ explain blocks) | Slow to finish | Fixed page outline; ship M9a with the Mandelbrot family complete and others at "Plain" depth first |
-| Panel clutter on small screens | Canvas squeezed | Explain is a dock tab, closed by default after the first time; overlays like the Notes panel at narrow widths |
+| Panel clutter on small screens | Canvas squeezed | Explain is a dock tab the user can close for good (\"Don't show this on opening\"); overlays like the Notes panel at narrow widths |
 | Facts too slow at deep zoom | Panel lags | 50 ms budget per update, worker thread, facts left out rather than late |
 
-## Open questions for the owner
+## Owner decisions (2026-12-14)
 
-1. Which ideas to build: the recommendation is 1 to 4 as M9a to M9d, with 5 to 7 later.
-2. Should the Explain panel be open by default on first run, or offered by the Tour's last step?
-3. Default depth: Plain (recommended), or should the app ask once?
-4. Is a "Check yourself" question step welcome in lessons, or should lessons stay purely hands-on?
+1. Build ideas 1 to 4 as M9a to M9d; ideas 5 to 7 stay for later.
+2. The Explain panel is open by default every time the app starts. The panel has a "Don't show this on opening" checkbox at its foot; ticking it stores `explain_on_open = false` in settings, after which the panel starts closed (View > Explain still opens it, and Settings has the same option to turn it back on).
+3. Default depth is Plain (the simplest of the three levels), switchable in the panel.
+4. "Check yourself" questions in lessons can be turned on and off: a setting, "Questions in lessons" (on by default), and the same toggle on the Learn hub. When off, question steps are skipped and the lesson goes straight to the reveal.
