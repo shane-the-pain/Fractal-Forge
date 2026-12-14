@@ -1152,7 +1152,7 @@ impl CanvasRenderer {
             let _ = device.poll(wgpu::PollType::Poll);
         }
 
-        // Recolor (palette edits, cycling, a pan) without iterating. f32
+        // Recolor (palette edits, cycling) without iterating. f32
         // batches color only the pixels they wrote, so a color change
         // recolors the whole image and its preview; deep bands are colored
         // here.

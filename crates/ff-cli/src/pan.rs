@@ -163,6 +163,15 @@ pub fn print(report: &Report, markdown: bool) {
         r.pixels_iterated,
         r.pixels_iterated as f64 / canvas.max(1) as f64
     );
+    println!("slowest frames: {}", slowest_frames(r, 5));
+    if !r.idle_round_trip_ms.is_empty() {
+        println!(
+            "GPU round trip with no work, after each frame: median {:.2}  p95 {:.2}  max {:.2} ms",
+            percentile(&r.idle_round_trip_ms, 0.5),
+            percentile(&r.idle_round_trip_ms, 0.95),
+            r.idle_round_trip_ms.iter().copied().fold(0.0, f64::max)
+        );
+    }
     if markdown {
         println!();
         println!("| Adapter | Fractal | Size | Margin | Frames | Median (ms) | p95 (ms) | Max (ms) | Moved | References | Frames missing pixels | Longest gap (ms) | Canvases computed |");
@@ -182,6 +191,25 @@ pub fn print(report: &Report, markdown: bool) {
         );
     }
     print_first(report, markdown);
+}
+
+/// The `n` slowest drag frames: their number, time, the CPU's part and the
+/// wait for the GPU, and the pixels they computed.
+pub fn slowest_frames(r: &PanBench, n: usize) -> String {
+    let mut order: Vec<usize> = (0..r.frame_ms.len()).collect();
+    order.sort_by(|&a, &b| r.frame_ms[b].total_cmp(&r.frame_ms[a]));
+    order
+        .into_iter()
+        .take(n)
+        .map(|k| {
+            let f = r.frames.get(k).copied().unwrap_or_default();
+            format!(
+                "#{k} {:.1} ms (CPU {:.1}, GPU wait {:.1}; {} px)",
+                r.frame_ms[k], f.prepare_ms, f.wait_ms, f.pixels
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Prints the new-image timings, if any.
@@ -220,5 +248,29 @@ fn print_first(report: &Report, markdown: bool) {
             println!();
             println!("Visible image with the margin: {s:+.1}% (median of the rounds' ratios)");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_app::canvas::bench::DragFrame;
+
+    #[test]
+    fn the_slowest_frames_come_first_with_their_parts() {
+        let part = |prepare_ms, wait_ms, pixels| DragFrame {
+            prepare_ms,
+            wait_ms,
+            pixels,
+        };
+        let pan = PanBench {
+            frame_ms: vec![5.0, 30.0, 7.0],
+            frames: vec![part(1.0, 4.0, 10), part(2.0, 28.0, 20), part(1.0, 6.0, 30)],
+            ..PanBench::default()
+        };
+        assert_eq!(
+            slowest_frames(&pan, 2),
+            "#1 30.0 ms (CPU 2.0, GPU wait 28.0; 20 px), #2 7.0 ms (CPU 1.0, GPU wait 6.0; 30 px)"
+        );
     }
 }

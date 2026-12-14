@@ -54,6 +54,11 @@ pub struct PanBench {
     pub first_image_ms: f64,
     /// Each drag frame's work, CPU and GPU, in milliseconds.
     pub frame_ms: Vec<f64>,
+    /// Each drag frame in parts (`frame_ms` is their sum).
+    pub frames: Vec<DragFrame>,
+    /// After each drag frame, how long the GPU took to answer a submission
+    /// with no work in it, in milliseconds: what the device itself adds.
+    pub idle_round_trip_ms: Vec<f64>,
     /// Drag frames after whose GPU work the canvas still lacked part of the
     /// image.
     pub frames_behind: usize,
@@ -67,6 +72,32 @@ pub struct PanBench {
     pub references: u64,
     /// The arithmetic used.
     pub precision: String,
+}
+
+/// One drag frame in parts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DragFrame {
+    /// Milliseconds in `prepare` (the CPU's part, which sends the GPU its
+    /// work) and moving the view.
+    pub prepare_ms: f64,
+    /// Milliseconds then spent waiting for the GPU to finish.
+    pub wait_ms: f64,
+    /// Pixels computed this frame.
+    pub pixels: u64,
+}
+
+/// Times a submission with no work in it, from submit to done.
+fn idle_round_trip(r: &CanvasRenderer) -> f64 {
+    let rs = &r.render_state;
+    let t = Instant::now();
+    let encoder = rs
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("idle round trip"),
+        });
+    rs.queue.submit([encoder.finish()]);
+    wait(r);
+    ms_since(t)
 }
 
 /// Waits until the GPU has done everything `r` sent it.
@@ -113,13 +144,21 @@ pub fn bench_pan(
     let mut behind_since: Option<Instant> = None;
     for k in 0..frames {
         let t = Instant::now();
+        let before = r.pixels_iterated;
         let (dx, dy) = drag_step(k);
         let mut frame = LocalFrame::new(size, doc.view.mag, doc.frame_terms);
         frame.pan(dx, dy);
         doc.move_view(frame.offset, frame.mag);
         r.prepare(doc, size, overscan, &ctx);
+        let prepare_ms = ms_since(t);
         wait(&r);
         out.frame_ms.push(ms_since(t));
+        out.frames.push(DragFrame {
+            prepare_ms,
+            wait_ms: ms_since(t) - prepare_ms,
+            pixels: r.pixels_iterated - before,
+        });
+        out.idle_round_trip_ms.push(idle_round_trip(&r));
         // Batches sent this frame are done (the GPU was waited for).
         if r.visible_pixels_left() > 0 {
             out.frames_behind += 1;
@@ -327,6 +366,13 @@ mod tests {
         let b = bench_pan(&rs, &mut doc, [200, 120], Overscan::default(), 10);
         assert_eq!(b.frame_ms.len(), 10);
         assert_eq!(b.shifts, 10);
+        // Each frame in parts: its pixels add up to the drag's.
+        assert_eq!((b.frames.len(), b.idle_round_trip_ms.len()), (10, 10));
+        let pixels: u64 = b.frames.iter().map(|f| f.pixels).sum();
+        assert!(pixels <= b.pixels_iterated && pixels > 0, "{pixels}");
+        for (f, ms) in b.frames.iter().zip(&b.frame_ms) {
+            assert!((f.prepare_ms + f.wait_ms - ms).abs() < 1e-6);
+        }
         // (Reference orbits are counted for the whole process, which other
         // tests share.)
     }
