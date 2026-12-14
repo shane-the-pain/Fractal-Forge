@@ -29,6 +29,8 @@
 //! [`find_nucleus`] and [`nucleus_size`] locate minibrots, which is how the
 //! deep test locations were found.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::bigfix::BigComplex;
 use crate::floatexp::{FeComplex, FloatExp};
 use crate::ir::BailoutTest;
@@ -165,7 +167,8 @@ fn orbit_values(
     c: &BigComplex,
     max_len: usize,
     out: &mut Vec<FeComplex>,
-) -> u32 {
+    stop: &AtomicBool,
+) -> Option<u32> {
     let d = settings.formula.degree;
     let start = out.len();
     let mut z = z0;
@@ -175,13 +178,30 @@ fn orbit_values(
         if settings.reference_stops(fe.to_complex()) || out.len() - start >= max_len {
             break;
         }
+        if (out.len() - start).is_multiple_of(STOP_CHECK) && stop.load(Ordering::Relaxed) {
+            return None;
+        }
         z = step_big(&z, c, d);
     }
-    (out.len() - start) as u32
+    Some((out.len() - start) as u32)
 }
+
+/// Steps of a reference orbit between looks at whether to stop (well under
+/// a millisecond at 1e-100).
+const STOP_CHECK: usize = 1024;
 
 /// The reference orbit for pixels around `point`, at `point`'s precision.
 pub fn reference_orbit(settings: &DeepSettings, point: &BigComplex) -> Reference {
+    reference_orbit_unless(settings, point, &AtomicBool::new(false)).expect("an orbit nobody stops")
+}
+
+/// [`reference_orbit`], or `None` once `stop` is set: an orbit on a worker
+/// thread that no one needs any more stops within a few hundred steps.
+pub fn reference_orbit_unless(
+    settings: &DeepSettings,
+    point: &BigComplex,
+    stop: &AtomicBool,
+) -> Option<Reference> {
     let frac = point.frac_limbs();
     let f = settings.formula;
     let d = f.degree;
@@ -196,7 +216,8 @@ pub fn reference_orbit(settings: &DeepSettings, point: &BigComplex) -> Reference
         &c,
         max_iter + 1,
         &mut values,
-    );
+        stop,
+    )?;
     let zero = Segment {
         base: 0,
         len: zero_len,
@@ -214,7 +235,7 @@ pub fn reference_orbit(settings: &DeepSettings, point: &BigComplex) -> Reference
         None => (zero, 1),
         Some(z0) => {
             let base = values.len() as u32;
-            let len = orbit_values(settings, z0, &c, max_iter, &mut values);
+            let len = orbit_values(settings, z0, &c, max_iter, &mut values, stop)?;
             (
                 Segment {
                     base,
@@ -225,13 +246,13 @@ pub fn reference_orbit(settings: &DeepSettings, point: &BigComplex) -> Reference
             )
         }
     };
-    Reference {
+    Some(Reference {
         point: point.clone(),
         values,
         start,
         start_m,
         zero,
-    }
+    })
 }
 
 /// `(Z + δz)^d - Z^d + δc` without cancellation (Horner on the binomial
@@ -771,6 +792,21 @@ mod tests {
         // An escaping point stops when it escapes.
         let out = reference_orbit(&s, &BigComplex::from_complex(Complex::new(1.0, 0.0), 2));
         assert_eq!(out.zero.len, 3); // 0, 1, 2 (|2|² reaches the limit)
+    }
+
+    #[test]
+    fn an_orbit_told_to_stop_stops() {
+        // Inside the set, so the orbit runs to the limit unless stopped.
+        let s = mandel(10 * STOP_CHECK as u32);
+        let point = BigComplex::from_complex(Complex::new(-0.5, 0.1), 2);
+        let go_on = AtomicBool::new(false);
+        let whole = reference_orbit_unless(&s, &point, &go_on).expect("not stopped");
+        assert_eq!(whole.values, reference_orbit(&s, &point).values);
+        assert!(reference_orbit_unless(&s, &point, &AtomicBool::new(true)).is_none());
+        // An orbit shorter than the steps between looks is done before it
+        // looks.
+        let short = mandel(STOP_CHECK as u32 / 2);
+        assert!(reference_orbit_unless(&short, &point, &AtomicBool::new(true)).is_some());
     }
 
     /// A view `mag` deep next to the Misiurewicz point `c = i`, which has

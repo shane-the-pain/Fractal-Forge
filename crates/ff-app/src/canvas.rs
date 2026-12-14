@@ -3,19 +3,18 @@
 //! The fractal canvas: GPU rendering into an egui texture, and mouse/trackpad input.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
 use eframe::egui_wgpu::{self, wgpu};
 use ff_color::{ColorFrame, ColorPass, ColorSettings, ColorTarget, Palette};
-use ff_core::deep::{self, BlaTable, Reference, BLA_EPSILON};
 use ff_core::ir::ProgramParams;
 use ff_core::{BigComplex, Complex, FeComplex, PixelMap, PrecisionMode};
 use ff_render::{
-    glitch_pick, preview_size, read_records, Band, BatchSizer, FormulaParams, FormulaPass,
-    FormulaShader, GeometryJob, GeometryPass, GpuTimer, PerturbParams, PerturbPass, RenderTarget,
-    Scene, ShiftPass, ThumbnailJob, Thumbnailer, BAND_ROWS,
+    preview_size, Band, BatchSizer, FormulaParams, FormulaPass, FormulaShader, GeometryJob,
+    GeometryPass, GpuTimer, PerturbParams, PerturbPass, RenderTarget, Scene, ShiftPass,
+    ThumbnailJob, Thumbnailer,
 };
 
 use crate::document::{scroll_action, Document, ScrollAction, ScrollSource, ScrollUnit, Source};
@@ -23,12 +22,15 @@ use crate::library::Pick;
 use crate::navigate::{to_pixel, LocalFrame, Tool, ZoomBox};
 
 pub mod bench;
+mod deep;
 mod place;
 mod work;
 
 #[cfg(test)]
 mod pan_tests;
 
+pub use deep::{references_computed, DeepStatus};
+use deep::{DeepJob, DeepKit};
 use place::{pixel_shift, place, Place};
 use work::{PixRect, Work};
 
@@ -41,9 +43,6 @@ const STEP_ZOOM: f64 = 2.0;
 
 /// Most rectangles of an f32 image sent to the GPU in one frame.
 const MAX_RECTS_PER_BATCH: usize = 16;
-
-/// Glitch-correction rounds allowed per deep image.
-const MAX_CORRECTIONS: u32 = 16;
 
 /// What an image is made from.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,292 +125,6 @@ fn deep_params(
     let name = doc.builtin().map_or("formula", |t| t.name);
     let floatexp = mode == PrecisionMode::PerturbationFloatExp;
     PerturbParams::for_type(name, &doc.effective_params(), map, floatexp)
-}
-
-/// A deep-zoom image in the making. Its reference orbit is computed on a
-/// worker thread and its rows are dispatched a few bands per frame, so the
-/// canvas stays responsive however long the image takes.
-struct DeepJob {
-    key: IterateKey,
-    params: PerturbParams,
-    center: BigComplex,
-    stage: DeepStage,
-    /// Pixels still to compute in this round.
-    work: Work,
-    /// Pixels the canvas shows.
-    visible_pixels: u64,
-    /// References used so far (one more per glitch-correction round).
-    references: u32,
-    /// The reference being computed belongs to an older view: compute the
-    /// current one when it arrives (one worker at a time).
-    stale: bool,
-    /// Bands submitted per batch, adapted to how quickly batches finish.
-    bands_per_batch: u32,
-    glitched_left: u32,
-    started: Instant,
-}
-
-enum DeepStage {
-    /// The reference orbit and approximation table, on a worker thread.
-    Reference {
-        rx: mpsc::Receiver<(Reference, BlaTable)>,
-        only_glitched: bool,
-    },
-    /// The work is being dispatched; `idle` is set once the GPU has
-    /// finished the last batch.
-    Bands {
-        only_glitched: bool,
-        idle: Arc<AtomicBool>,
-        batch_started: Option<Instant>,
-    },
-}
-
-/// What a frame of deep work did.
-enum DeepStep {
-    /// Nothing new on screen yet.
-    Waiting,
-    /// More rows were dispatched: recolor.
-    Drew,
-    /// The image is complete.
-    Finished,
-}
-
-/// How the deep image on screen is coming along, for the status bar.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DeepStatus {
-    /// Fraction of rows dispatched in the current round.
-    pub progress: f32,
-    /// References used.
-    pub references: u32,
-    /// Seconds since the image was started (the total once finished).
-    pub seconds: f64,
-    /// Whether the image is complete.
-    pub finished: bool,
-    /// Pixels still glitched at the end.
-    pub glitched_left: u32,
-}
-
-/// Reference orbits computed for the canvas so far (for `bench-pan`).
-static REFERENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How many reference orbits the canvas has computed in this process.
-pub fn references_computed() -> u64 {
-    REFERENCES.load(Ordering::Relaxed)
-}
-
-/// Computes a reference orbit at `point` and its approximation table on a
-/// worker thread.
-fn spawn_reference(
-    params: &PerturbParams,
-    point: BigComplex,
-) -> mpsc::Receiver<(Reference, BlaTable)> {
-    REFERENCES.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel();
-    let (settings, offset, map) = (params.settings, params.offset, params.map);
-    std::thread::Builder::new()
-        .name("deep-zoom reference".into())
-        .spawn(move || {
-            let reference = deep::reference_orbit(&settings, &point);
-            let max_dc = deep::max_dc(offset, &map);
-            let table = deep::build_bla(&reference, &settings.formula, max_dc, BLA_EPSILON);
-            // The canvas may have moved on and dropped the receiver.
-            let _ = tx.send((reference, table));
-        })
-        .expect("cannot start the reference-orbit thread");
-    rx
-}
-
-impl DeepJob {
-    fn start(key: IterateKey, params: PerturbParams, center: BigComplex, work: Work) -> Self {
-        Self {
-            stage: DeepStage::Reference {
-                rx: spawn_reference(&params, center.clone()),
-                only_glitched: false,
-            },
-            visible_pixels: key.view().area(),
-            key,
-            params,
-            center,
-            work,
-            references: 1,
-            stale: false,
-            bands_per_batch: 2,
-            glitched_left: 0,
-            started: Instant::now(),
-        }
-    }
-
-    /// Switches to a new view with `work` to do. A reference already being
-    /// computed finishes first, so at most one worker runs.
-    fn retarget(&mut self, key: IterateKey, params: PerturbParams, center: BigComplex, work: Work) {
-        if let DeepStage::Reference { only_glitched, .. } = &mut self.stage {
-            *only_glitched = false;
-            self.stale = true;
-            self.visible_pixels = key.view().area();
-            self.key = key;
-            self.params = params;
-            self.center = center;
-            self.work = work;
-            self.references = 1;
-            self.glitched_left = 0;
-            self.started = Instant::now();
-        } else {
-            let bands = self.bands_per_batch;
-            *self = Self::start(key, params, center, work);
-            self.bands_per_batch = bands;
-        }
-    }
-
-    /// The view moved by `d` whole pixels and the image with it: what was
-    /// left moves too, and the exposed strips are added. Glitch correction
-    /// in progress is dropped (its reference belongs to the old view).
-    fn shift(&mut self, d: [i32; 2], key: IterateKey, params: PerturbParams, center: BigComplex) {
-        let correcting = matches!(
-            self.stage,
-            DeepStage::Reference {
-                only_glitched: true,
-                ..
-            } | DeepStage::Bands {
-                only_glitched: true,
-                ..
-            }
-        );
-        let mut work = if correcting {
-            Work::none(self.work_size(), self.key.view())
-        } else {
-            std::mem::take(&mut self.work)
-        };
-        work.shift(d);
-        let started = self.started;
-        self.retarget(key, params, center, work);
-        self.started = started;
-    }
-
-    fn work_size(&self) -> [u32; 2] {
-        self.key.target_map().size
-    }
-
-    fn status(&self, finished: bool) -> DeepStatus {
-        let progress = match &self.stage {
-            DeepStage::Reference { .. } if self.references == 1 => 0.0,
-            _ => 1.0 - self.work.visible_left() as f32 / self.visible_pixels.max(1) as f32,
-        };
-        DeepStatus {
-            progress: if finished { 1.0 } else { progress },
-            references: self.references,
-            seconds: self.started.elapsed().as_secs_f64(),
-            finished,
-            glitched_left: self.glitched_left,
-        }
-    }
-
-    /// Does this frame's share of the work.
-    fn advance(
-        &mut self,
-        perturb: &mut PerturbPass,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        target: &RenderTarget,
-        iterated: &mut u64,
-    ) -> Result<DeepStep, String> {
-        loop {
-            match &mut self.stage {
-                DeepStage::Reference { rx, only_glitched } => {
-                    let (reference, table) = match rx.try_recv() {
-                        Ok(r) => r,
-                        Err(mpsc::TryRecvError::Empty) => return Ok(DeepStep::Waiting),
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            return Err("the reference-orbit thread stopped".into())
-                        }
-                    };
-                    if self.stale {
-                        self.stale = false;
-                        self.stage = DeepStage::Reference {
-                            rx: spawn_reference(&self.params, self.center.clone()),
-                            only_glitched: false,
-                        };
-                        return Ok(DeepStep::Waiting);
-                    }
-                    perturb.upload(device, queue, &reference, &table);
-                    perturb.reset_glitch_count(queue);
-                    self.stage = DeepStage::Bands {
-                        only_glitched: *only_glitched,
-                        idle: Arc::new(AtomicBool::new(true)),
-                        batch_started: None,
-                    };
-                }
-                DeepStage::Bands {
-                    only_glitched,
-                    idle,
-                    batch_started,
-                } => {
-                    if !idle.load(Ordering::Acquire) {
-                        return Ok(DeepStep::Waiting);
-                    }
-                    if let Some(t) = batch_started.take() {
-                        // Aim for batches of a frame or two.
-                        let ms = t.elapsed().as_secs_f64() * 1e3;
-                        if ms < 10.0 {
-                            self.bands_per_batch = (self.bands_per_batch * 2).min(64);
-                        } else if ms > 40.0 {
-                            self.bands_per_batch = (self.bands_per_batch / 2).max(1);
-                        }
-                    }
-                    let [w, h] = self.params.map.size;
-                    if self.work.is_done() {
-                        self.glitched_left = perturb.glitch_count(device, queue);
-                        if self.glitched_left > 0 && self.references <= MAX_CORRECTIONS {
-                            // A new reference at the glitched pixel nearest the
-                            // glitches' centre; only glitched pixels are redone.
-                            let records = read_records(device, queue, target, w, h);
-                            if let Some((col, row)) = glitch_pick(&records, w) {
-                                let dc =
-                                    deep::pixel_dc(FeComplex::ZERO, &self.params.map, col, row);
-                                self.params.offset = dc.neg();
-                                self.references += 1;
-                                self.work = Work::whole([w, h], self.key.view());
-                                self.stage = DeepStage::Reference {
-                                    rx: spawn_reference(&self.params, self.center.offset(dc)),
-                                    only_glitched: true,
-                                };
-                                return Ok(DeepStep::Waiting);
-                            }
-                        }
-                        return Ok(DeepStep::Finished);
-                    }
-                    for _ in 0..self.bands_per_batch {
-                        let Some(rect) = self.work.next_batch(BAND_ROWS) else {
-                            break;
-                        };
-                        let mut encoder =
-                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("deep-zoom band"),
-                            });
-                        perturb
-                            .encode_rect(
-                                device,
-                                queue,
-                                &mut encoder,
-                                target,
-                                &self.params,
-                                [rect.rows(), rect.cols()],
-                                *only_glitched,
-                                None,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        // One band per submission: each writes the uniform.
-                        queue.submit([encoder.finish()]);
-                        *iterated += rect.area();
-                    }
-                    idle.store(false, Ordering::Release);
-                    let flag = Arc::clone(idle);
-                    queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
-                    *batch_started = Some(Instant::now());
-                    return Ok(DeepStep::Drew);
-                }
-            }
-        }
-    }
 }
 
 /// What a batch seen finished says about the size of the next one.
@@ -791,6 +504,8 @@ pub struct CanvasRenderer {
     perturb: PerturbPass,
     shift: ShiftPass,
     deep: Option<DeepJob>,
+    /// What deep images keep from one to the next.
+    deep_kit: DeepKit,
     f32_job: Option<F32Job>,
     geometry: Option<GeometryPass>,
     drawn_job: Option<DrawnJob>,
@@ -868,6 +583,24 @@ enum F32Step {
     Finished,
 }
 
+impl Drop for CanvasRenderer {
+    /// Frees the canvas's textures in egui's renderer, which would otherwise
+    /// keep them, and their GPU memory, for as long as it lives (the app has
+    /// one canvas, but benchmarks and tests make many on one renderer).
+    fn drop(&mut self) {
+        let mut renderer = self.render_state.renderer.write();
+        for id in [self.full.texture.take(), self.small.texture.take()]
+            .into_iter()
+            .flatten()
+        {
+            renderer.free_texture(&id);
+        }
+        if let Some((_, id, _)) = self.stand.texture.take() {
+            renderer.free_texture(&id);
+        }
+    }
+}
+
 impl CanvasRenderer {
     /// Creates the passes on eframe's device.
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
@@ -878,6 +611,7 @@ impl CanvasRenderer {
             perturb: PerturbPass::new(device),
             shift: ShiftPass::new(device),
             deep: None,
+            deep_kit: DeepKit::new(device, queue),
             f32_job: None,
             geometry: None,
             drawn_job: None,
@@ -941,7 +675,7 @@ impl CanvasRenderer {
     /// Whether the image the canvas shows is still coming in (the margin
     /// around it may still be).
     pub fn busy(&self) -> bool {
-        self.deep.is_some()
+        self.deep.as_ref().is_some_and(|j| !j.shown)
             || self.f32_job.as_ref().is_some_and(|j| !j.shown)
             || self.drawn_job.is_some()
     }
@@ -1077,41 +811,8 @@ impl CanvasRenderer {
         // Hears of batches the GPU has finished since the last frame.
         let _ = device.poll(wgpu::PollType::Poll);
 
-        // Deep work for this frame.
-        let mut deep_drew = false;
-        if let (Some(job), Some(target)) = (&mut self.deep, self.full.target.as_ref()) {
-            match job.advance(
-                &mut self.perturb,
-                &device,
-                &queue,
-                target,
-                &mut self.pixels_iterated,
-            ) {
-                Ok(DeepStep::Waiting) => self.deep_status = Some(job.status(false)),
-                Ok(DeepStep::Drew) => {
-                    deep_drew = true;
-                    self.deep_status = Some(job.status(false));
-                }
-                Ok(DeepStep::Finished) => {
-                    let status = job.status(true);
-                    let key = job.key.clone();
-                    self.last_render_s = Some(status.seconds);
-                    self.deep_status = Some(status);
-                    self.error = None;
-                    self.deep = None;
-                    self.mark_shown(&key);
-                    recolor = true;
-                }
-                Err(e) => {
-                    // The image stays as far as it got (it can be saved as
-                    // it is), but it is not tried again, nor moved by a pan.
-                    self.error = Some(e);
-                    self.failed = Some(job.key.clone());
-                    self.last_iterate = Some(job.key.clone());
-                    self.deep = None;
-                }
-            }
-        }
+        // Deep work for this frame; its batches color what they compute.
+        let deep_drew = self.deep_frame(&device, &queue, doc, &frame);
 
         // Drawn work for this frame: each batch recolors the whole image.
         let mut drawn_drew = false;
@@ -1152,16 +853,15 @@ impl CanvasRenderer {
             let _ = device.poll(wgpu::PollType::Poll);
         }
 
-        // Recolor (palette edits, cycling) without iterating. f32
+        // Recolor (palette edits, cycling) without iterating. f32 and deep
         // batches color only the pixels they wrote, so a color change
-        // recolors the whole image and its preview; deep bands are colored
-        // here.
+        // recolors the whole image and its preview.
         let have_image = self.last_iterate.is_some() || self.working();
-        if (recolor && have_image && !drawn_drew) || deep_drew {
+        if recolor && have_image && !drawn_drew {
             let timed = recolor && !deep_drew;
             self.color_full(&device, &queue, doc, &frame, target_size, timed);
         }
-        if recolor && self.f32_job.is_some() {
+        if recolor && (self.f32_job.is_some() || self.deep.is_some()) {
             self.color_preview(&device, &queue, doc, &frame);
         }
         if recolor || deep_drew || drawn_drew || f32_drew.is_some() {
@@ -1219,6 +919,13 @@ impl CanvasRenderer {
                 let r = place(p, &canvas).unwrap_or_else(|| identity(p));
                 layers.push((texture, self.small.uv(preview.map.size), r));
             }
+        }
+        if let (Some(p), Some(texture)) = (
+            self.deep.as_ref().and_then(DeepJob::preview_place),
+            self.small.texture,
+        ) {
+            let r = place(p, &canvas).unwrap_or_else(|| identity(p));
+            layers.push((texture, self.small.uv(p.map.size), r));
         }
         if let (Some(texture), Some((image, _, _))) = (self.full.texture, &self.image) {
             let p = image.place();
@@ -1414,11 +1121,12 @@ impl CanvasRenderer {
             (Some(pp), _) => {
                 let center = doc.precise_center.clone();
                 match &mut self.deep {
-                    Some(job) => job.shift(d, key.clone(), pp, center),
+                    Some(job) => job.shift(d, key.clone(), pp, center, &self.deep_kit),
                     None => {
                         let mut work = Work::none(size, view);
                         work.shift(d);
-                        self.deep = Some(DeepJob::start(key.clone(), pp, center, work));
+                        let job = DeepJob::resume(key.clone(), pp, center, work, &self.deep_kit);
+                        self.deep = Some(job);
                     }
                 }
             }
@@ -1554,8 +1262,11 @@ impl CanvasRenderer {
                 self.progress = None;
                 let center = doc.precise_center.clone();
                 match &mut self.deep {
-                    Some(job) => job.retarget(key.clone(), pp, center, work),
-                    None => self.deep = Some(DeepJob::start(key.clone(), pp, center, work)),
+                    Some(job) => job.retarget(key.clone(), pp, center, work, &self.deep_kit),
+                    None => {
+                        let job = DeepJob::start(key.clone(), pp, center, work, &self.deep_kit);
+                        self.deep = Some(job);
+                    }
                 }
             }
             Plan::F32 { shader, notice } => {
@@ -1613,11 +1324,18 @@ impl CanvasRenderer {
         let (Some((old, _, shown)), Some(target)) = (&self.image, self.full.target.as_ref()) else {
             return;
         };
+        // A deep image is complete once its margin and glitch correction
+        // are, but its visible part is whole before that.
+        let whole = *shown
+            || self
+                .deep
+                .as_ref()
+                .is_some_and(|j| j.key == *old && j.work.visible_done());
         // A whole image, or one part done when there is no stand-in (a zoom
         // soon after a pan): its pixels not computed yet are transparent. A
         // stand-in held from an earlier zoom stays through a chain of zooms,
         // as the images after it never finished.
-        if old.source != key.source || !(*shown || self.stand.held.is_none()) {
+        if old.source != key.source || !(whole || self.stand.held.is_none()) {
             return;
         }
         // The frame that shows an image clears its margin.
@@ -1968,10 +1686,12 @@ impl CanvasRenderer {
         doc: &Document,
         frame: &ColorFrame,
     ) {
-        let (Some(job), Some(target)) = (&self.f32_job, self.small.target.as_ref()) else {
-            return;
+        let size = match (&self.f32_job, &self.deep) {
+            (Some(job), _) => job.preview.as_ref().map(|(p, _)| p.map.size),
+            (None, Some(job)) => job.preview_size(),
+            (None, None) => None,
         };
-        let Some((preview, _)) = &job.preview else {
+        let (Some(size), Some(target)) = (size, self.small.target.as_ref()) else {
             return;
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1982,8 +1702,8 @@ impl CanvasRenderer {
             queue,
             &mut encoder,
             color_target(target),
-            preview.map.size,
-            0..preview.map.size[1],
+            size,
+            0..size[1],
             &doc.colors,
             frame,
             None,
@@ -2081,10 +1801,9 @@ impl CanvasRenderer {
             F32Stage::Preview(_) => j.key.view().area(),
             F32Stage::Full => j.work.visible_left(),
         });
-        let deep_left = self.deep.as_ref().map_or(0, |j| match j.stage {
-            DeepStage::Reference { .. } => j.key.view().area(),
-            DeepStage::Bands { .. } => j.work.visible_left(),
-        });
+        // Deep images keep their correction rounds apart from the pixels
+        // never computed.
+        let deep_left = self.deep.as_ref().map_or(0, |j| j.work.visible_left());
         f32_left + deep_left
     }
 }

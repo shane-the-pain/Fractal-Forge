@@ -3,7 +3,8 @@
 //! Timing the canvas while the view pans (docs/specs/smooth-navigation.md):
 //! the real canvas renderer on a headless GPU, a scripted drag of whole-pixel
 //! moves, and how long each frame's work takes and how long the canvas
-//! shows anything less than a whole image. `ff-cli bench-pan` runs it.
+//! shows anything less than a whole image; then a zoom, and how soon a
+//! preview of the new image covers the stand-in. `ff-cli bench-pan` runs it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, mutex::RwLock};
 use eframe::egui_wgpu::{self, wgpu};
 
-use super::{references_computed, CanvasRenderer, Overscan};
+use super::{CanvasRenderer, Overscan};
 use crate::document::Document;
 use crate::navigate::LocalFrame;
 
@@ -72,6 +73,11 @@ pub struct PanBench {
     pub references: u64,
     /// The arithmetic used.
     pub precision: String,
+    /// After the drag, a zoom: milliseconds until the canvas showed a
+    /// preview of the new image (`None` if the image came without one).
+    pub preview_ms: Option<f64>,
+    /// Frames until then.
+    pub preview_frames: usize,
 }
 
 /// One drag frame in parts.
@@ -140,7 +146,7 @@ pub fn bench_pan(
         precision: r.precision.label().to_owned(),
         ..PanBench::default()
     };
-    let (shifts, pixels, references) = (r.shifts, r.pixels_iterated, references_computed());
+    let (shifts, pixels, references) = (r.shifts, r.pixels_iterated, r.deep_kit.references);
     let mut behind_since: Option<Instant> = None;
     for k in 0..frames {
         let t = Instant::now();
@@ -169,7 +175,7 @@ pub fn bench_pan(
         }
     }
     out.shifts = r.shifts - shifts;
-    out.references = references_computed() - references;
+    out.references = r.deep_kit.references - references;
     // Let the last strips come in, timing how long the canvas lacked them.
     while r.visible_pixels_left() > 0 {
         r.prepare(doc, size, overscan, &ctx);
@@ -179,7 +185,37 @@ pub fn bench_pan(
         out.longest_behind_ms = out.longest_behind_ms.max(ms_since(since));
     }
     out.pixels_iterated = r.pixels_iterated - pixels;
+    (out.preview_ms, out.preview_frames) = zoom_to_preview(&mut r, doc, size, overscan, &ctx);
     out
+}
+
+/// Zooms `doc` in by 2 about a point off the centre, as a wheel or a double
+/// click does, and times how long `r` takes to show a preview of the new
+/// image (waiting for the GPU after each frame): milliseconds and frames, or
+/// `None` if the image came in without one.
+fn zoom_to_preview(
+    r: &mut CanvasRenderer,
+    doc: &mut Document,
+    size: [u32; 2],
+    overscan: Overscan,
+    ctx: &egui::Context,
+) -> (Option<f64>, usize) {
+    let t = Instant::now();
+    let mut frame = LocalFrame::new(size, doc.view.mag, doc.frame_terms);
+    frame.zoom_at(f64::from(size[0]) * 0.4, f64::from(size[1]) * 0.4, 2.0);
+    doc.move_view(frame.offset, frame.mag);
+    for frames in 1..100_000 {
+        let shown = r.prepare(doc, size, overscan, ctx);
+        wait(r);
+        let preview = r.small.texture;
+        if shown.layers.iter().any(|(id, ..)| Some(*id) == preview) {
+            return (Some(ms_since(t)), frames);
+        }
+        if !r.busy() {
+            return (None, frames);
+        }
+    }
+    (None, 0)
 }
 
 /// How long new images took, from scratch, with one margin setting.
@@ -193,12 +229,14 @@ pub struct FirstImage {
     pub whole_ms: Vec<f64>,
 }
 
-/// Makes `r` forget its image, so that its next frame starts a new one.
+/// Makes `r` forget its image, so that its next frame starts a new one
+/// from nothing.
 fn forget(r: &mut CanvasRenderer) {
     r.last_iterate = None;
     r.image = None;
     r.f32_job = None;
     r.deep = None;
+    r.deep_kit.forget();
     r.drawn_job = None;
 }
 
@@ -374,7 +412,6 @@ mod tests {
         for (f, ms) in b.frames.iter().zip(&b.frame_ms) {
             assert!((f.prepare_ms + f.wait_ms - ms).abs() < 1e-6);
         }
-        // (Reference orbits are counted for the whole process, which other
-        // tests share.)
+        assert_eq!(b.references, 0);
     }
 }

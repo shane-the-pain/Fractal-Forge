@@ -773,12 +773,7 @@ fn a_pan_after_an_error_starts_over() {
     doc.sync_precise_center();
     r.prepare(&doc, SIZE, os, &ctx);
     // The reference orbit's thread stops without a result.
-    let (tx, rx) = mpsc::channel();
-    drop(tx);
-    r.deep.as_mut().expect("a deep image").stage = DeepStage::Reference {
-        rx,
-        only_glitched: false,
-    };
+    r.deep.as_mut().expect("a deep image").lose_orbit();
     r.prepare(&doc, SIZE, os, &ctx);
     assert!(r.error.is_some(), "the image stopped on an error");
     assert!(!r.working());
@@ -924,4 +919,36 @@ fn a_batch_of_several_rectangles_is_timed_whole() {
     );
     // The batch sizer learns from all of it.
     assert_eq!(r.timed_batch.map(|(_, pixels, _)| pixels), Some(sent));
+}
+
+#[test]
+fn a_dropped_canvas_frees_its_textures_in_egui() {
+    // egui's renderer would otherwise keep them, and their GPU memory, for
+    // as long as it lives: benchmarks drag several canvases on one.
+    let Some(gpu) = crate::test_gpu::gpu() else {
+        return;
+    };
+    let rs = bench::render_state_for(&gpu);
+    let mut r = CanvasRenderer::new(&rs);
+    let ctx = egui::Context::default();
+    let mut doc = Document::default();
+    settle(&mut r, &doc, overscan(16), &ctx);
+    // A zoom makes the stand-in's texture as well.
+    zoom(&mut doc, 2.0);
+    let _ = r.prepare(&doc, SIZE, overscan(16), &ctx);
+    let ids: Vec<egui::TextureId> = [r.full.texture, r.small.texture, stand_texture(&r)]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    for id in &ids {
+        assert!(rs.renderer.read().texture(id).is_some(), "{id:?}");
+    }
+    drop(r);
+    for id in &ids {
+        assert!(
+            rs.renderer.read().texture(id).is_none(),
+            "{id:?} is still held"
+        );
+    }
 }

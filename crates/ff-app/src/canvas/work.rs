@@ -229,6 +229,18 @@ impl Work {
     /// submission of their own. With `end_at_view`, the batch also ends
     /// with the last pixels in view, so the image can be shown at once.
     pub fn next_rects(&mut self, budget: u64, max: usize, end_at_view: bool) -> Vec<PixRect> {
+        self.next_rects_where(budget, max, end_at_view, |_| true)
+    }
+
+    /// [`Self::next_rects`], ending the batch before the first rectangle
+    /// that `ok` refuses, which stays in the work.
+    pub fn next_rects_where(
+        &mut self,
+        budget: u64,
+        max: usize,
+        end_at_view: bool,
+        ok: impl Fn(&PixRect) -> bool,
+    ) -> Vec<PixRect> {
         let budget = budget.max(1);
         let mut rects = Vec::new();
         let mut area = 0;
@@ -238,7 +250,11 @@ impl Work {
             };
             let rows = ((budget - area) / u64::from(front.width().max(1))).max(1);
             let rows = if rows >= 8 { rows / 8 * 8 } else { rows };
-            let rows = rows.min(u64::from(u32::MAX)) as u32;
+            // At most the rectangle's own rows (so at most `u32::MAX`).
+            let rows = rows.min(u64::from(front.height())) as u32;
+            if !ok(&PixRect::new(front.x0, front.y0, front.x1, front.y0 + rows)) {
+                break;
+            }
             let Some(rect) = self.next_batch(rows) else {
                 break;
             };

@@ -2,8 +2,8 @@
 
 //! `ff-cli bench-pan`: the app's own canvas renderer, dragged on a headless
 //! GPU (docs/specs/smooth-navigation.md, M8): per-frame time while the view
-//! pans, how long the canvas lacks part of the image, and how much it
-//! computes.
+//! pans, how long the canvas lacks part of the image, how much it computes,
+//! and, after a zoom, how soon a preview of the new image shows.
 
 use std::path::Path;
 
@@ -178,22 +178,26 @@ pub fn print(report: &Report, markdown: bool) {
     }
     if n > 1 {
         println!(
-            "over the {n} drags: median p95 {:.2} ms, median longest gap {:.0} ms",
+            "over the {n} drags: median frame {:.2} ms, median p95 {:.2} ms, median longest gap {:.0} ms",
+            report.median(|d| percentile(&d.frame_ms, 0.5)),
             report.median(p95),
             report.median(|d| d.longest_behind_ms)
         );
     }
     if markdown {
         println!();
-        println!("| Adapter | Fractal | Size | Margin | Drag | Frames | Median (ms) | p95 (ms) | Max (ms) | Moved | References | Frames missing pixels | Longest gap (ms) | Canvases computed |");
+        println!("| Adapter | Fractal | Size | Margin | Drag | Frames | Median (ms) | p95 (ms) | Max (ms) | Moved | References | Frames missing pixels | Longest gap (ms) | Canvases computed | Preview after a zoom (ms) |");
         println!(
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
         );
         for (k, r) in report.drags.iter().enumerate() {
             let canvas = u64::from(r.size[0]) * u64::from(r.size[1]);
             let max = r.frame_ms.iter().copied().fold(0.0, f64::max);
+            let preview = r
+                .preview_ms
+                .map_or_else(|| "none".to_owned(), |ms| format!("{ms:.0}"));
             println!(
-                "| {adapter} | {title} ({}) | {}×{} | {} | {} of {n} | {} | {:.2} | {:.2} | {max:.2} | {} | {} | {} | {:.0} | {:.2} |",
+                "| {adapter} | {title} ({}) | {}×{} | {} | {} of {n} | {} | {:.2} | {:.2} | {max:.2} | {} | {} | {} | {:.0} | {:.2} | {preview} |",
                 r.precision,
                 r.size[0],
                 r.size[1],
@@ -212,7 +216,8 @@ pub fn print(report: &Report, markdown: bool) {
         if n > 1 {
             println!();
             println!(
-                "Over the {n} drags: median p95 {:.2} ms, median longest gap {:.0} ms",
+                "Over the {n} drags: median frame {:.2} ms, median p95 {:.2} ms, median longest gap {:.0} ms",
+                report.median(|d| percentile(&d.frame_ms, 0.5)),
                 report.median(p95),
                 report.median(|d| d.longest_behind_ms)
             );
@@ -248,6 +253,16 @@ fn print_drag(r: &PanBench) {
             percentile(&r.idle_round_trip_ms, 0.95),
             r.idle_round_trip_ms.iter().copied().fold(0.0, f64::max)
         );
+    }
+    match r.preview_ms {
+        Some(ms) => println!(
+            "zoom by 2: a preview showed after {ms:.0} ms ({} frames)",
+            r.preview_frames
+        ),
+        None => println!(
+            "zoom by 2: the image came in without a preview ({} frames)",
+            r.preview_frames
+        ),
     }
 }
 

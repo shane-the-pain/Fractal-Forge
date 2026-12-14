@@ -67,23 +67,29 @@ impl BatchSizer {
         self.rows(width).min(cap.max(8))
     }
 
-    /// The next batch half as big again: the last one finished well within
-    /// its frame, though how quickly is not known.
+    /// The next batch half as big again (at least one more): the last one
+    /// finished well within its frame, though how quickly is not known.
     pub fn grow(&mut self) {
-        self.pixels = (self.pixels + self.pixels / 2).min(Self::MAX_PIXELS);
+        self.pixels = self.grown();
+    }
+
+    fn grown(&self) -> u64 {
+        (self.pixels + (self.pixels / 2).max(1)).min(Self::MAX_PIXELS)
     }
 
     /// Learns from a batch of `pixels` that took `ms`: the next batch aims
     /// for the target at the rate just seen, growing at most 1.5× and
-    /// shrinking at most 8× per batch (a slow band means slow rows ahead).
+    /// shrinking at most 8× per batch (a slow band means slow rows ahead),
+    /// to no less than [`Self::MIN_PIXELS`]. A sizer started below that
+    /// (one counting orbits, say) does not shrink.
     pub fn record(&mut self, pixels: u64, ms: f64) {
-        let grown = (self.pixels + self.pixels / 2).min(Self::MAX_PIXELS);
+        let grown = self.grown();
         if !(ms.is_finite() && ms > 0.0) {
             self.pixels = grown;
             return;
         }
         let want = pixels as f64 / ms * self.target_ms;
-        let low = (self.pixels / 8).max(Self::MIN_PIXELS) as f64;
+        let low = (self.pixels / 8).max(Self::MIN_PIXELS.min(self.pixels)) as f64;
         self.pixels = want.clamp(low, grown as f64) as u64;
     }
 }
@@ -102,6 +108,21 @@ pub fn preview_size(size: [u32; 2]) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sizer_started_below_the_smallest_batch_still_learns() {
+        // Popcorn counts orbits: 2^22 iterations over 2,000 a orbit.
+        let mut s = BatchSizer::starting_at(2097, 8.0);
+        s.record(2097, 100.0);
+        assert_eq!(s.pixels(), 2097, "slow: no smaller than it started");
+        s.record(2097, 0.1);
+        assert_eq!(s.pixels(), 3145, "quick: half as big again");
+        let mut one = BatchSizer::starting_at(1, 8.0);
+        one.record(1, 0.001);
+        assert_eq!(one.pixels(), 2);
+        one.grow();
+        assert_eq!(one.pixels(), 3);
+    }
 
     #[test]
     fn batches_settle_at_the_target_time() {

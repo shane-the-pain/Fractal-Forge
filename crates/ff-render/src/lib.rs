@@ -37,7 +37,8 @@ pub use context::{
 pub use formula::{shader_options, Band, FormulaParams, FormulaPass, FormulaShader};
 pub use geometry::{GeometryJob, GeometryPass, Scene, ORBIT_THREADS, POINTS_PER_PIXEL};
 pub use perturb::{
-    glitch_pick, perturb_source, DeepOutcome, PerturbParams, PerturbPass, BAND_ROWS,
+    glitch_pick, perturb_source, DeepOutcome, GpuOrbit, GpuTable, PerturbParams, PerturbPass,
+    BAND_ROWS,
 };
 pub use progressive::{preview_size, BatchSizer, FRAME_BUDGET_MS};
 pub use readback::{read_output_rgba, read_output_rgba_at, read_records, write_records};
