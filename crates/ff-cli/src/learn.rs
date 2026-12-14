@@ -9,6 +9,7 @@
 
 use ff_app::demo::picture::{Layer, Picture, FULL};
 use ff_app::demo::stage::StageRenderer;
+use ff_app::document::Document;
 use ff_app::learn::guide::try_doc;
 use ff_formats::learn::{self, GuideTry};
 use ff_render::GpuContext;
@@ -128,7 +129,11 @@ impl TryStills {
 
     /// The view `t` loads, `size` pixels, as 8-bit sRGB RGBA rows.
     pub fn render(&mut self, t: &GuideTry, size: [u32; 2]) -> Result<Vec<u8>, String> {
-        let doc = try_doc(t)?;
+        self.render_doc(try_doc(t)?, size)
+    }
+
+    /// `doc`, `size` pixels, as 8-bit sRGB RGBA rows.
+    pub fn render_doc(&mut self, doc: Document, size: [u32; 2]) -> Result<Vec<u8>, String> {
         let picture = Picture {
             layers: vec![Layer {
                 key: 0,
