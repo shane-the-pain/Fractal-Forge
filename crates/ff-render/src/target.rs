@@ -21,16 +21,22 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 ///
 /// A target has a *capacity*; each render uses an active size no larger than that,
 /// so a window being resized does not reallocate every frame. Records are stored
-/// row-major with a row stride equal to the active width.
+/// row-major with a row stride equal to the active width, starting from the
+/// [`Self::ring`] origin and wrapping around: a pan moves the origin, not the
+/// records. The output texture holds the image as it looks, from its top-left
+/// corner.
 #[derive(Debug)]
 pub struct RenderTarget {
     capacity: (u32, u32),
     generation: u64,
     records: wgpu::Buffer,
-    /// A second record buffer for [`crate::ShiftPass`], made on first use.
-    spare: Option<wgpu::Buffer>,
+    /// Where pixel `(0, 0)` of the image is kept in the records.
+    ring: [u32; 2],
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
+    /// A second output texture for [`crate::ShiftPass::shift`], made on
+    /// first use.
+    spare_output: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 impl RenderTarget {
@@ -38,6 +44,23 @@ impl RenderTarget {
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let (width, height) = (width.max(1), height.max(1));
         let records = Self::records_buffer(device, width, height);
+        let (output, output_view) = Self::output_texture_for(device, width, height);
+        Self {
+            capacity: (width, height),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            records,
+            ring: [0, 0],
+            output,
+            output_view,
+            spare_output: None,
+        }
+    }
+
+    fn output_texture_for(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
         let output = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("color output"),
             size: wgpu::Extent3d {
@@ -56,14 +79,7 @@ impl RenderTarget {
             view_formats: &[],
         });
         let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
-        Self {
-            capacity: (width, height),
-            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
-            records,
-            spare: None,
-            output,
-            output_view,
-        }
+        (output, output_view)
     }
 
     fn records_buffer(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
@@ -78,19 +94,40 @@ impl RenderTarget {
         })
     }
 
-    /// The second record buffer, made now if it was not yet.
-    pub(crate) fn take_spare(&mut self, device: &wgpu::Device) -> wgpu::Buffer {
+    /// The second output texture, made now if it was not yet.
+    pub(crate) fn take_spare_output(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
         let (w, h) = self.capacity;
-        self.spare
+        self.spare_output
             .take()
-            .unwrap_or_else(|| Self::records_buffer(device, w, h))
+            .unwrap_or_else(|| Self::output_texture_for(device, w, h))
     }
 
-    /// Makes `records` the record buffer, keeping the old one as the spare.
-    /// Passes see a new [`Self::generation`], so they bind the new buffer.
-    pub(crate) fn swap_records(&mut self, records: wgpu::Buffer) {
-        self.spare = Some(std::mem::replace(&mut self.records, records));
+    /// Makes `output` the output texture, keeping the old one as the spare.
+    /// Passes see a new [`Self::generation`], so they bind the new texture
+    /// (and whoever shows it must too).
+    pub(crate) fn swap_output(&mut self, (texture, view): (wgpu::Texture, wgpu::TextureView)) {
+        let old = (
+            std::mem::replace(&mut self.output, texture),
+            std::mem::replace(&mut self.output_view, view),
+        );
+        self.spare_output = Some(old);
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Where pixel `(0, 0)` of the image is kept in the records: pixel
+    /// `(x, y)` of a `w × h` image is record `((y + ring[1]) mod h) · w +
+    /// (x + ring[0]) mod w`. `[0, 0]` (plain row order) until a pan.
+    pub fn ring(&self) -> [u32; 2] {
+        self.ring
+    }
+
+    /// Sets [`Self::ring`] (each part less than the image's size that way);
+    /// a new image starts from `[0, 0]`.
+    pub fn set_ring(&mut self, ring: [u32; 2]) {
+        self.ring = ring;
     }
 
     /// Bytes needed for `width × height` records.
@@ -116,8 +153,8 @@ impl RenderTarget {
         width <= self.capacity.0 && height <= self.capacity.1
     }
 
-    /// Unique per allocation (and per [`crate::ShiftPass::shift`]); lets
-    /// passes cache bind groups.
+    /// Unique per allocation (and per [`crate::ShiftPass::shift`], which
+    /// swaps the output texture); lets passes cache bind groups.
     pub fn generation(&self) -> u64 {
         self.generation
     }

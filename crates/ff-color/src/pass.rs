@@ -395,7 +395,36 @@ struct ParamsUniform {
     row_end: u32,
     col_offset: u32,
     col_end: u32,
-    _pad: [u32; 2],
+    ring: [u32; 2],
+}
+
+/// What the color pass reads and writes: a render target's records and its
+/// output texture.
+#[derive(Clone, Copy, Debug)]
+pub struct ColorTarget<'a> {
+    /// The records, kept from [`Self::ring`] on.
+    pub records: &'a wgpu::Buffer,
+    /// Where the colors go, the image's pixel `(0, 0)` at its top-left.
+    pub output: &'a wgpu::TextureView,
+    /// Must change whenever `records` or `output` is reallocated or replaced
+    /// (use `RenderTarget::generation`): the pass keeps a bind group for it.
+    pub key: u64,
+    /// Where pixel `(0, 0)` is kept in `records`: pixel `(x, y)` of a `w × h`
+    /// image is record `((y + ring[1]) mod h) · w + (x + ring[0]) mod w`
+    /// (`RenderTarget::ring`; a pan moves it). `[0, 0]` is plain row order.
+    pub ring: [u32; 2],
+}
+
+impl<'a> From<(&'a wgpu::Buffer, &'a wgpu::TextureView, u64)> for ColorTarget<'a> {
+    /// Records in plain row order.
+    fn from((records, output, key): (&'a wgpu::Buffer, &'a wgpu::TextureView, u64)) -> Self {
+        Self {
+            records,
+            output,
+            key,
+            ring: [0, 0],
+        }
+    }
 }
 
 /// Compute pipeline, palette buffer and uniforms for the color pass.
@@ -537,16 +566,18 @@ impl ColorPass {
             row_end: size[1],
             col_offset: 0,
             col_end: size[0],
-            _pad: [0; 2],
+            ring: [0, 0],
         }
     }
 
     /// Records the color pass into `encoder`.
     ///
-    /// `records` and `output` come from the same render target; `target_key` must
-    /// change whenever they are reallocated (use `RenderTarget::generation`). Uploads
-    /// `settings` with `queue.write_buffer`, so encode at most one color pass per
-    /// queue submission.
+    /// `records` (in plain row order) and `output` come from the same render
+    /// target; `target_key` must change whenever they are reallocated (use
+    /// `RenderTarget::generation`). Uploads `settings` with
+    /// `queue.write_buffer`, so encode at most one color pass per queue
+    /// submission. [`Self::encode_rows`] takes a [`ColorTarget`] whose
+    /// records wrap around.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -580,12 +611,12 @@ impl ColorPass {
     /// shading reads the rows on either side of a pixel, so after a band
     /// comes in, color from the row above it.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_rows(
+    pub fn encode_rows<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        target: (&wgpu::Buffer, &wgpu::TextureView, u64),
+        target: impl Into<ColorTarget<'a>>,
         size: [u32; 2],
         rows: std::ops::Range<u32>,
         settings: &ColorSettings,
@@ -608,18 +639,24 @@ impl ColorPass {
     /// [`Self::encode_rows`] for a rectangle `[rows, cols]` of the image (the
     /// strips a pan exposes, and the pixels next to them).
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_rect(
+    pub fn encode_rect<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        (records, output, target_key): (&wgpu::Buffer, &wgpu::TextureView, u64),
+        target: impl Into<ColorTarget<'a>>,
         size: [u32; 2],
         [rows, cols]: [std::ops::Range<u32>; 2],
         settings: &ColorSettings,
         frame: &ColorFrame,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        let ColorTarget {
+            records,
+            output,
+            key: target_key,
+            ring,
+        } = target.into();
         let rows = rows.start.min(size[1])..rows.end.min(size[1]).max(rows.start.min(size[1]));
         let cols = cols.start.min(size[0])..cols.end.min(size[0]).max(cols.start.min(size[0]));
         let mut uniform = self.uniform_for(size, settings, frame);
@@ -627,6 +664,7 @@ impl ColorPass {
         uniform.row_end = rows.end;
         uniform.col_offset = cols.start;
         uniform.col_end = cols.end;
+        uniform.ring = ring;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
         if self.bind_group.as_ref().map(|(k, _)| *k) != Some(target_key) {
@@ -687,6 +725,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ParamsUniform, row_end), 92);
         assert_eq!(std::mem::offset_of!(ParamsUniform, col_offset), 96);
         assert_eq!(std::mem::offset_of!(ParamsUniform, col_end), 100);
+        // vec2<u32> aligns to 8 bytes.
+        assert_eq!(std::mem::offset_of!(ParamsUniform, ring), 104);
     }
 
     #[test]

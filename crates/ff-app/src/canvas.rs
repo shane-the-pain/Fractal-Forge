@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
 use eframe::egui_wgpu::{self, wgpu};
-use ff_color::{ColorFrame, ColorPass, ColorSettings, Palette};
+use ff_color::{ColorFrame, ColorPass, ColorSettings, ColorTarget, Palette};
 use ff_core::deep::{self, BlaTable, Reference, BLA_EPSILON};
 use ff_core::ir::ProgramParams;
 use ff_core::{BigComplex, Complex, FeComplex, PixelMap, PrecisionMode};
@@ -541,6 +541,42 @@ struct DrawnJob {
 struct Layer {
     target: Option<RenderTarget>,
     texture: Option<egui::TextureId>,
+    /// How egui samples the texture.
+    filter: wgpu::FilterMode,
+    /// The generation of the target whose output the egui texture shows.
+    bound: Option<u64>,
+}
+
+/// What the color pass reads and writes in `target`: its records, wrapping
+/// around from its ring origin, and its output texture.
+fn color_target(target: &RenderTarget) -> ColorTarget<'_> {
+    ColorTarget {
+        records: target.records(),
+        output: target.output_view(),
+        key: target.generation(),
+        ring: target.ring(),
+    }
+}
+
+/// The column and row a pan of `d` pixels (right and down) moves an image
+/// of `size` towards: its new far edges, which distance shading colored
+/// from the pixels beyond them that the pan took away.
+fn far_edges([w, h]: [u32; 2], d: [i32; 2]) -> Vec<PixRect> {
+    let mut out = Vec::new();
+    if w == 0 || h == 0 {
+        return out;
+    }
+    match d[0].signum() {
+        1 => out.push(PixRect::new(w - 1, 0, w, h)),
+        -1 => out.push(PixRect::new(0, 0, 1, h)),
+        _ => {}
+    }
+    match d[1].signum() {
+        1 => out.push(PixRect::new(0, h - 1, w, h)),
+        -1 => out.push(PixRect::new(0, 0, w, 1)),
+        _ => {}
+    }
+    out
 }
 
 impl Layer {
@@ -570,21 +606,38 @@ impl Layer {
         }
         let device = &render_state.device;
         let target = RenderTarget::new(device, cap[0], cap[1]);
-        let mut renderer = render_state.renderer.write();
-        match self.texture {
-            Some(id) => renderer.update_egui_texture_from_wgpu_texture(
-                device,
-                target.output_view(),
-                filter,
-                id,
-            ),
-            None => {
-                self.texture =
-                    Some(renderer.register_native_texture(device, target.output_view(), filter));
-            }
+        self.filter = filter;
+        if self.texture.is_none() {
+            let mut renderer = render_state.renderer.write();
+            self.texture =
+                Some(renderer.register_native_texture(device, target.output_view(), filter));
         }
         self.target = Some(target);
+        self.rebind(render_state);
         true
+    }
+
+    /// Points the egui texture at the target's output texture, after the
+    /// target is made or a pan swapped its output for the spare one.
+    fn rebind(&mut self, render_state: &egui_wgpu::RenderState) {
+        let (Some(target), Some(id)) = (&self.target, self.texture) else {
+            return;
+        };
+        render_state
+            .renderer
+            .write()
+            .update_egui_texture_from_wgpu_texture(
+                &render_state.device,
+                target.output_view(),
+                self.filter,
+                id,
+            );
+        self.bound = Some(target.generation());
+    }
+
+    /// Whether the egui texture shows the target's output texture.
+    fn is_bound(&self) -> bool {
+        self.target.as_ref().map(RenderTarget::generation) == self.bound
     }
 
     /// The part of the texture holding a `size` image.
@@ -790,6 +843,9 @@ pub struct CanvasRenderer {
     pub notice: Option<String>,
     /// Pans that reused the image on screen instead of starting over.
     pub shifts: u64,
+    /// Times the whole full-size image was colored again (a pan colors only
+    /// what it changed).
+    pub full_recolors: u64,
     /// Pixels of full-size images iterated so far (previews not counted).
     pub pixels_iterated: u64,
 }
@@ -852,6 +908,7 @@ impl CanvasRenderer {
             progress: None,
             notice: None,
             shifts: 0,
+            full_recolors: 0,
             pixels_iterated: 0,
             render_state: render_state.clone(),
         }
@@ -1004,12 +1061,9 @@ impl CanvasRenderer {
             || self.f32_job.as_ref().is_some_and(|j| j.key == key)
             || self.drawn_job.as_ref().is_some_and(|j| j.key == key);
         let failed = self.failed.as_ref() == Some(&key);
-        if !shown && !in_progress && !failed {
-            if self.try_shift(doc, &key, &params, mode, &frame) {
-                recolor = true;
-            } else {
-                self.start(doc, &key, &params, mode, &frame);
-            }
+        // A pan colors only what it changed (`try_shift`).
+        if !shown && !in_progress && !failed && !self.try_shift(doc, &key, &params, mode, &frame) {
+            self.start(doc, &key, &params, mode, &frame);
         }
         // An error is about the view that made it: once the canvas is on
         // another view, it goes, and that view may be tried again.
@@ -1143,6 +1197,10 @@ impl CanvasRenderer {
     /// The image may be rendered smaller than the canvas (`fit_size`), so
     /// its pixels are scaled to the canvas's.
     fn layers(&self, key: &IterateKey, size: [u32; 2]) -> Frame {
+        debug_assert!(
+            self.full.is_bound(),
+            "the canvas shows the target's output texture"
+        );
         let canvas = key.canvas_place();
         let identity = |p: &Place| {
             let [w, h] = p.map.size.map(f64::from);
@@ -1204,16 +1262,32 @@ impl CanvasRenderer {
             );
             queue.submit([encoder.finish()]);
         }
-        for r in &rects {
-            let r = if around { r.grown(size) } else { *r };
+        let rects: Vec<PixRect> = if around {
+            rects.iter().map(|r| r.grown(size)).collect()
+        } else {
+            rects
+        };
+        self.recolor_rects(doc, frame, &rects);
+    }
+
+    /// Colors `rects` of the image in the full target again, one submission
+    /// each (each writes the color pass's uniforms).
+    fn recolor_rects(&mut self, doc: &Document, frame: &ColorFrame, rects: &[PixRect]) {
+        let (Some(target), Some((key, _, _))) = (self.full.target.as_ref(), &self.image) else {
+            return;
+        };
+        let size = key.target_map().size;
+        let device = &self.render_state.device;
+        let queue = &self.render_state.queue;
+        for r in rects.iter().filter(|r| !r.is_empty()) {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("canvas clear colors"),
+                label: Some("canvas recolor rect"),
             });
             self.color.encode_rect(
                 device,
                 queue,
                 &mut encoder,
-                (target.records(), target.output_view(), target.generation()),
+                color_target(target),
                 size,
                 [r.rows(), r.cols()],
                 &doc.colors,
@@ -1320,9 +1394,18 @@ impl CanvasRenderer {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("canvas pan"),
             });
-            self.shift
-                .shift(device, queue, &mut encoder, target, size, d);
+            let exposed = self.shift.shift(device, &mut encoder, target, size, d);
             queue.submit([encoder.finish()]);
+            self.full.rebind(&self.render_state);
+            // The strips the move exposed still hold what left the image on
+            // the other side; distance shading colored the pixels next to
+            // them, and the new far edges, from pixels that are gone.
+            let exposed: Vec<PixRect> = exposed
+                .into_iter()
+                .map(|[x0, y0, x1, y1]| PixRect::new(x0, y0, x1, y1))
+                .collect();
+            self.clear_rects(doc, frame, &exposed, true);
+            self.recolor_rects(doc, frame, &far_edges(size, d));
         }
         self.thumbnail = None;
         self.shifts += 1;
@@ -1450,6 +1533,10 @@ impl CanvasRenderer {
         };
         self.image = Some((key.clone(), mode, false));
         self.margin_stale = false;
+        // A new image is kept in plain row order.
+        if let Some(target) = self.full.target.as_mut() {
+            target.set_ring([0, 0]);
+        }
         self.clear_rects(doc, frame, &[clear], false);
         self.margin_stale = defer;
 
@@ -1626,14 +1713,13 @@ impl CanvasRenderer {
             label: Some("canvas drawn batch"),
         });
         let units = dj.job.encode_batch(geometry, queue, &mut encoder, None);
-        self.color.encode(
+        self.color.encode_rows(
             device,
             queue,
             &mut encoder,
-            target.records(),
-            target.output_view(),
-            target.generation(),
+            color_target(target),
             size,
+            0..size[1],
             &doc.colors,
             frame,
             None,
@@ -1782,7 +1868,7 @@ impl CanvasRenderer {
                 device,
                 queue,
                 &mut encoder,
-                (target.records(), target.output_view(), target.generation()),
+                color_target(target),
                 image_size,
                 [around.rows(), around.cols()],
                 &doc.colors,
@@ -1853,14 +1939,14 @@ impl CanvasRenderer {
         if only.is_some() {
             self.timed_batch = None;
         }
-        self.color.encode(
+        self.full_recolors += 1;
+        self.color.encode_rows(
             device,
             queue,
             &mut encoder,
-            target.records(),
-            target.output_view(),
-            target.generation(),
+            color_target(target),
             size,
+            0..size[1],
             &doc.colors,
             frame,
             only,
@@ -1891,14 +1977,13 @@ impl CanvasRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("preview recolor"),
         });
-        self.preview_color.encode(
+        self.preview_color.encode_rows(
             device,
             queue,
             &mut encoder,
-            target.records(),
-            target.output_view(),
-            target.generation(),
+            color_target(target),
             preview.map.size,
+            0..preview.map.size[1],
             &doc.colors,
             frame,
             None,

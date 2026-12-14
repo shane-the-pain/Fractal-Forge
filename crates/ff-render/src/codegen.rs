@@ -423,7 +423,7 @@ impl Gen<'_> {
         self.line("}");
         self.line("let abs_col = col + params.origin.x;");
         self.line("let abs_row = row + params.origin.y;");
-        self.line("let index = row * params.size.x + col;");
+        self.line("let index = record_index(col, row);");
         self.line("let pixel = pixel_coord(col, row);");
         self.line(
             "if ((params.options & OPT_INTERIOR_SHORTCUT) != 0u && in_cardioid_or_bulb(pixel)) {",

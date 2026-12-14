@@ -146,7 +146,8 @@ struct ParamsUniform {
     zero_levels: u32,
     col_offset: u32,
     col_count: u32,
-    _pad: [u32; 3],
+    _pad: u32,
+    ring: [u32; 2],
 }
 
 #[repr(C)]
@@ -493,7 +494,8 @@ impl PerturbPass {
             zero_levels: up.zero_levels,
             col_offset: 0,
             col_count: params.map.size[0],
-            _pad: [0; 3],
+            _pad: 0,
+            ring: [0, 0],
         }
     }
 
@@ -568,6 +570,7 @@ impl PerturbPass {
         let mut uniform = self.uniform(params, &rows, only_glitched);
         uniform.col_offset = cols.start;
         uniform.col_count = cols.end - cols.start;
+        uniform.ring = target.ring();
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let key = (target.generation(), self.upload_generation);
         if self.bind_group.as_ref().map(|(k, _)| *k) != Some(key) {
@@ -770,6 +773,7 @@ mod tests {
         assert_eq!(offset_of!(ParamsUniform, zero_levels), 136);
         assert_eq!(offset_of!(ParamsUniform, col_offset), 140);
         assert_eq!(offset_of!(ParamsUniform, col_count), 144);
+        assert_eq!(offset_of!(ParamsUniform, ring), 152);
         assert_eq!(std::mem::size_of::<RefValue>(), 16);
         assert_eq!(std::mem::size_of::<BlaEntry>(), 32);
     }

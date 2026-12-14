@@ -88,7 +88,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (col >= params.size.x || row >= params.size.y) {
         return;
     }
-    let index = row * params.size.x + col;
+    let index = record_index(col, row);
     // Glitch correction redoes glitched pixels only, never ones not yet
     // computed (FLAG_EMPTY sets every bit).
     let old_flags = records[index].flags;

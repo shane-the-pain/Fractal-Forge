@@ -331,6 +331,54 @@ fn distance_shading_has_no_seams_where_strips_join() {
     assert_close(&reused, &fresh(&doc, os), "distance shading");
 }
 
+/// A pan colors only what it changed: the strips it exposed, the pixels
+/// next to them, and the image's new far edges, which distance shading
+/// colored from pixels the pan took away. With no margin, the far edges are
+/// on screen.
+#[test]
+fn a_pan_colors_only_what_it_changed() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(0);
+    let mut doc = Document::default();
+    doc.colors.mode = ff_color::ColorMode::Distance;
+    doc.colors.edge_shading = true;
+    settle(&mut r, &doc, os, &ctx);
+    let recolors = r.full_recolors;
+    let [w, h] = SIZE.map(|v| v as usize);
+    // The far edge each pan makes: a column (x) or a row (y).
+    for ((dx, dy), (column, at)) in [
+        ((30.0, 0.0), (true, w - 1)),
+        ((-17.0, 0.0), (true, 0)),
+        ((0.0, 25.0), (false, h - 1)),
+        ((0.0, -9.0), (false, 0)),
+    ] {
+        pan(&mut doc, dx, dy);
+        r.prepare(&doc, SIZE, os, &ctx);
+        settle(&mut r, &doc, os, &ctx);
+        let reused = r.read_image().expect("image").2;
+        let want = fresh(&doc, os);
+        let what = format!("after ({dx}, {dy})");
+        assert_close(&reused, &want, &what);
+        let edge: Vec<usize> = if column {
+            (0..h).map(|y| y * w + at).collect()
+        } else {
+            (0..w).map(|x| at * w + x).collect()
+        };
+        let pixel = |image: &[u8], i: usize| image[i * 4..i * 4 + 4].to_vec();
+        let differ = edge
+            .iter()
+            .filter(|&&i| differing(&pixel(&reused, i), &pixel(&want, i)) > 0)
+            .count();
+        assert!(
+            differ * 50 <= edge.len(),
+            "{what}: {differ} of the far edge's {} pixels differ",
+            edge.len()
+        );
+    }
+    assert_eq!(r.full_recolors, recolors, "a pan colored the whole image");
+}
+
 /// The canvas's part of the full layer, as 8-bit RGBA; pixels not computed
 /// yet are transparent.
 fn on_screen(r: &CanvasRenderer) -> Vec<[u8; 4]> {

@@ -2,36 +2,71 @@
 
 //! Reusing pixels when the view pans (SPEC.md, "Scheduling and progressive
 //! refinement"; docs/specs/smooth-navigation.md): [`ShiftPass::shift`] moves
-//! an image's records by whole pixels, so only the strips the pan exposes
-//! are computed, and [`ShiftPass::clear`] marks records as not computed yet
+//! an image by whole pixels, so only the strips the pan exposes are
+//! computed, and [`ShiftPass::clear`] marks records as not computed yet
 //! ([`ff_core::RecordFlags::EMPTY`]), which the color pass leaves
 //! transparent.
+//!
+//! The records do not move: they wrap around from the target's ring origin
+//! ([`RenderTarget::ring`]), which a pan moves. Only the colors are copied,
+//! into the target's second output texture.
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::{workgroups_for, RenderTarget};
 
-const SHIFT_WGSL: &str = include_str!("shaders/shift.wgsl");
 const CLEAR_WGSL: &str = include_str!("shaders/clear.wgsl");
 
-/// Matches `struct ShiftParams` in `shift.wgsl` and `clear.wgsl`.
+/// Matches `struct ClearParams` in `clear.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ParamsUniform {
     size: [u32; 2],
-    d: [i32; 2],
+    ring: [u32; 2],
     lo: [u32; 2],
     hi: [u32; 2],
 }
 
-/// The shift and clear compute passes.
+/// The pan's shift, and the clear compute pass.
 #[derive(Debug)]
 pub struct ShiftPass {
-    shift_layout: wgpu::BindGroupLayout,
     clear_layout: wgpu::BindGroupLayout,
-    shift: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
     uniform: wgpu::Buffer,
+}
+
+/// Where a pan of `d` pixels (right and down) moves a `size` image's ring
+/// origin `ring` (see [`RenderTarget::ring`]): pixel `(x, y)` afterwards is
+/// pixel `(x − dx, y − dy)` before.
+pub fn ring_after_shift(ring: [u32; 2], size: [u32; 2], d: [i32; 2]) -> [u32; 2] {
+    [0, 1].map(|i| {
+        let n = i64::from(size[i].max(1));
+        (i64::from(ring[i]) - i64::from(d[i])).rem_euclid(n) as u32
+    })
+}
+
+/// The strips of a `size` image that a pan of `d` pixels exposes, as
+/// `[x0, y0, x1, y1]` (up to two: a column band and a row band).
+pub fn exposed_by_shift(size: [u32; 2], d: [i32; 2]) -> Vec<[u32; 4]> {
+    let [w, h] = size;
+    let mut out = Vec::new();
+    let dx = d[0].unsigned_abs().min(w);
+    let dy = d[1].unsigned_abs().min(h);
+    if dx > 0 {
+        out.push(if d[0] > 0 {
+            [0, 0, dx, h]
+        } else {
+            [w - dx, 0, w, h]
+        });
+    }
+    if dy > 0 {
+        out.push(if d[1] > 0 {
+            [0, 0, w, dy]
+        } else {
+            [0, h - dy, w, h]
+        });
+    }
+    out
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -85,10 +120,6 @@ impl ShiftPass {
             },
             count: None,
         };
-        let shift_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shift layout"),
-            entries: &[uniform_entry, storage(1, false), storage(2, true)],
-        });
         let clear_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("clear layout"),
             entries: &[uniform_entry, storage(1, false)],
@@ -100,67 +131,54 @@ impl ShiftPass {
             mapped_at_creation: false,
         });
         Self {
-            shift: pipeline(device, &shift_layout, SHIFT_WGSL, "shift"),
             clear: pipeline(device, &clear_layout, CLEAR_WGSL, "clear"),
-            shift_layout,
             clear_layout,
             uniform,
         }
     }
 
-    /// Moves the `size` image in `target` by `d` pixels (right and down);
-    /// pixels moved in from outside are marked not computed. The target's
-    /// records are swapped for a second buffer, so its
-    /// [`RenderTarget::generation`] changes. Writes the uniform buffer: one
-    /// call per queue submission.
+    /// Moves the `size` image in `target` by `d` pixels (right and down):
+    /// the ring origin moves, and the colors that stay in the image are
+    /// copied across into the target's second output texture, which becomes
+    /// its output (so [`RenderTarget::generation`] changes). Returns the
+    /// strips the move exposed: they still hold what left the image on the
+    /// other side, so they must be cleared ([`Self::clear`]) and colored
+    /// before they are shown.
     pub fn shift(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &mut RenderTarget,
         size: [u32; 2],
         d: [i32; 2],
-    ) {
-        let params = ParamsUniform {
-            size,
-            d,
-            lo: [0; 2],
-            hi: size,
-        };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
-        let spare = target.take_spare(device);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shift bind group"),
-            layout: &self.shift_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform.as_entire_binding(),
+    ) -> Vec<[u32; 4]> {
+        let [w, h] = size;
+        let (dx, dy) = (d[0].unsigned_abs(), d[1].unsigned_abs());
+        let spare = target.take_spare_output(device);
+        if dx < w && dy < h {
+            // The part that stays: it starts `d` further on, or `-d` further
+            // back, in the picture it came from.
+            let from = [if d[0] < 0 { dx } else { 0 }, if d[1] < 0 { dy } else { 0 }];
+            let to = [if d[0] > 0 { dx } else { 0 }, if d[1] > 0 { dy } else { 0 }];
+            let copy = |texture, [x, y]: [u32; 2]| wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            };
+            encoder.copy_texture_to_texture(
+                copy(target.output_texture(), from),
+                copy(&spare.0, to),
+                wgpu::Extent3d {
+                    width: w - dx,
+                    height: h - dy,
+                    depth_or_array_layers: 1,
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: spare.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: target.records().as_entire_binding(),
-                },
-            ],
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("shift"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.shift);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (gx, gy) = workgroups_for(size[0], size[1]);
-            if gx > 0 && gy > 0 {
-                pass.dispatch_workgroups(gx, gy, 1);
-            }
+            );
         }
-        target.swap_records(spare);
+        target.swap_output(spare);
+        target.set_ring(ring_after_shift(target.ring(), size, d));
+        exposed_by_shift(size, d)
     }
 
     /// Marks the pixels `[x0, y0)`–`[x1, y1)` of the `size` image in `target`
@@ -180,7 +198,7 @@ impl ShiftPass {
         }
         let params = ParamsUniform {
             size,
-            d: [0; 2],
+            ring: target.ring(),
             lo: [x0, y0],
             hi: [x1, y1],
         };
@@ -217,14 +235,36 @@ mod tests {
     #[test]
     fn uniform_matches_wgsl_layout() {
         assert_eq!(std::mem::size_of::<ParamsUniform>(), 32);
-        assert_eq!(std::mem::offset_of!(ParamsUniform, d), 8);
+        assert_eq!(std::mem::offset_of!(ParamsUniform, ring), 8);
         assert_eq!(std::mem::offset_of!(ParamsUniform, hi), 24);
     }
 
     #[test]
     fn shaders_are_valid_wgsl() {
-        for source in [SHIFT_WGSL, CLEAR_WGSL] {
-            crate::validate(source).expect("valid WGSL");
-        }
+        crate::validate(CLEAR_WGSL).expect("valid WGSL");
+    }
+
+    #[test]
+    fn a_pan_moves_the_ring_origin_the_other_way() {
+        let size = [10, 6];
+        // The image moves right by 3: pixel 3 is what pixel 0 was.
+        assert_eq!(ring_after_shift([0, 0], size, [3, 0]), [7, 0]);
+        assert_eq!(ring_after_shift([7, 0], size, [-3, 0]), [0, 0]);
+        assert_eq!(ring_after_shift([2, 5], size, [-9, 4]), [1, 1]);
+        // A move of the whole image or more still lands inside it.
+        assert_eq!(ring_after_shift([0, 0], size, [25, -13]), [5, 1]);
+    }
+
+    #[test]
+    fn a_pan_exposes_a_column_band_and_a_row_band() {
+        let size = [10, 6];
+        assert_eq!(exposed_by_shift(size, [0, 0]), Vec::<[u32; 4]>::new());
+        assert_eq!(exposed_by_shift(size, [3, 0]), vec![[0, 0, 3, 6]]);
+        assert_eq!(
+            exposed_by_shift(size, [-3, -2]),
+            vec![[7, 0, 10, 6], [0, 4, 10, 6]]
+        );
+        assert_eq!(exposed_by_shift(size, [0, 2]), vec![[0, 0, 10, 2]]);
+        assert_eq!(exposed_by_shift(size, [40, 0]), vec![[0, 0, 10, 6]]);
     }
 }

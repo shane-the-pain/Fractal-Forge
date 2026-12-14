@@ -28,8 +28,7 @@ struct ColorParams {
     row_end: u32,           // end of its rows (whole workgroups overshoot)
     col_offset: u32,        // first column this dispatch colors (gid.x counts from it)
     col_end: u32,           // end of its columns
-    _pad0: u32,
-    _pad1: u32,
+    ring: vec2<u32>,        // where pixel (0, 0) is kept: the records wrap around
 }
 
 struct Record {
@@ -143,11 +142,19 @@ fn classic_entry(i: u32) -> vec3<f32> {
     return palette[min(idx * n / 256u, n - 1u)].rgb;
 }
 
+// The record of pixel (col, row): the records wrap around from the ring
+// origin (ff_render::RenderTarget::ring), which a pan moves.
+fn record_at(col: u32, row: u32) -> Record {
+    let x = (col + params.ring.x) % params.size.x;
+    let y = (row + params.ring.y) % params.size.y;
+    return records[y * params.size.x + x];
+}
+
 // The smooth count at a pixel (clamped to the image), or -1 if it is inside.
 fn iter_at(x: i32, y: i32) -> f32 {
     let xx = u32(clamp(x, 0, i32(params.size.x) - 1));
     let yy = u32(clamp(y, 0, i32(params.size.y) - 1));
-    let r = records[yy * params.size.x + xx];
+    let r = record_at(xx, yy);
     if ((r.flags & FLAG_ESCAPED) == 0u || r.flags == FLAG_EMPTY) {
         return -1.0;
     }
@@ -200,7 +207,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let x = i32(col);
     let y = i32(row);
-    let rec = records[row * params.size.x + col];
+    let rec = record_at(col, row);
     if (rec.flags == FLAG_EMPTY) {
         textureStore(output, vec2<i32>(x, y), vec4<f32>(0.0));
         return;

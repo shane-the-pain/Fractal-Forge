@@ -619,21 +619,51 @@ fn shifted_images_match_fresh_renders() {
         };
         let fresh = gpu.records(&program, &moved);
 
-        // Shift the image already there, then compute the exposed strips:
-        // whole columns on the side it moved away from, then the rows left.
+        // Shift the image already there (twice over, so the second shift
+        // starts from a ring origin that is not [0, 0]), clear the strips it
+        // exposes, then compute them: whole columns on the side it moved
+        // away from, then the rows left.
         let mut target2 = RenderTarget::new(&device, w, h);
-        run(&mut gpu, &target2, &params, all.clone());
+        let back = [-dx / 2 - 3, dy / 3 + 2];
+        let before_params = FormulaParams {
+            map: PixelMap {
+                center: m.center + m.step_x.scale(f64::from(back[0]))
+                    - m.step_y.scale(f64::from(back[1])),
+                ..m
+            },
+            ..params.clone()
+        };
+        run(&mut gpu, &target2, &before_params, all.clone());
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        shift.shift(
-            &device,
-            &queue,
-            &mut encoder,
-            &mut target2,
-            [w, h],
-            [dx, dy],
-        );
+        let exposed = shift.shift(&device, &mut encoder, &mut target2, [w, h], back);
         queue.submit([encoder.finish()]);
+        for rect in exposed {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            shift.clear(&device, &queue, &mut encoder, &target2, [w, h], rect);
+            queue.submit([encoder.finish()]);
+            let [x0, y0, x1, y1] = rect;
+            let band = Band {
+                rows: y0..y1,
+                cols: Some(x0..x1),
+                origin: [0, 0],
+            };
+            run(&mut gpu, &target2, &params, band);
+        }
+        assert_ne!(target2.ring(), [0, 0], "a shift moves the ring origin");
+        let original = read_records(&device, &queue, &target2, w, h);
+
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let exposed = shift.shift(&device, &mut encoder, &mut target2, [w, h], [dx, dy]);
+        queue.submit([encoder.finish()]);
+        for &rect in &exposed {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            shift.clear(&device, &queue, &mut encoder, &target2, [w, h], rect);
+            queue.submit([encoder.finish()]);
+        }
         let shifted = read_records(&device, &queue, &target2, w, h);
         let (cx0, cx1) = if dx >= 0 {
             (0, dx as u32)
@@ -647,9 +677,17 @@ fn shifted_images_match_fresh_renders() {
         };
         for r in 0..h {
             for c in 0..w {
-                let exposed = (cx0..cx1).contains(&c) || (ry0..ry1).contains(&r);
+                let is_exposed = (cx0..cx1).contains(&c) || (ry0..ry1).contains(&r);
                 let rec = shifted[(r * w + c) as usize];
-                assert_eq!(rec.is_empty(), exposed, "({c}, {r}) after ({dx}, {dy})");
+                assert_eq!(rec.is_empty(), is_exposed, "({c}, {r}) after ({dx}, {dy})");
+                if !is_exposed {
+                    // A pixel that stays is the one `d` back, unchanged.
+                    let (oc, or) = (c as i32 - dx, r as i32 - dy);
+                    let was = original[(or as u32 * w + oc as u32) as usize];
+                    let bits =
+                        |r: PixelRecord| (r.iter.to_bits(), r.data.map(f32::to_bits), r.flags);
+                    assert_eq!(bits(rec), bits(was), "({c}, {r}) after ({dx}, {dy})");
+                }
             }
         }
         if cx1 > cx0 {
@@ -705,11 +743,15 @@ fn shifted_images_match_fresh_renders() {
             );
         }
     }
-    // A shift swaps the record buffer, so the target's generation moves on.
+    // A shift swaps the output texture, so the target's generation moves
+    // on, and the records stay where they are.
     let before = target.generation();
+    let records = target.records().clone();
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    shift.shift(&device, &queue, &mut encoder, &mut target, [w, h], [1, 1]);
+    shift.shift(&device, &mut encoder, &mut target, [w, h], [1, 1]);
     queue.submit([encoder.finish()]);
     assert_ne!(target.generation(), before);
+    assert_eq!(target.records(), &records);
+    assert_eq!(target.ring(), [w - 1, h - 1]);
 }

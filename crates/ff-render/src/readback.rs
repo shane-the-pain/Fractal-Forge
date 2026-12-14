@@ -26,7 +26,8 @@ pub(crate) fn map_and_copy(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<
     bytes
 }
 
-/// Reads the first `width × height` records of `target` (blocking).
+/// Reads the records of the `width × height` image in `target` (blocking),
+/// in plain row order whatever its ring origin ([`RenderTarget::ring`]).
 pub fn read_records(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -47,13 +48,37 @@ pub fn read_records(
     encoder.copy_buffer_to_buffer(target.records(), 0, &staging, 0, size);
     queue.submit([encoder.finish()]);
     let bytes = map_and_copy(device, &staging);
-    bytemuck::pod_collect_to_vec(&bytes)
+    unwrap_ring(
+        bytemuck::pod_collect_to_vec(&bytes),
+        target.ring(),
+        [width, height],
+    )
+}
+
+/// Puts records kept from the ring origin `ring` back in plain row order.
+fn unwrap_ring(stored: Vec<PixelRecord>, ring: [u32; 2], [w, h]: [u32; 2]) -> Vec<PixelRecord> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 {
+        return stored;
+    }
+    let (rx, ry) = (ring[0] as usize % w, ring[1] as usize % h);
+    if (rx, ry) == (0, 0) {
+        return stored;
+    }
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let row = &stored[(y + ry) % h * w..][..w];
+        out.extend_from_slice(&row[rx..]);
+        out.extend_from_slice(&row[..rx]);
+    }
+    out
 }
 
 /// Writes `records` to the start of `target`'s records (as [`read_records`]
-/// read them, row stride the image's width); the copy runs with the next
-/// submission to `queue`.
-pub fn write_records(queue: &wgpu::Queue, target: &RenderTarget, records: &[PixelRecord]) {
+/// read them, row stride the image's width) and sets its ring origin to
+/// `[0, 0]` to match; the copy runs with the next submission to `queue`.
+pub fn write_records(queue: &wgpu::Queue, target: &mut RenderTarget, records: &[PixelRecord]) {
+    target.set_ring([0, 0]);
     queue.write_buffer(target.records(), 0, bytemuck::cast_slice(records));
 }
 
@@ -131,4 +156,41 @@ pub fn read_output_rgba_at(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbered(n: usize) -> Vec<PixelRecord> {
+        (0..n)
+            .map(|i| PixelRecord {
+                iter: i as f32,
+                ..PixelRecord::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn records_kept_from_a_ring_origin_come_back_in_row_order() {
+        let [w, h] = [5u32, 3u32];
+        // Pixel (x, y) kept at ((y + 1) mod 3) · 5 + (x + 2) mod 5.
+        let ring = [2, 1];
+        let mut stored = vec![PixelRecord::default(); 15];
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y + ring[1]) % h * w + (x + ring[0]) % w) as usize;
+                stored[at].iter = (y * w + x) as f32;
+            }
+        }
+        let values: Vec<f32> = unwrap_ring(stored, ring, [w, h])
+            .iter()
+            .map(|r| r.iter)
+            .collect();
+        let expected: Vec<f32> = (0..15).map(|i| i as f32).collect();
+        assert_eq!(values, expected);
+        // Plain row order is left alone.
+        let plain = numbered(15);
+        assert_eq!(unwrap_ring(plain.clone(), [0, 0], [w, h]), plain);
+    }
 }
