@@ -20,6 +20,7 @@ Each milestone is one squash commit on `main`, so any of them can be checked out
 | M7b fix: Tour cards stay in the canvas corner | `0c82c5e` | [#12](https://github.com/shane-the-pain/Fractal-Forge/pull/12) |
 | M7c Demos: the Showcase | `9c560d5` | [#13](https://github.com/shane-the-pain/Fractal-Forge/pull/13) |
 | M7d Demos: record a demo | `bcb6d95` | [#14](https://github.com/shane-the-pain/Fractal-Forge/pull/14) |
+| M8a Smooth navigation: shift, stand-in, margin | `067d266` | [#18](https://github.com/shane-the-pain/Fractal-Forge/pull/18) |
 | M9a Learn: the Explain panel | `88cf384` | [#19](https://github.com/shane-the-pain/Fractal-Forge/pull/19) |
 
 To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`, then `m7a` and so on) can be added by the owner; this repository's automation cannot push tags.
