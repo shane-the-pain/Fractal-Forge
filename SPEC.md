@@ -88,7 +88,7 @@ v1 ships the Fractint features people actually use day to day; the rest are tagg
 | Built-in demos: interactive Tour and hands-free Showcase | Demo autokey scripts | P1 (M7) | Scripted from `.ffdemo` files; see `docs/specs/demos.md` |
 | Image export PNG / 16-bit TIFF / EXR, up to 16K with tiled render | Save GIF | P0 | Parameters embedded in PNG `tEXt` as `.par` text |
 | Animation export: zoom movie and palette cycle loop (MP4 via ffmpeg, GIF) |  | P1 | Keyframed location path |
-| Learning: Explain panel, point probe and orbit stepper, Field guide, interactive lessons |  | P1 (M8, proposed) | Facts computed from the view; see `docs/specs/learn.md` |
+| Learning: Explain panel, point probe and orbit stepper, Field guide, interactive lessons |  | P1 (M9, proposed) | Facts computed from the view; see `docs/specs/learn.md` |
 | Fractint GIF import (read the fractal-info extension block) | `r` restore | P2 | Lets old saved GIFs reopen as live fractals |
 | 3D transform, ray-trace output, stereograms, sound |  | Not planned |  |
 
@@ -321,7 +321,7 @@ flowchart LR
 
 **M7 Demos (v1.2, proposed 2026-12-13).** A guided Tour (interactive tutorial) and a hands-free Showcase, both run by one demo player from `.ffdemo` files. Full spec and acceptance criteria: [`docs/specs/demos.md`](docs/specs/demos.md). Built as four pull requests: M7a player and format, M7b Tour, M7c Showcase (with Notes panel and attract mode), M7d demo recording.
 
-**M8 Learn (v1.3, proposed 2026-12-14).** An Explain panel that describes the current view from computed facts, a point probe with an orbit stepper, a Field guide page for every fractal type, and hands-on lessons run by the demo player. Full spec and acceptance criteria: [`docs/specs/learn.md`](docs/specs/learn.md). Built as four pull requests: M8a Explain panel and facts engine, M8b probe, M8c Field guide, M8d lessons.
+**M9 Learn (v1.4, proposed 2026-12-14).** An Explain panel that describes the current view from computed facts, a point probe with an orbit stepper, a Field guide page for every fractal type, and hands-on lessons run by the demo player. Full spec and acceptance criteria: [`docs/specs/learn.md`](docs/specs/learn.md). Built as four pull requests: M9a Explain panel and facts engine, M9b probe, M9c Field guide, M9d lessons.
 
 ## Testing
 

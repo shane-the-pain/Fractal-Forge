@@ -1,12 +1,12 @@
 # Fractal Forge: spec for learning features
 
-Spec version 2026-12-14. Status: proposed, not built. This is an addendum to `SPEC.md` and adds milestone M8 after M7. The same ground rules apply (CLAUDE.md): one pull request per milestone part, evidence in `docs/PROGRESS.md`, deviations in `docs/DECISIONS.md`, original content only.
+Spec version 2026-12-14. Status: proposed, not built. This is an addendum to `SPEC.md` and adds milestone M9 after M8 (smoother navigation, specced separately). The same ground rules apply (CLAUDE.md): one pull request per milestone part, evidence in `docs/PROGRESS.md`, deviations in `docs/DECISIONS.md`, original content only.
 
 ## Overview
 
 Fractal Forge should teach, not just draw. A curious user looking at a Julia set should be able to ask "what exactly is this?" and get an answer about *this* image: which point it belongs to, why it is in one piece or shattered into dust, what the colors count. Someone browsing the Library should find the story behind each fractal: who found it, what the formula does, where the same idea shows up in the real world.
 
-Static help pages are the weakest way to do that, because they answer questions nobody is asking at that moment. This spec describes seven ideas, rates each by value and effort, and recommends four of them as milestone M8, built mostly on pieces that already exist (the Notes panel's rich text and live values, the demo player, the Orbits overlay, the Julia preview and the CPU formula interpreter).
+Static help pages are the weakest way to do that, because they answer questions nobody is asking at that moment. This spec describes seven ideas, rates each by value and effort, and recommends four of them as milestone M9, built mostly on pieces that already exist (the Notes panel's rich text and live values, the demo player, the Orbits overlay, the Julia preview and the CPU formula interpreter).
 
 ### Goals
 
@@ -37,23 +37,23 @@ Rules for writing: short sentences, no unexplained jargon (every technical term 
 
 | # | Idea | What the user gets | Effort | Value | Reuses | Recommended |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | **"What am I looking at?" panel** | A dockable Explain panel that describes the current view and updates as you move: type, formula, what the point or parameters mean, how deep you are, why it looks the way it does | M | Very high | Notes panel rich text, `LiveValues`, key chips | **Yes, M8a** |
-| 2 | **Point probe and orbit stepper** | Click any point: see its orbit drawn step by step, its escape count, whether it settles into a cycle, and why it got its color | M | Very high | Orbits overlay, CPU interpreter | **Yes, M8b** |
-| 3 | **Field guide** (fractal encyclopedia) | One page per fractal type and family: history, the formula in plain words, what each parameter does, real-world uses, related types, "Try it" buttons that load example views | M to L (mostly writing) | High | Library, `.par` scenes, rich text | **Yes, M8c** |
-| 4 | **Lessons** (interactive) | Short hands-on lessons (5 to 10 min) that run on the live app: "Iterating a function", "Mandelbrot and Julia: one family", "Chaos makes ferns" | M (engine small, writing large) | High | Demo player, `until` events, coach marks, Notes | **Yes, M8d** |
-| 5 | Math overlays | Toggleable drawing aids: axes with labels, unit circle, escape radius, the main cardioid and labeled bulbs (with their periods), the Julia constant marked on the Mandelbrot set | S to M | Medium | Canvas overlay layer | Fold the cardioid/bulb and axis overlays into M8a and M8b; rest later |
-| 6 | Formula explainer | In the formula editor, hover a line for a plain reading ("square z, then add c"); step the formula for one pixel and watch each variable change | M | Medium (for formula writers) | CPU interpreter, `.frm` parser spans | Later (M9 candidate) |
-| 7 | Challenges | Small goals checked by the engine: "Find a Julia set that is dust", "Find a period-5 bulb", "Reach 10^20 without leaving the boundary" | S once 1 and 2 exist | Medium, fun | Facts engine (M8a), demo events | Later; a few can appear as the last step of lessons |
+| 1 | **"What am I looking at?" panel** | A dockable Explain panel that describes the current view and updates as you move: type, formula, what the point or parameters mean, how deep you are, why it looks the way it does | M | Very high | Notes panel rich text, `LiveValues`, key chips | **Yes, M9a** |
+| 2 | **Point probe and orbit stepper** | Click any point: see its orbit drawn step by step, its escape count, whether it settles into a cycle, and why it got its color | M | Very high | Orbits overlay, CPU interpreter | **Yes, M9b** |
+| 3 | **Field guide** (fractal encyclopedia) | One page per fractal type and family: history, the formula in plain words, what each parameter does, real-world uses, related types, "Try it" buttons that load example views | M to L (mostly writing) | High | Library, `.par` scenes, rich text | **Yes, M9c** |
+| 4 | **Lessons** (interactive) | Short hands-on lessons (5 to 10 min) that run on the live app: "Iterating a function", "Mandelbrot and Julia: one family", "Chaos makes ferns" | M (engine small, writing large) | High | Demo player, `until` events, coach marks, Notes | **Yes, M9d** |
+| 5 | Math overlays | Toggleable drawing aids: axes with labels, unit circle, escape radius, the main cardioid and labeled bulbs (with their periods), the Julia constant marked on the Mandelbrot set | S to M | Medium | Canvas overlay layer | Fold the cardioid/bulb and axis overlays into M9a and M9b; rest later |
+| 6 | Formula explainer | In the formula editor, hover a line for a plain reading ("square z, then add c"); step the formula for one pixel and watch each variable change | M | Medium (for formula writers) | CPU interpreter, `.frm` parser spans | Later (M10 candidate) |
+| 7 | Challenges | Small goals checked by the engine: "Find a Julia set that is dust", "Find a period-5 bulb", "Reach 10^20 without leaving the boundary" | S once 1 and 2 exist | Medium, fun | Facts engine (M9a), demo events | Later; a few can appear as the last step of lessons |
 
-Recommendation: build 1 to 4 as M8a to M8d, in that order. Idea 1 creates the "facts engine" that 2, 4 and 7 all need, so it comes first and pays off at once. Ideas 5 to 7 are cheap later because they reuse it.
+Recommendation: build 1 to 4 as M9a to M9d, in that order. Idea 1 creates the "facts engine" that 2, 4 and 7 all need, so it comes first and pays off at once. Ideas 5 to 7 are cheap later because they reuse it.
 
-## M8a: the Explain panel ("What am I looking at?")
+## M9a: the Explain panel ("What am I looking at?")
 
 A new dockable panel, **Explain**, in the right dock next to the Inspector (toggle: View > Explain, Cmd/Ctrl+Shift+E, toolbar "?" button with the lightbulb icon; classic Fractint had no equivalent key, so none is added). It has three parts, top to bottom:
 
 1. **This view**: two to five short paragraphs about what is on screen now, at the chosen depth.
 2. **Facts**: a compact list of computed values with one-line meanings (see table below), each with a glossary link.
-3. **Go further**: links into the Field guide page for this type, a relevant Lesson, and "Probe a point" (M8b).
+3. **Go further**: links into the Field guide page for this type, a relevant Lesson, and "Probe a point" (M9b).
 
 The text updates when the view settles (the same 400 ms rule History uses), cross-fading like the Notes panel, never on every frame. Hovering the Julia preview or the canvas does not change it; it explains the document, not the cursor (the probe does the cursor).
 
@@ -101,21 +101,21 @@ The panel shows every block whose `when` matches, ordered by a `priority`, at mo
 
 `crates/ff-formats/learn/glossary.toml`: one entry per term (orbit, iteration, complex number, Julia set, Mandelbrot set, connected, Cantor dust, dendrite, bulb, cardioid, period, minibrot, escape radius, perturbation, self-similarity, fractal dimension, attractor, chaos game, L-system...), each with a one-line definition, a longer one, and optionally a "See it" view. A `[[term]]` link anywhere (Explain, Notes, Field guide, Lessons) shows the short definition on hover and opens the long one on click. The Notes panel and demo text gain the same `[[term]]` syntax, so the Showcase notes can link to it too.
 
-### Overlays added in M8a
+### Overlays added in M9a
 
 - **Where c lives.** When viewing a Julia-form type with a Mandelbrot partner, a small inset (reusing the Julia preview's renderer in reverse: a 192×192 Mandelbrot set) shows the set with c marked. Dragging the marker moves c live; that is the most direct way to see "every point has its own Julia set".
 - **Labels for the parts of the set.** An optional overlay on Mandelbrot-form views outlines the main cardioid and the primary bulbs and labels each with its period (computed, not drawn from a picture), fading out once zoomed past 10^3.
 
-### M8a acceptance
+### M9a acceptance
 
 - [ ] Facts engine unit tests with known points: c = −1 is in the period-2 disk; c ≈ −0.1226 + 0.7449i is in the period-3 (1/3) bulb; c = i is a Misiurewicz point on the boundary (preperiodic critical orbit); c = 0.3 is outside, so its Julia set is dust; c = −1.7549 (near the real-axis period-3 minibrot) reports period 3; the center of the default view is in the main cardioid
 - [ ] The honesty rule is tested: for every built-in type, every block the panel would show has its `when` facts decided for that type (no connectedness claims for non-unicritical types)
 - [ ] `explain.toml` and `glossary.toml` validate (`learn::tests::bundled_content_validates`); a broken fixture gives located errors; both files get fuzz targets
 - [ ] The panel updates within 500 ms of the view settling and costs the canvas no frames (frame-time test while panning, as M5's UI test)
-- [ ] Screenshots of the panel at all three depths for a Mandelbrot, Julia, Newton and IFS view (`docs/screenshots/m8-explain-*.png`)
+- [ ] Screenshots of the panel at all three depths for a Mandelbrot, Julia, Newton and IFS view (`docs/screenshots/m9-explain-*.png`)
 - [ ] Content review: every statement in the bundled blocks is checked against a cited source in `docs/learn-sources.md` (see Content)
 
-## M8b: point probe and orbit stepper
+## M9b: point probe and orbit stepper
 
 A **Probe** tool joins the zoom tools in the toolbar (shortcut P; the classic `o` Orbits toggle keeps working as now). Clicking a point pins a probe there; the Explain panel gains a "This point" section and the canvas shows the orbit.
 
@@ -126,14 +126,14 @@ A **Probe** tool joins the zoom tools in the toolbar (shortcut P; the classic `o
 - **Formula types.** For user formulas, the probe runs the CPU interpreter and shows each formula variable per step in a small table (this is the first half of idea 6, at no extra cost).
 - **Deep views.** Past `f64` the probe uses the reference-orbit machinery (`ff-core::deep`) to compute the orbit at full precision; the stepper shows magnitudes in floatexp notation.
 
-### M8b acceptance
+### M9b acceptance
 
 - [ ] Probe orbits match the CPU interpreter step for step for every built-in escape-time type (unit test), and match the rendered pixel's iteration count within 1 on 99.9% of a 64×64 grid
 - [ ] Cycle detection reports period 1, 2 and 3 for points in the cardioid, period-2 disk and 1/3 bulb
 - [ ] The stepper works at a 10^30 view (orbit from the deep path, test against the bignum reference)
-- [ ] Reachable by mouse and keyboard (M5's rule); screenshot `docs/screenshots/m8-probe.png`
+- [ ] Reachable by mouse and keyboard (M5's rule); screenshot `docs/screenshots/m9-probe.png`
 
-## M8c: the Field guide
+## M9c: the Field guide
 
 A browsable window (Help > Field guide, and an "About this type" link on every Library entry and in the Inspector's type field) with one page per fractal type or family, plus a few topic pages. Each page has a fixed outline so the content is consistent and reviewable:
 
@@ -149,19 +149,19 @@ Planned pages (first release): Mandelbrot and Julia (one family page plus a page
 
 Pages are files in `crates/ff-formats/learn/guide/*.md` with a small TOML header (type names covered, related pages, example scenes). Formula types loaded from a user's own `.frm` file get an automatic page built from their source and the formula's comment block, with the annotations the explainer can make.
 
-### M8c acceptance
+### M9c acceptance
 
 - [ ] Every built-in type in `BUILTIN_TYPES` and every drawn type links to a Field guide page (test)
 - [ ] Every "Try it" scene loads and renders (golden stills via `ff-cli`, like the demo stills)
 - [ ] Every history and real-world claim has a source in `docs/learn-sources.md`; content review recorded in PROGRESS.md
 - [ ] Search in the Library also finds Field guide pages
 
-## M8d: Lessons
+## M9d: Lessons
 
 Lessons are demos (`kind = "lesson"`) run by the existing player: coach marks, `until` conditions met by doing, Show me, Next, Esc to leave with everything restored. Three additions make them teach rather than tour:
 
 - **Notes on the side**: lesson steps use the Notes panel (open by default for lessons) for the explanation, and the coach mark for the instruction ("Drag the marker into the big bulb on the left").
-- **Fact conditions**: `until` can wait on facts from M8a, for example `until = { fact = "c_in_set", is = false }` ("move c outside the set and watch the Julia set fall apart") or `{ fact = "c_period", is = 3 }`.
+- **Fact conditions**: `until` can wait on facts from M9a, for example `until = { fact = "c_in_set", is = false }` ("move c outside the set and watch the Julia set fall apart") or `{ fact = "c_period", is = 3 }`.
 - **Check yourself**: an optional step type with a question and two to four answers, where the right answer is checked against facts when possible ("Will this Julia set be connected?" answered before the view reveals it). No scores are stored; it is a nudge, not a test.
 
 First lessons (each 5 to 10 minutes, original content):
@@ -175,7 +175,7 @@ First lessons (each 5 to 10 minutes, original content):
 
 A Help > Learn hub lists lessons with their length and a tick for ones finished (stored in settings only).
 
-### M8d acceptance
+### M9d acceptance
 
 - [ ] Every lesson's steps are met by a simulated user action and by Show me (as M7b's tour tests)
 - [ ] Fact conditions are unit tested with synthetic views
@@ -212,13 +212,13 @@ No new dependencies are needed.
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | Wrong statements about the image | Teaches errors, loses trust | Honesty rule, facts with certainty levels, tested facts, sourced content review |
-| Writing volume (about 30 guide pages, 6 lessons, 100+ explain blocks) | Slow to finish | Fixed page outline; ship M8a with the Mandelbrot family complete and others at "Plain" depth first |
+| Writing volume (about 30 guide pages, 6 lessons, 100+ explain blocks) | Slow to finish | Fixed page outline; ship M9a with the Mandelbrot family complete and others at "Plain" depth first |
 | Panel clutter on small screens | Canvas squeezed | Explain is a dock tab, closed by default after the first time; overlays like the Notes panel at narrow widths |
 | Facts too slow at deep zoom | Panel lags | 50 ms budget per update, worker thread, facts left out rather than late |
 
 ## Open questions for the owner
 
-1. Which ideas to build: the recommendation is 1 to 4 as M8a to M8d, with 5 to 7 later.
+1. Which ideas to build: the recommendation is 1 to 4 as M9a to M9d, with 5 to 7 later.
 2. Should the Explain panel be open by default on first run, or offered by the Tour's last step?
 3. Default depth: Plain (recommended), or should the app ask once?
 4. Is a "Check yourself" question step welcome in lessons, or should lessons stay purely hands-on?
