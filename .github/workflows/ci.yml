@@ -182,13 +182,14 @@ jobs:
           # Deep panning (M8b): MinibrotE100, 1e-100 deep, dragged with the
           # margin and without it, then zoomed. No drag may compute a
           # reference orbit, on any adapter; the time limits hold on the
-          # macOS runner alone, and software adapters drag a smaller canvas.
-          # The first run also times new deep images with and without the
-          # margin, for the margin's cost per image.
+          # macOS runner alone (on the median of three drags, as above), and
+          # software adapters drag a smaller canvas. The first run also
+          # times new deep images with and without the margin, for the
+          # margin's cost per image.
           deep="--width 960 --height 540"
           first="--first-image-runs 1"
           if [ "${{ matrix.backend }}" = "metal" ]; then
-            deep="--width 1920 --height 1080 --max-p95-ms 16.7 --max-gap-ms 250 --max-preview-ms 100"
+            deep="--width 1920 --height 1080 --drag-runs 3 --max-p95-ms 16.7 --max-gap-ms 250 --max-preview-ms 100"
             first="--first-image-runs 3"
           fi
           {
