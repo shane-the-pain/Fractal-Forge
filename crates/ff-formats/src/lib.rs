@@ -16,12 +16,14 @@
 //! * [`lsys`]: `.l` L-systems; [`ifs`]: `.ifs` iterated function systems.
 //! * [`video`]: movie files, encoded by the system's `ffmpeg`.
 //! * [`demo`]: `.ffdemo` demo files (the Tour, the Showcase, recordings).
+//! * [`learn`]: the Explain panel's text and the glossary.
 
 pub mod colors;
 pub mod demo;
 pub mod disk;
 pub mod ifs;
 pub mod image_out;
+pub mod learn;
 pub mod lsys;
 pub mod map;
 pub mod par;

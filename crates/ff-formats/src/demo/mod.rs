@@ -28,7 +28,7 @@ use std::ops::Range;
 use crate::par::{EmbeddedKind, ParFile};
 use crate::resolve::{resolve, resolve_drawn, Resolved};
 
-pub use text::{parse_text, Live, Piece};
+pub use text::{parse_text, plain as text_plain, Live, Piece};
 
 /// The demo format version this build writes and fully understands.
 pub const FORMAT: u32 = 1;
@@ -59,6 +59,8 @@ pub const ACTION_NAMES: &[&str] = &[
     "JuliaPreview",
     "Orbits",
     "Crosshair",
+    "Explain",
+    "PartLabels",
     "CyclePlay",
     "RenderQuality",
     "Precision",
@@ -73,6 +75,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "Theme",
     "Settings",
     "Keyboard",
+    "Glossary",
     "Demos",
     "RecordDemo",
     "MarkStep",
@@ -82,7 +85,14 @@ pub const ACTION_NAMES: &[&str] = &[
 pub const TAB_NAMES: &[&str] = &["Parameters", "Location", "Coloring", "Palette"];
 
 /// Panels a coach mark can point at (`panel:Library`).
-pub const PANEL_NAMES: &[&str] = &["Library", "Inspector", "Canvas", "History", "Bookmarks"];
+pub const PANEL_NAMES: &[&str] = &[
+    "Library",
+    "Inspector",
+    "Canvas",
+    "History",
+    "Bookmarks",
+    "Explain",
+];
 
 /// Status-bar fields a coach mark can point at (`status:precision`).
 pub const STATUS_NAMES: &[&str] = &["position", "mag", "iterations", "precision", "render"];

@@ -1,0 +1,630 @@
+# Fractal Forge: text for the Explain panel ("What am I looking at?").
+# Original text written for this project; facts are checked against the
+# sources in docs/learn-sources.md (listed there by block id).
+#
+# Each [[explain]] block:
+#   id        a name, for tests, reviews and the sources list
+#   priority  higher shows first (at most five blocks show)
+#   when      conditions on the facts computed for the view (ff-core
+#             explain::FACTS): a value, a list of values, "any" (known),
+#             "none" (not known), or { min, max }
+#   certainty "decided" (the default: every fact must be decided) or
+#             "likely" (for views where some of the facts are only likely)
+#   plain     shown at every depth; more and math are added at the More
+#             and Math depths
+#   links     outside references, https only, listed in docs/learn-sources.md
+#
+# Text is demo text: **bold**, *italic*, {key:Command} chips, live values
+# such as {mag} and {precision}, [[glossary term]] links, and {fact}
+# placeholders for facts the block's `when` asks for.
+
+# ---- What kind of picture ------------------------------------------------
+
+[[explain]]
+id = "mandelbrot-intro"
+priority = 100
+when = { form = "mandelbrot", degree = 2, formula = "any" }
+plain = """
+This is the [[Mandelbrot set]]. Every pixel is a different number c. For
+each one, Fractal Forge starts at 0 and applies the rule {formula} over and
+over. Where the numbers stay small forever, c is in the set (painted in
+the inside color); everywhere else the colors show how quickly they
+[[escape|escaped]].
+"""
+more = """
+Every point here is also the key to a [[Julia set]]: put the pointer on a
+point and press {key:JuliaToggle} to see it. Points inside the set give
+Julia sets in one piece; points outside give [[Cantor dust|dust]]. That is
+why the Mandelbrot set is called a map of all the Julia sets.
+"""
+math = """
+M = {{ c : the orbit 0, c, c² + c, … stays bounded }}. It is enough to watch
+for some |zₙ| > 2, after which the orbit grows without bound, so M lies in
+the disk of radius 2. M is closed and [[connected]] (Douady and Hubbard,
+1982), and its boundary has Hausdorff dimension 2 (Shishikura).
+"""
+links = [
+  { title = "Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Mandelbrot_set" },
+  { title = "Mandelbrot set, Wolfram MathWorld", url = "https://mathworld.wolfram.com/MandelbrotSet.html" },
+]
+
+[[explain]]
+id = "multibrot-intro"
+priority = 100
+when = { form = "mandelbrot", degree = { min = 3 }, formula = "any", arms = "any" }
+plain = """
+This is the Mandelbrot set for a higher power: every pixel is a number c,
+and Fractal Forge starts at 0 and applies {formula} over and over. Where
+the numbers stay small forever, c is in the set; elsewhere the colors show
+how quickly they [[escape|escaped]].
+"""
+more = """
+With z raised to the power {degree}, the set repeats itself {arms} times
+around its center, like slices of a pie, where the ordinary
+[[Mandelbrot set]] has one main body. Its points are keys to Julia sets in
+the same way: press {key:JuliaToggle} with the pointer on a point.
+"""
+math = """
+For z ↦ zᵈ + c the only [[critical point]] is 0, so the same dichotomy
+holds as for d = 2: K_c is connected when the orbit of 0 is bounded and a
+Cantor set when it escapes. The set is symmetric under turns by 2π/(d − 1).
+"""
+links = [{ title = "Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Mandelbrot_set" }]
+
+[[explain]]
+id = "julia-intro"
+priority = 100
+when = { form = "julia", degree = "any", formula = "any", c = "any", partner = "any" }
+plain = """
+This is a [[Julia set]]: the shape the rule {formula} makes for one fixed
+number, c = {c}. Every pixel is a different starting point. Colored points
+[[escape]]; points in the inside color never do.
+"""
+more = """
+Every c gives a different Julia set, and the [[Mandelbrot set]] is the map
+of them all: where c sits on that map says what this shape looks like.
+Drag the ring on the map below to move c, or press {key:JuliaToggle} to
+go back to the {partner} picture.
+"""
+math = """
+The filled Julia set K_c = {{ z : the orbit of z under {formula} stays
+bounded }}, and the Julia set J_c is its boundary. On J_c the dynamics is
+[[chaos|chaotic]]; everywhere else, nearby orbits behave alike (the Fatou
+set).
+"""
+links = [
+  { title = "Julia set, Wikipedia", url = "https://en.wikipedia.org/wiki/Julia_set" },
+  { title = "Julia set, Wolfram MathWorld", url = "https://mathworld.wolfram.com/JuliaSet.html" },
+]
+
+[[explain]]
+id = "mandelbrot-form-other"
+priority = 100
+when = { form = "mandelbrot", degree = "none", start_offset = "none", partner = "any" }
+plain = """
+This is the {type_title} type. Like the Mandelbrot set it is a
+[[parameter plane]]: every pixel is a different number c, run through the
+type's own rule from the same starting point. Put the pointer on a point
+and press {key:JuliaToggle} to see its {partner} picture.
+"""
+more = """
+The rule here is not z² + c, so the things this panel can work out for
+the Mandelbrot set (which bulb a point is in, how long its loop is) are
+not computed: the mathematics behind them does not carry over.
+"""
+
+[[explain]]
+id = "mandelbrot-form-alone"
+priority = 100
+when = { form = "mandelbrot", degree = "none", start_offset = "none", partner = "none" }
+plain = """
+This is the {type_title} type. Like the Mandelbrot set it is a
+[[parameter plane]]: every pixel is a different number c, run through the
+type's own rule from the same starting point.
+"""
+
+[[explain]]
+id = "start-offset"
+priority = 100
+when = { form = "mandelbrot", start_offset = "any" }
+plain = """
+This is the {type_title} type with a start offset of {start_offset}:
+every pixel is still a different number c, but every orbit starts from a
+point moved by the offset, so the picture is a distorted relative of the
+usual one. Set the start offset back to 0 in the Inspector's Parameters
+tab to see the usual picture.
+"""
+more = """
+What this panel can work out for the Mandelbrot set (which bulb a point
+is in, how long its loop is) depends on starting at the
+[[critical point]], so it is not computed while the offset is set.
+"""
+
+[[explain]]
+id = "julia-form-other"
+priority = 100
+when = { form = "julia", degree = "none", c = "any", partner = "any" }
+plain = """
+This is a Julia-type picture of the {type_title} type, for the constant
+c = {c}. Every pixel is a different starting point run through the type's
+rule with this one c. Press {key:JuliaToggle} to see the {partner}
+picture, where every pixel is a different c.
+"""
+more = """
+The rule here is not z² + c, so this panel does not say whether this
+shape is in one piece or dust: the theorem that decides that for z² + c
+does not carry over.
+"""
+
+[[explain]]
+id = "other-intro"
+priority = 100
+when = { form = "other" }
+plain = """
+This is the {type_title} type, one of Fractal Forge's built-in
+escape-time fractals. Every pixel is a number that is run through the
+type's rule over and over, and colored by how quickly it
+[[escape|escaped]].
+"""
+
+[[explain]]
+id = "formula-intro"
+priority = 100
+when = { form = "formula" }
+plain = """
+This picture comes from a formula, {type_title}. Every pixel runs the
+formula's loop over and over, and the colors show how many steps passed
+before the formula's own test said to stop (its [[bailout]]).
+"""
+more = """
+Formulas are written in Fractint's .frm language: a first part that sets
+up the variables, a loop that is repeated, and a test that ends it. Fractal
+Forge turns each formula into a program for the GPU.
+"""
+
+[[explain]]
+id = "newton-basins"
+priority = 100
+when = { type = "newtbasin", newton_degree = "any", newton_equation = "any" }
+plain = """
+This picture runs [[Newton's method]] on {newton_equation}, an
+equation with {newton_degree} [[root|roots]]. Every pixel is a first guess,
+and the method leads almost every guess to one of the roots; the colors
+show how many steps that took. Each root has its own region of guesses
+that lead to it, and where the regions meet, a tiny change in the guess
+sends it to a different root. Those borders are [[fractal]].
+"""
+more = """
+Arthur Cayley asked in 1879 which root each starting point leads to. With
+two roots the answer is simple: the half of the plane nearer each root.
+With three or more the regions interleave without end: every point on a
+border touches all of them.
+"""
+math = """
+The Newton map N(z) = z − (zⁿ − 1)/(n zⁿ⁻¹) has a superattracting fixed
+point at each root. The boundary of every root's [[basin of attraction]]
+is the whole Julia set of N, which is why every border point touches
+every basin.
+"""
+links = [
+  { title = "Newton fractal, Wikipedia", url = "https://en.wikipedia.org/wiki/Newton_fractal" },
+  { title = "Newton's method, Wikipedia", url = "https://en.wikipedia.org/wiki/Newton's_method" },
+]
+
+[[explain]]
+id = "newton-steps"
+priority = 100
+when = { type = "newton", newton_degree = "any", newton_equation = "any" }
+plain = """
+This picture runs [[Newton's method]] on {newton_equation}, an
+equation with {newton_degree} [[root|roots]]. Every pixel is a first guess,
+colored by how many steps the method took to get close to a root. Near
+the borders between roots a guess can bounce around for a long time, so
+the borders stand out, and they are [[fractal]].
+"""
+more = """
+Each root has its own region of first guesses that lead to it, its
+[[basin of attraction]]. With three or more roots the regions interleave
+without end: every point on a border touches all of them.
+"""
+links = [{ title = "Newton fractal, Wikipedia", url = "https://en.wikipedia.org/wiki/Newton_fractal" }]
+
+[[explain]]
+id = "newton-complex"
+priority = 100
+when = { type = ["complexnewton", "complexbasin"] }
+plain = """
+This is {type_title}: [[Newton's method]] for an equation where even the
+power is a complex number, set by the parameters. Every pixel is a first
+guess, colored by how many steps the method took to settle.
+"""
+links = [{ title = "Newton fractal, Wikipedia", url = "https://en.wikipedia.org/wiki/Newton_fractal" }]
+
+[[explain]]
+id = "lsystem-intro"
+priority = 100
+when = { drawn_kind = "lsystem", drawn_name = "any" }
+plain = """
+This is an [[L-system]], {drawn_name}: a few rewriting rules applied over
+and over to a string of symbols, then drawn by a turtle that walks, turns
+and branches as the symbols tell it. The order in the Parameters tab is
+how many times the rules were applied.
+"""
+more = """
+Each extra order rewrites the string again, so the drawing gains a whole
+new level of detail, and the string usually grows several times longer
+each time.
+"""
+links = [{ title = "L-system, Wikipedia", url = "https://en.wikipedia.org/wiki/L-system" }]
+
+[[explain]]
+id = "ifs-intro"
+priority = 100
+when = { drawn_kind = "ifs", drawn_name = "any", ifs_maps = "any", ifs_contracting = true }
+plain = """
+This is an [[iterated function system]], {drawn_name}, made of {ifs_maps}
+maps. Each map shrinks the whole picture and moves it into place, and the
+picture is exactly the {ifs_maps} smaller copies of itself put together.
+Fractal Forge draws it with the [[chaos game]]: millions of random jumps,
+brighter where the jumps land more often.
+"""
+more = """
+Michael Barnsley's fern, from his 1988 book Fractals Everywhere, is drawn
+from just four maps. The collage theorem says why so few maps can draw
+such a shape: if the shrunken copies of a shape cover it closely, the
+picture the maps make is close to that shape.
+"""
+math = """
+The attractor is the unique non-empty compact set A with
+A = f₁(A) ∪ … ∪ fₙ(A) (Hutchinson, 1981). The chaos game's points approach
+A whatever the starting point, and their density follows the maps'
+probabilities.
+"""
+links = [
+  { title = "Iterated function system, Wikipedia", url = "https://en.wikipedia.org/wiki/Iterated_function_system" },
+  { title = "Barnsley fern, Wikipedia", url = "https://en.wikipedia.org/wiki/Barnsley_fern" },
+]
+
+[[explain]]
+id = "ifs-intro-loose"
+priority = 100
+when = { drawn_kind = "ifs", drawn_name = "any", ifs_maps = "any", ifs_contracting = false }
+plain = """
+This is an [[iterated function system]], {drawn_name}, made of {ifs_maps}
+maps, drawn with the [[chaos game]]: millions of random jumps, brighter
+where the jumps land more often. Not every map here shrinks distances, so
+the usual promise that the picture is made of smaller copies of itself
+does not hold for it; what you see is where the jumps happen to land.
+"""
+links = [{ title = "Iterated function system, Wikipedia", url = "https://en.wikipedia.org/wiki/Iterated_function_system" }]
+
+[[explain]]
+id = "attractor-intro"
+priority = 100
+when = { drawn_kind = "attractor", drawn_name = "any" }
+plain = """
+This is {drawn_name}. A single point is moved again and again by a fixed
+rule, and every place it visits is marked: brighter areas are visited
+more often. For many of these rules the point never repeats yet never
+leaves the shape, a [[strange attractor]].
+"""
+links = [
+  { title = "Attractor, Wikipedia", url = "https://en.wikipedia.org/wiki/Attractor" },
+  { title = "Lorenz system, Wikipedia", url = "https://en.wikipedia.org/wiki/Lorenz_system" },
+]
+
+[[explain]]
+id = "orbits-intro"
+priority = 100
+when = { drawn_kind = "orbits", drawn_name = "any" }
+plain = """
+This is {drawn_name}: many starting points are each moved again and again
+by a fixed rule, and every place they visit is marked, so the picture
+shows the paths their [[orbit|orbits]] follow, drawn on top of each other.
+"""
+links = [{ title = "Orbit (dynamics), Wikipedia", url = "https://en.wikipedia.org/wiki/Orbit_(dynamics)" }]
+
+# ---- Where c is (Julia sets) -----------------------------------------------
+
+[[explain]]
+id = "julia-c-cardioid"
+priority = 90
+when = { form = "julia", degree = 2, c_where = "inside", c_component = "cardioid" }
+plain = """
+c is inside the main [[cardioid]] of the Mandelbrot set. There, every
+starting point inside the shape is pulled towards one single point, so
+this Julia set is one solid piece: a wrinkled disk, more wrinkled the
+closer c is to the cardioid's edge.
+"""
+more = """
+The edge of the shape is a closed loop with no branches. At c = 0 it is
+exactly the circle of radius 1; as c moves out towards the edge of the
+cardioid, the loop crinkles more and more.
+"""
+math = """
+z² + c has an attracting fixed point α with multiplier λ = 2α, |λ| < 1,
+and c = λ/2 − λ²/4. J_c is a quasicircle and K_c a closed topological disk.
+"""
+links = [{ title = "Complex quadratic polynomial, Wikipedia", url = "https://en.wikipedia.org/wiki/Complex_quadratic_map" }]
+
+[[explain]]
+id = "julia-c-bulb"
+priority = 90
+when = { form = "julia", degree = 2, c_where = "inside", c_component = "bulb", c_bulb = "any", c_period = "any" }
+plain = """
+c is in the {c_bulb} [[bulb]] of the Mandelbrot set. Starting points
+inside the shape are drawn into a loop of {c_period} points that turns
+{c_bulb} of the way around at each step. So the shape is in one piece,
+made of blobs that meet {c_period} at a time at every pinch point.
+"""
+more = """
+Two Julia sets from these bulbs have names: c = −1, the center of the 1/2
+bulb, gives the basilica, and the center of the 1/3 bulb gives the Douady
+rabbit, named after the mathematician Adrien Douady.
+"""
+math = """
+The critical orbit is attracted to a cycle of [[period]] q = {c_period}
+whose rotation number about the repelling fixed point α is p/q =
+{c_bulb}. The q immediate basins of the cycle all touch at α, and their
+preimages touch at the preimages of α: hence the {c_period}-fold
+junctions.
+"""
+links = [
+  { title = "Douady rabbit, Wikipedia", url = "https://en.wikipedia.org/wiki/Douady_rabbit" },
+  { title = "Internal angles of the bulbs, Yale Fractal Geometry", url = "https://gauss.math.yale.edu/fractals/MandelSet/MandelCombinatorics/IntAng/IntAng.html" },
+]
+
+[[explain]]
+id = "julia-c-component"
+priority = 90
+when = { form = "julia", degree = 2, c_where = "inside", c_component = "component", c_period = "any" }
+plain = """
+c is inside a part of the Mandelbrot set where the orbit of 0 settles
+into a loop of {c_period} points: the body of a [[minibrot]], or a bulb
+that grows off something other than the main cardioid. So this Julia set is in one piece, and its blobs take
+turns: the rule moves each blob onto the next around a loop of
+{c_period}.
+"""
+more = """
+Zoom into the Mandelbrot set at c and you will find the small copy of the
+set, or the bulb, that c belongs to. Every point of it gives a Julia set
+with the same loop length.
+"""
+math = """
+The critical orbit converges to an attracting cycle of period
+{c_period}, so c lies in a hyperbolic component of that period. The
+component's [[multiplier]] map is a conformal isomorphism onto the unit
+disk.
+"""
+links = [{ title = "Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Mandelbrot_set" }]
+
+[[explain]]
+id = "julia-c-inside-higher"
+priority = 90
+when = { form = "julia", degree = { min = 3 }, c_where = "inside", c_period = "any", set_name = "any" }
+plain = """
+c is inside {set_name}: the orbit of 0 settles into a loop of {c_period}
+points. So this Julia set is in one piece.
+"""
+
+[[explain]]
+id = "julia-c-outside"
+priority = 90
+when = { form = "julia", c_where = "outside", c_escape = "any", max_iter = "any", set_name = "any" }
+plain = """
+c is outside {set_name}: the orbit of 0 [[escape|escaped]] after
+{c_escape} steps. When that happens a Julia set cannot hold together: it
+breaks into [[Cantor dust]], infinitely many specks with no two touching,
+however solid it may look from a distance.
+"""
+more = """
+The farther c is from the set, the thinner the dust. Just outside it, the
+dust still traces the shapes of the nearby Julia sets like a ghost, which
+is why points just past the edge make some of the most delicate pictures.
+"""
+math = """
+When the critical orbit escapes, K_c = J_c is a Cantor set (Fatou,
+Julia). It has no interior, so pixels painted in the inside color here are
+points that did not escape within {max_iter} steps, not points that never
+will.
+"""
+links = [{ title = "Cantor set, Wikipedia", url = "https://en.wikipedia.org/wiki/Cantor_set" }]
+
+[[explain]]
+id = "julia-c-near"
+priority = 85
+certainty = "likely"
+when = { form = "julia", c_where = "outside", c_distance = { max = 0.01 }, set_name = "any" }
+plain = """
+c is very close to {set_name}, only about {c_distance} away. The
+dust still looks almost joined up: zoom in, and the threads turn out to be
+broken.
+"""
+links = [{ title = "Plotting algorithms for the Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Plotting_algorithms_for_the_Mandelbrot_set" }]
+
+[[explain]]
+id = "julia-c-misiurewicz"
+priority = 90
+when = { form = "julia", degree = 2, c_misiurewicz = true }
+plain = """
+c is a [[Misiurewicz point]]: a point on the very edge of the Mandelbrot
+set where the orbit of 0 lands, after a few steps, on a loop that pushes
+everything else away. Julia sets for such c are [[dendrite|dendrites]]:
+one piece, all branches and no inside.
+"""
+more = """
+The best-known is c = i, whose orbit goes 0, i, −1 + i, −i, and then hops
+between −1 + i and −i forever. Zoom into the Mandelbrot set at c and you
+find branches like these: there, the two sets look more and more alike.
+"""
+math = """
+The critical point is strictly preperiodic and lands on a repelling cycle.
+Then K_c has no interior and J_c = K_c is a dendrite, and M near c is
+asymptotically similar to J_c near c (Tan Lei, 1990).
+"""
+links = [{ title = "Misiurewicz point, Wikipedia", url = "https://en.wikipedia.org/wiki/Misiurewicz_point" }]
+
+[[explain]]
+id = "julia-c-misiurewicz-higher"
+priority = 90
+when = { form = "julia", degree = { min = 3 }, c_misiurewicz = true, set_name = "any" }
+plain = """
+c is a [[Misiurewicz point]]: a point on the very edge of {set_name}
+where the orbit of 0 lands, after a few steps, on a loop that pushes
+everything else away. Julia sets for such c are [[dendrite|dendrites]]:
+one piece, all branches and no inside.
+"""
+links = [{ title = "Misiurewicz point, Wikipedia", url = "https://en.wikipedia.org/wiki/Misiurewicz_point" }]
+
+[[explain]]
+id = "julia-c-misiurewicz-likely"
+priority = 90
+certainty = "likely"
+when = { form = "julia", c_misiurewicz = true, set_name = "any" }
+plain = """
+c appears to be a [[Misiurewicz point]] on the edge of {set_name}: the
+orbit of 0 seems to land on a loop that pushes everything else
+away, though rounding in the arithmetic cannot make that certain. If so,
+this Julia set is a [[dendrite]]: all branches and no inside.
+"""
+
+[[explain]]
+id = "julia-c-edge-likely"
+priority = 90
+certainty = "likely"
+when = { form = "julia", c_where = "edge", c_period = "any", set_name = "any" }
+plain = """
+c appears to lie right on the edge of one of the parts of {set_name},
+where a loop of {c_period} points neither pulls nor pushes. Julia sets
+there are on the point of changing shape: blobs are about to pinch off or
+sprout new arms.
+"""
+
+[[explain]]
+id = "julia-c-inside-likely"
+priority = 90
+certainty = "likely"
+when = { form = "julia", c_where = "inside", set_name = "any" }
+plain = """
+c appears to be inside {set_name}, or extremely close to its edge: the orbit of 0 stayed bounded for tens of thousands of steps without
+settling into a loop short enough to measure. So this Julia set is
+probably in one piece, and very intricate, as Julia sets near the edge of
+the set are.
+"""
+
+# ---- The middle of the screen (Mandelbrot sets) ----------------------------
+
+[[explain]]
+id = "centre-cardioid"
+priority = 80
+when = { form = "mandelbrot", degree = 2, center_where = "inside", center_component = "cardioid" }
+plain = """
+The middle of the screen is inside the main [[cardioid]], where the orbit
+of 0 settles on a single point. Its Julia set ({key:JuliaToggle}) is one
+solid, wrinkled disk.
+"""
+
+[[explain]]
+id = "centre-bulb"
+priority = 80
+when = { form = "mandelbrot", degree = 2, center_where = "inside", center_component = "bulb", center_bulb = "any", center_period = "any" }
+plain = """
+The middle of the screen is in the {center_bulb} [[bulb]]: the orbit of 0
+settles there into a loop of {center_period} points that turns
+{center_bulb} of the way around at each step. Julia sets from this bulb
+({key:JuliaToggle}) have {center_period} blobs meeting at every pinch.
+"""
+
+[[explain]]
+id = "centre-component"
+priority = 80
+when = { form = "mandelbrot", degree = 2, center_where = "inside", center_component = "component", center_period = "any" }
+plain = """
+The middle of the screen is inside a part of the set where the orbit of 0
+settles into a loop of {center_period} points. If that part looks like a
+small copy of the whole set, it is a [[minibrot]] of [[period]]
+{center_period}.
+"""
+
+[[explain]]
+id = "centre-outside"
+priority = 80
+when = { form = "mandelbrot", center_where = "outside", center_escape = "any" }
+plain = """
+The middle of the screen is outside the set: the orbit there
+[[escape|escaped]] after {center_escape} steps. Its Julia set
+({key:JuliaToggle}) is [[Cantor dust|dust]].
+"""
+
+[[explain]]
+id = "centre-edge"
+priority = 80
+when = { form = "mandelbrot", center_where = "edge" }
+plain = """
+The middle of the screen is exactly on the edge of the set, at a
+[[Misiurewicz point]]: the orbit of 0 lands on a loop that pushes
+everything else away. Its Julia set ({key:JuliaToggle}) is a [[dendrite]].
+"""
+
+[[explain]]
+id = "centre-edge-likely"
+priority = 80
+certainty = "likely"
+when = { form = "mandelbrot", center_where = "edge" }
+plain = """
+The middle of the screen appears to be right on the edge of the set,
+where orbits neither settle nor escape. Its Julia set ({key:JuliaToggle})
+is likely to be in one piece, on the point of changing shape.
+"""
+
+[[explain]]
+id = "centre-inside-likely"
+priority = 80
+certainty = "likely"
+when = { form = "mandelbrot", center_where = "inside" }
+plain = """
+The middle of the screen appears to be in the set: the orbit of 0 stayed
+bounded for tens of thousands of steps without settling into a loop short
+enough to measure.
+"""
+
+# ---- Depth -----------------------------------------------------------------
+
+[[explain]]
+id = "scale"
+priority = 60
+when = { scale = "any" }
+plain = """
+You are zoomed in to {mag}. {scale}
+"""
+more = """
+Fractals keep their detail at every scale ([[self-similarity]]): there is
+no depth at which the picture turns smooth.
+"""
+
+[[explain]]
+id = "deep"
+priority = 55
+when = { deep = true, degree = "any" }
+plain = """
+At this depth, ordinary 64-bit numbers cannot tell neighboring pixels
+apart. Fractal Forge's answer is [[perturbation]]: it follows one
+reference orbit with all the digits it needs, and each pixel as a tiny
+difference from it. The arithmetic in use now: {precision}.
+"""
+links = [{ title = "Plotting algorithms for the Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Plotting_algorithms_for_the_Mandelbrot_set" }]
+
+# ---- Color -----------------------------------------------------------------
+
+[[explain]]
+id = "coloring"
+priority = 40
+when = { form = ["mandelbrot", "julia", "other", "formula"], coloring = "any", inside = "any", max_iter = "any" }
+plain = """
+Here {coloring}. Points that never escaped within {max_iter} steps are
+{inside}.
+"""
+more = """
+Coloring is a separate step after the fractal is computed, so changing
+the [[palette]] or cycling it ({key:CyclePlay}) is instant.
+"""

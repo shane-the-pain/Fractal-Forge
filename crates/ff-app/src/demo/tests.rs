@@ -104,7 +104,7 @@ impl World {
         self.doc.view.mag *= 3.0;
         self.doc.sync_precise_center();
         self.history.commit(&self.doc);
-        self.dock = default_dock();
+        self.dock = default_dock(true);
         self.tab = InspectorTab::Coloring;
         self.settings.light_theme = false;
         self.settings.history_limit = 33;
