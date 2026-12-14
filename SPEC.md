@@ -321,6 +321,8 @@ flowchart LR
 
 **M7 Demos (v1.2, proposed 2026-12-13).** A guided Tour (interactive tutorial) and a hands-free Showcase, both run by one demo player from `.ffdemo` files. Full spec and acceptance criteria: [`docs/specs/demos.md`](docs/specs/demos.md). Built as four pull requests: M7a player and format, M7b Tour, M7c Showcase (with Notes panel and attract mode), M7d demo recording.
 
+**M8 Smooth navigation (v1.3, proposed 2026-12-14).** Pans shift the image already on screen and render only the exposed strips, zooms show the old image scaled until the new one arrives, a margin around the canvas is rendered ahead of a drag, and deep pans keep their reference orbit. Full spec and acceptance criteria: [`docs/specs/smooth-navigation.md`](docs/specs/smooth-navigation.md). Built as two pull requests: M8a shift, placeholder and overscan; M8b deep panning.
+
 **M9 Learn (v1.4, proposed 2026-12-14).** An Explain panel that describes the current view from computed facts, a point probe with an orbit stepper, a Field guide page for every fractal type, and hands-on lessons run by the demo player. Full spec and acceptance criteria: [`docs/specs/learn.md`](docs/specs/learn.md). Built as four pull requests: M9a Explain panel and facts engine, M9b probe, M9c Field guide, M9d lessons.
 
 ## Testing
