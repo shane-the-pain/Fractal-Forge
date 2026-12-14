@@ -583,6 +583,24 @@ enum F32Step {
     Finished,
 }
 
+impl Drop for CanvasRenderer {
+    /// Frees the canvas's textures in egui's renderer, which would otherwise
+    /// keep them, and their GPU memory, for as long as it lives (the app has
+    /// one canvas, but benchmarks and tests make many on one renderer).
+    fn drop(&mut self) {
+        let mut renderer = self.render_state.renderer.write();
+        for id in [self.full.texture.take(), self.small.texture.take()]
+            .into_iter()
+            .flatten()
+        {
+            renderer.free_texture(&id);
+        }
+        if let Some((_, id, _)) = self.stand.texture.take() {
+            renderer.free_texture(&id);
+        }
+    }
+}
+
 impl CanvasRenderer {
     /// Creates the passes on eframe's device.
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
