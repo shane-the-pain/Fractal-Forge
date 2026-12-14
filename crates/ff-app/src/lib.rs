@@ -16,6 +16,7 @@ pub mod document;
 pub mod evolve;
 pub mod export;
 pub mod history;
+pub mod learn;
 pub mod library;
 pub mod movie;
 pub mod navigate;

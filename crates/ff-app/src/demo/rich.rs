@@ -132,6 +132,11 @@ pub struct Style {
     pub chip_color: Color32,
     /// Behind code.
     pub code_fill: Color32,
+    /// Glossary terms (underlined; hover for a definition).
+    pub term: Color32,
+    /// A click on a glossary term opens the glossary (where the app can
+    /// show it: not over a Showcase).
+    pub term_click: bool,
 }
 
 impl Style {
@@ -145,6 +150,8 @@ impl Style {
             chip_fill: v.widgets.inactive.bg_fill,
             chip_color: v.strong_text_color(),
             code_fill: v.code.bg_color,
+            term: v.hyperlink_color,
+            term_click: true,
         }
     }
 
@@ -158,6 +165,8 @@ impl Style {
             chip_fill: a(Color32::from_white_alpha(46)),
             chip_color: a(Color32::WHITE),
             code_fill: a(Color32::from_white_alpha(30)),
+            term: a(Color32::WHITE),
+            term_click: false,
         }
     }
 }
@@ -169,6 +178,9 @@ pub struct Block {
     pub bullet: bool,
     /// Its text.
     pub job: LayoutJob,
+    /// Glossary terms in it: the characters they cover (counted in
+    /// characters, as egui's cursors are) and the term.
+    pub terms: Vec<(std::ops::Range<usize>, String)>,
 }
 
 /// Width of a bullet and its gap.
@@ -196,6 +208,7 @@ pub fn blocks(
     let mut current = Block {
         bullet: false,
         job: new_job(false),
+        terms: Vec::new(),
     };
     let flush = |current: &mut Block, bullet: bool, out: &mut Vec<Block>| {
         let done = std::mem::replace(
@@ -203,6 +216,7 @@ pub fn blocks(
             Block {
                 bullet,
                 job: new_job(bullet),
+                terms: Vec::new(),
             },
         );
         if !done.job.text.trim().is_empty() {
@@ -212,6 +226,17 @@ pub fn blocks(
     for piece in pieces {
         let job = &mut current.job;
         match piece {
+            Piece::Term { term, text } => {
+                let f = TextFormat {
+                    color: style.term,
+                    underline: egui::Stroke::new(1.0, style.term.gamma_multiply(0.55)),
+                    ..body.clone()
+                };
+                let start = job.text.chars().count();
+                job.append(text, 0.0, f);
+                let end = job.text.chars().count();
+                current.terms.push((start..end, term.clone()));
+            }
             Piece::Text {
                 text,
                 bold,
@@ -272,14 +297,17 @@ pub fn blocks(
 }
 
 /// Shows demo text in `ui`; text that does not parse shows as written.
-pub fn show(ui: &mut egui::Ui, text: &str, values: &LiveValues, style: &Style) {
+/// Glossary terms show their short definition on hover; the term clicked,
+/// if any, is returned (the caller opens the glossary at it).
+pub fn show(ui: &mut egui::Ui, text: &str, values: &LiveValues, style: &Style) -> Option<String> {
     let Ok(pieces) = parse_text(text) else {
         ui.label(text);
-        return;
+        return None;
     };
     let wrap = ui.available_width();
     let all = blocks(ui.ctx(), &pieces, values, style, wrap);
     let n = all.len();
+    let mut clicked = None;
     for (i, block) in all.into_iter().enumerate() {
         if block.bullet {
             ui.horizontal_top(|ui| {
@@ -288,15 +316,86 @@ pub fn show(ui: &mut egui::Ui, text: &str, values: &LiveValues, style: &Style) {
                     [BULLET_INDENT, style.size],
                     egui::Label::new(egui::RichText::new("•").color(style.color)),
                 );
-                ui.add(egui::Label::new(block.job).wrap());
+                if let Some(t) = block_ui(ui, block, style.term_click) {
+                    clicked = Some(t);
+                }
             });
-        } else {
-            ui.add(egui::Label::new(block.job).wrap());
+        } else if let Some(t) = block_ui(ui, block, style.term_click) {
+            clicked = Some(t);
         }
         if i + 1 < n {
             ui.add_space(style.size * 0.35);
         }
     }
+    clicked
+}
+
+/// One block: a plain label, or, with glossary terms in it, text that
+/// knows which term is under the pointer (and, if `click`, which was
+/// clicked).
+fn block_ui(ui: &mut egui::Ui, block: Block, click: bool) -> Option<String> {
+    if block.terms.is_empty() {
+        ui.add(egui::Label::new(block.job).wrap());
+        return None;
+    }
+    let mut job = block.job;
+    job.wrap.max_width = job.wrap.max_width.min(ui.available_width());
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let sense = if click {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(galley.size(), sense);
+    let hovered_term = response.hover_pos().and_then(|p| {
+        let index = galley.cursor_from_pos(p - rect.min).index.0;
+        // Past the end of a row the cursor sits after the last character.
+        let inside = galley.rect.translate(rect.min.to_vec2()).contains(p);
+        block
+            .terms
+            .iter()
+            .find(|(range, _)| inside && range.contains(&index))
+            .map(|(_, term)| term.clone())
+    });
+    // Each term is an anchor (`term:orbit`), for coach marks and tests.
+    for (range, term) in &block.terms {
+        let start = galley.pos_from_cursor(egui::text::CCursor::new(range.start));
+        let end = galley.pos_from_cursor(egui::text::CCursor::new(range.end));
+        let first_row = if (start.min.y - end.min.y).abs() < 0.5 {
+            egui::Rect::from_min_max(start.min, egui::pos2(end.min.x, start.max.y))
+        } else {
+            egui::Rect::from_min_max(start.min, egui::pos2(galley.rect.max.x, start.max.y))
+        };
+        super::anchors::record(
+            ui.ctx(),
+            format!("term:{}", term.to_lowercase()),
+            first_row.translate(rect.min.to_vec2()),
+        );
+    }
+    ui.painter()
+        .galley(rect.min, galley, ui.visuals().text_color());
+    let term = hovered_term?;
+    if click {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let entry = ff_formats::learn::glossary().find(&term);
+    if let Some(entry) = entry {
+        let short = entry.short.clone();
+        let name = entry.name.clone();
+        response.clone().on_hover_ui_at_pointer(|ui| {
+            ui.set_max_width(320.0);
+            ui.label(egui::RichText::new(name).strong());
+            let plain = match parse_text(&short) {
+                Ok(p) => ff_formats::demo::text_plain(&p),
+                Err(_) => short.clone(),
+            };
+            ui.label(plain);
+            if click {
+                ui.label(egui::RichText::new("Click for more").small().weak());
+            }
+        });
+    }
+    (click && response.clicked()).then_some(term)
 }
 
 /// Demo text as plain text, for tests.
@@ -309,6 +408,7 @@ pub fn plain(ctx: &egui::Context, text: &str, values: &LiveValues) -> String {
                 Piece::Text { text, .. } => text.clone(),
                 Piece::Key(name) => chip_text(ctx, name),
                 Piece::Live(live) => live_text(*live, values),
+                Piece::Term { text, .. } => text.clone(),
                 Piece::Paragraph => "\n\n".into(),
                 Piece::Bullet => "\n• ".into(),
             })

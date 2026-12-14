@@ -2,6 +2,7 @@
 
 //! The floating Julia preview: the Julia set for the point under the cursor,
 //! for Mandelbrot-family types, rendered at 256×256 whenever the point moves.
+//! The same small renderer draws the Explain panel's "Where c lives" map.
 
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
@@ -21,6 +22,7 @@ const PREVIEW_MAX_ITER: u32 = 1000;
 /// GPU state of the preview.
 pub struct JuliaPreview {
     render_state: egui_wgpu::RenderState,
+    size: u32,
     iterate: FormulaPass,
     color: ColorPass,
     palette: Palette,
@@ -52,14 +54,20 @@ pub fn julia_doc(doc: &Document, point: Complex) -> Option<Document> {
 impl JuliaPreview {
     /// Creates the preview's passes and texture.
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
+        Self::with_size(render_state, PREVIEW_SIZE)
+    }
+
+    /// A square renderer of `size` pixels.
+    pub fn with_size(render_state: &egui_wgpu::RenderState, size: u32) -> Self {
         let device = &render_state.device;
-        let target = RenderTarget::new(device, PREVIEW_SIZE, PREVIEW_SIZE);
+        let target = RenderTarget::new(device, size, size);
         let texture = render_state.renderer.write().register_native_texture(
             device,
             target.output_view(),
             wgpu::FilterMode::Linear,
         );
         Self {
+            size,
             iterate: FormulaPass::new(device),
             color: ColorPass::new(device, &render_state.queue, &Palette::default()),
             palette: Palette::default(),
@@ -73,7 +81,7 @@ impl JuliaPreview {
     /// Renders the Julia set of `julia` (see [`julia_doc`]) if it changed,
     /// and returns the texture.
     pub fn update(&mut self, julia: &Document) -> egui::TextureId {
-        let size = [PREVIEW_SIZE, PREVIEW_SIZE];
+        let size = [self.size, self.size];
         let params = julia.formula_params(size);
         let key = (params.program.clone(), julia.colors);
         let device = &self.render_state.device;
@@ -119,6 +127,11 @@ impl JuliaPreview {
         queue.submit([encoder.finish()]);
         self.last = Some(key);
         self.texture
+    }
+
+    /// Its size in pixels (it is square).
+    pub fn size(&self) -> u32 {
+        self.size
     }
 }
 

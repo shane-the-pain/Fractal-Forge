@@ -1,0 +1,582 @@
+# Fractal Forge glossary: the terms that learning and demo text link with
+# [[term]] or [[term|other words]]. Original text written for this project;
+# facts are checked against the sources in docs/learn-sources.md.
+#
+# Each entry: name, aliases (other ways text writes it), short (one
+# sentence, shown on hover), long (shown on click), links (outside
+# references, https only, each listed in docs/learn-sources.md).
+
+[[term]]
+name = "iteration"
+aliases = ["iterate", "iterating", "iterated", "iterations", "step", "steps"]
+short = "Doing the same step again and again, each time starting from the last result."
+long = """
+Most of the fractals here come from iteration: take a number, apply a rule
+to it, then apply the same rule to the answer, and so on. The rule can be as
+simple as "square it and add a constant", yet repeating it thousands of
+times sends numbers that start side by side to completely different fates.
+
+[[max iterations|Max iterations]] is how many steps Fractal Forge follows
+each point for before it decides the point will never escape.
+"""
+
+[[term]]
+name = "orbit"
+aliases = ["orbits"]
+short = "The trail of numbers a point visits as the rule is applied to it over and over."
+long = """
+Start at a number and apply the rule again and again: the numbers you
+visit, in order, are its orbit. An orbit can fly off towards infinity
+(it [[escape|escapes]]), settle into a loop (a [[cycle]]), or wander
+forever without repeating.
+
+A fractal picture is a map of these fates: each pixel is colored by what
+its orbit does.
+"""
+links = [{ title = "Orbit (dynamics), Wikipedia", url = "https://en.wikipedia.org/wiki/Orbit_(dynamics)" }]
+
+[[term]]
+name = "escape"
+aliases = ["escapes", "escaped", "escaping", "escape time"]
+short = "An orbit escapes once it is so far from 0 that it is certain to keep growing forever."
+long = """
+For z² + c, once an orbit is farther than 2 from 0 (and farther than c
+is), every later step takes it farther still, so the program can stop
+following it and say it escaped. The number of steps that took is the
+point's escape time. Coloring by escape time draws the familiar bands
+around the Mandelbrot set: each band is the points that escaped after the
+same number of steps.
+"""
+links = [{ title = "Plotting algorithms for the Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Plotting_algorithms_for_the_Mandelbrot_set" }]
+
+[[term]]
+name = "bailout"
+aliases = ["escape radius", "bailout value"]
+short = "How far from 0 an orbit must get before it counts as escaped."
+long = """
+For the Mandelbrot set a distance of 2 is enough. Fractint, and Fractal
+Forge's Parameters tab, write this as a bailout of 4, because the test
+compares the square of the distance. A larger bailout costs a few more
+steps per point and makes [[smooth coloring]] smoother.
+"""
+
+[[term]]
+name = "max iterations"
+aliases = ["maximum iterations", "max iteration"]
+short = "How many steps each point is followed before it counts as never escaping."
+long = """
+Points close to the edge of a set can take a very long time to
+[[escape]]. With too few iterations they are painted as inside by mistake,
+and the edge looks smoother and fatter than it really is. Deeper zooms
+need more; Fractal Forge raises the limit as you zoom in unless you turn
+that off in the Parameters tab.
+"""
+
+[[term]]
+name = "complex number"
+aliases = ["complex numbers"]
+short = "A number with two parts, written a + bi, where i is a number whose square is −1."
+long = """
+Complex numbers are pairs of ordinary numbers that can be added and
+multiplied, with one twist: i × i = −1. Each one is a point on a flat map,
+the [[complex plane]]: a across, b up.
+
+Multiplying two complex numbers multiplies their distances from 0 and
+adds their angles. That is why squaring a number makes it swing around 0
+as well as grow or shrink, and it is where the spirals in these pictures
+come from. Every pixel of an escape-time picture stands for one complex
+number.
+"""
+links = [{ title = "Complex number, Wikipedia", url = "https://en.wikipedia.org/wiki/Complex_number" }]
+
+[[term]]
+name = "complex plane"
+aliases = ["plane"]
+short = "A flat map of the complex numbers: the real part across, the imaginary part up."
+long = """
+The canvas is a window on the complex plane. The center and magnification
+in the Inspector's Location tab say which part of the plane you are
+looking at, and the status bar shows the number under the pointer.
+"""
+links = [{ title = "Complex number, Wikipedia", url = "https://en.wikipedia.org/wiki/Complex_number" }]
+
+[[term]]
+name = "Mandelbrot set"
+aliases = ["Mandelbrot sets"]
+short = "The numbers c for which the orbit of 0 under z² + c never escapes."
+long = """
+Pick a number c, start at z = 0, and repeat z → z² + c. If the
+[[orbit]] stays within distance 2 of 0 forever, c belongs to the
+Mandelbrot set (drawn in the inside color); if it [[escape|escapes]], c is
+outside, colored by how quickly it escaped.
+
+Every point of the plane is also the key to a [[Julia set]]: points
+inside the Mandelbrot set give Julia sets in one piece, points outside
+give dust. The set itself is [[connected]], as Adrien Douady and John
+Hubbard proved in 1982, and its edge holds endless detail, including
+small copies of the whole set ([[minibrot|minibrots]]).
+
+Robert Brooks and Peter Matelski first drew it in 1978; Benoit Mandelbrot's
+pictures of it from 1980 made it famous.
+"""
+links = [
+  { title = "Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Mandelbrot_set" },
+  { title = "Mandelbrot set, Wolfram MathWorld", url = "https://mathworld.wolfram.com/MandelbrotSet.html" },
+]
+
+[[term]]
+name = "Julia set"
+aliases = ["Julia sets", "filled Julia set", "filled Julia sets"]
+short = "For one fixed c, the edge between starting points whose orbits escape and those that never do."
+long = """
+Fix c and color every starting point z by what its [[orbit]] under
+z → z² + c does. The points that never escape form the filled Julia set;
+its edge is the Julia set, where the behavior is [[chaos|chaotic]].
+
+They are named after Gaston Julia, who studied them (as did Pierre Fatou)
+around 1918, long before a computer could draw one. Whether a Julia set is
+one piece or [[Cantor dust|dust]] depends only on what the orbit of 0
+does, which is why the [[Mandelbrot set]] works as a map of all of them.
+"""
+links = [
+  { title = "Julia set, Wikipedia", url = "https://en.wikipedia.org/wiki/Julia_set" },
+  { title = "Filled Julia set, Wikipedia", url = "https://en.wikipedia.org/wiki/Filled_Julia_set" },
+  { title = "Julia set, Wolfram MathWorld", url = "https://mathworld.wolfram.com/JuliaSet.html" },
+]
+
+[[term]]
+name = "Julia constant"
+aliases = ["c"]
+short = "The fixed number c that a Julia set is drawn for."
+long = """
+A Julia set picture keeps c the same for every pixel and lets the
+starting point vary. Changing c changes the whole shape. The Explain
+panel's map shows where c sits on the [[Mandelbrot set]]: drag the
+ring to move c and watch the Julia set change.
+"""
+
+[[term]]
+name = "parameter plane"
+aliases = ["parameter space"]
+short = "A picture where each pixel is a different value of the constant c. The Mandelbrot set lives here."
+long = """
+In the parameter plane every pixel runs the same rule with its own c,
+always from the same starting point (0, for z² + c). The picture is a
+catalog: each point stands for a whole [[Julia set]]. Compare the
+[[dynamical plane]].
+"""
+
+[[term]]
+name = "dynamical plane"
+short = "A picture where c stays fixed and each pixel is a different starting point. Julia sets live here."
+long = """
+In the dynamical plane one rule, with one c, is applied to every pixel's
+own starting point. It shows what that single rule does to every number.
+Compare the [[parameter plane]].
+"""
+links = [{ title = "Complex dynamics, Wikipedia", url = "https://en.wikipedia.org/wiki/Complex_dynamics" }]
+
+[[term]]
+name = "connected"
+aliases = ["connectedness", "one piece"]
+short = "In one piece: you can get from any part of it to any other without leaving it."
+long = """
+A connected Julia set is a single piece, however thin some of its
+threads are. For z² + c there is no middle ground: a theorem of Fatou and
+Julia says the Julia set is either connected or shattered into
+[[Cantor dust]], and the [[orbit]] of the [[critical point]] 0 decides
+which. If that orbit stays bounded, the Julia set is connected; if it
+escapes, it is dust.
+"""
+links = [{ title = "Connected space, Wikipedia", url = "https://en.wikipedia.org/wiki/Connected_space" }]
+
+[[term]]
+name = "Cantor dust"
+aliases = ["dust", "Cantor set", "Fatou dust"]
+short = "Infinitely many points with a gap between every two of them, like fine dust."
+long = """
+When c is outside the [[Mandelbrot set]], its [[Julia set]] falls apart
+into a Cantor set: uncountably many points, no two of them touching. On
+screen it looks like scattered islands that keep breaking up as you zoom
+in.
+
+It is named after Georg Cantor, who described the best-known example in
+1883: remove the middle third of a line, then the middle third of each
+piece left, and so on forever.
+"""
+links = [
+  { title = "Cantor set, Wikipedia", url = "https://en.wikipedia.org/wiki/Cantor_set" },
+  { title = "Totally disconnected space, Wikipedia", url = "https://en.wikipedia.org/wiki/Totally_disconnected_space" },
+]
+
+[[term]]
+name = "dendrite"
+aliases = ["dendrites"]
+short = "A Julia set that is all branches and no inside: a tree with no area."
+long = """
+When c lies on the edge of the [[Mandelbrot set]] at a
+[[Misiurewicz point]], such as c = i, the Julia set is still in one piece
+but has no inside at all: it is branches that split again and again, like
+lightning or a river delta.
+"""
+links = [{ title = "Dendrite fractal, Wolfram MathWorld", url = "https://mathworld.wolfram.com/DendriteFractal.html" }]
+
+[[term]]
+name = "Misiurewicz point"
+aliases = ["Misiurewicz points", "Misiurewicz"]
+short = "A point on the edge of the Mandelbrot set where the orbit of 0 lands exactly on a repelling loop."
+long = """
+For c = i the [[orbit]] of 0 goes 0, i, −1 + i, −i, −1 + i, −i, and so on:
+after two steps it is caught in a loop of two points, a loop that pushes
+nearby orbits away. Values of c like this are named after the
+mathematician Michał Misiurewicz. They lie on the boundary of the set,
+their Julia sets are [[dendrite|dendrites]], and zooming in on the
+Mandelbrot set at one of them shows a pattern that looks more and more
+like that point's own Julia set (a theorem of Tan Lei, 1990).
+"""
+links = [{ title = "Misiurewicz point, Wikipedia", url = "https://en.wikipedia.org/wiki/Misiurewicz_point" }]
+
+[[term]]
+name = "cardioid"
+aliases = ["main cardioid", "cardioids"]
+short = "The big heart-shaped body of the Mandelbrot set, where orbits settle on a single point."
+long = """
+Inside the main cardioid the [[orbit]] of 0 is pulled towards one fixed
+point (a [[cycle]] of [[period]] 1). Its edge is a curve with an exact
+formula, and every [[bulb]] attached to it touches it at a point given by
+a fraction p/q. Every [[minibrot]] has a cardioid of its own.
+"""
+links = [{ title = "Complex quadratic polynomial, Wikipedia", url = "https://en.wikipedia.org/wiki/Complex_quadratic_map" }]
+
+[[term]]
+name = "bulb"
+aliases = ["bulbs", "limb", "limbs"]
+short = "A round blob attached to the main cardioid (or to another bulb), where orbits settle into a loop of fixed length."
+long = """
+Each bulb on the main [[cardioid]] is named by a fraction p/q: inside it,
+the [[orbit]] of 0 settles into a loop of q points (a [[period]] of q)
+that turns p/q of the way around each step. The big disk on the left is
+the 1/2 bulb, with period 2; the largest bulbs at the top and bottom are
+the 1/3 and 2/3 bulbs, with period 3.
+
+The fractions come in a pattern: between two bulbs, the biggest bulb has
+the fraction you get by adding the tops and the bottoms. Between the 1/3
+and 1/2 bulbs is the 2/5 bulb. You can count q in a picture too: the
+largest antenna growing out of the bulb splits into q spokes at its first
+junction (three for the 1/3 bulb).
+"""
+links = [
+  { title = "Internal angles of the bulbs, Yale Fractal Geometry", url = "https://gauss.math.yale.edu/fractals/MandelSet/MandelCombinatorics/IntAng/IntAng.html" },
+  { title = "Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Mandelbrot_set" },
+]
+
+[[term]]
+name = "period"
+aliases = ["periods", "periodic", "cycle length"]
+short = "The length of the loop an orbit settles into."
+long = """
+If an [[orbit]] comes back to where it was after n steps and repeats from
+there, it has period n. All through one part of the Mandelbrot set the
+orbits of 0 settle into loops of the same period: 1 in the main
+[[cardioid]], 2 in the big disk to its left, 3 in the 1/3 [[bulb]], and
+so on. Every [[minibrot]] has a period too, often a large one.
+"""
+links = [{ title = "Complex quadratic polynomial, Wikipedia", url = "https://en.wikipedia.org/wiki/Complex_quadratic_map" }]
+
+[[term]]
+name = "cycle"
+aliases = ["cycles", "loop", "loops", "periodic cycle"]
+short = "A set of points that an orbit visits in turn, over and over."
+long = """
+An [[attracting]] cycle pulls nearby orbits into it; a repelling one
+pushes them away. Every part of the Mandelbrot set that anyone has found
+is one where 0 is pulled into an attracting cycle. Mathematicians
+believe that is true of every part, but nobody has proved it yet: it is
+one of the big open questions about the set.
+"""
+links = [{ title = "Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Mandelbrot_set" }]
+
+[[term]]
+name = "attracting"
+aliases = ["attract", "attracts", "attracted", "repelling"]
+short = "Pulling nearby points closer each time around: the opposite of repelling."
+long = """
+A [[cycle]] is attracting when its [[multiplier]] has a size below 1:
+each trip around the loop shrinks small distances by that factor, so
+orbits that come close get drawn in. A size above 1 makes it repelling.
+"""
+
+[[term]]
+name = "multiplier"
+aliases = ["multipliers"]
+short = "How much a cycle stretches or shrinks small distances each time an orbit goes once around it."
+long = """
+For a [[cycle]] z₁, z₂, …, zₙ of z² + c, the multiplier is the product
+2z₁ × 2z₂ × … × 2zₙ. Below 1 in size the cycle is [[attracting]], above 1
+it is repelling, and exactly 1 is the edge of a part of the
+[[Mandelbrot set]]. As c moves across one part of the set, the multiplier
+of its cycle covers the whole disk of size below 1 exactly once.
+"""
+links = [{ title = "Dynamics in One Complex Variable, John Milnor (arXiv)", url = "https://arxiv.org/abs/math/9201272" }]
+
+[[term]]
+name = "critical point"
+aliases = ["critical points"]
+short = "A point where the rule's derivative is zero; for z² + c it is 0."
+long = """
+Near a critical point the rule folds the plane over onto itself. For
+polynomials, what the critical points' orbits do controls everything
+else, which is why the [[Mandelbrot set]] only needs to follow the orbit
+of 0: it is the critical point of z² + c (and of z⁴ + c).
+"""
+links = [{ title = "Dynamics in One Complex Variable, John Milnor (arXiv)", url = "https://arxiv.org/abs/math/9201272" }]
+
+[[term]]
+name = "minibrot"
+aliases = ["minibrots", "baby Mandelbrot set", "baby Mandelbrot sets"]
+short = "A small copy of the Mandelbrot set, found near its own edge."
+long = """
+Zoom into the edge of the [[Mandelbrot set]] and you keep finding small,
+slightly distorted copies of the whole set, each with its own halo of
+patterns, at every depth you try. Each minibrot's [[cardioid]] has a
+[[period]]: the length of the loop its orbits settle into.
+"""
+links = [{ title = "Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Mandelbrot_set" }]
+
+[[term]]
+name = "self-similarity"
+aliases = ["self-similar"]
+short = "Looking like smaller copies of itself, exactly or nearly."
+long = """
+A fern made of smaller ferns, or a coastline that looks just as rugged at
+any scale, is self-similar. Some fractals, such as the Barnsley fern
+([[iterated function system|IFS]] fractals), are made of exact shrunken
+and slanted copies of themselves. The [[Mandelbrot set]] is not exactly
+self-similar, but it is full of near-copies ([[minibrot|minibrots]]).
+"""
+links = [{ title = "Self-similarity, Wikipedia", url = "https://en.wikipedia.org/wiki/Self-similarity" }]
+
+[[term]]
+name = "fractal"
+aliases = ["fractals"]
+short = "A shape with detail at every scale, too rough to measure with ordinary length or area."
+long = """
+Benoit Mandelbrot coined the word in 1975 from the Latin fractus,
+"broken". Fractals often have a [[fractal dimension]] that is not a
+whole number, and many are made by repeating one simple rule
+([[iteration]]).
+"""
+links = [{ title = "Fractal, Wikipedia", url = "https://en.wikipedia.org/wiki/Fractal" }]
+
+[[term]]
+name = "fractal dimension"
+aliases = ["dimension", "Hausdorff dimension"]
+short = "A number that measures how fast a shape's detail grows as you zoom in. For fractals it is often not a whole number."
+long = """
+A line has dimension 1 and a filled square has dimension 2. The edge of
+the Koch snowflake has dimension about 1.26: rougher than a line, but not
+enough to fill an area. In the 1990s Mitsuhiro Shishikura proved that the
+edge of the [[Mandelbrot set]] has dimension exactly 2, as rough as a
+curve in the plane can be.
+"""
+links = [{ title = "Fractal dimension, Wikipedia", url = "https://en.wikipedia.org/wiki/Fractal_dimension" }]
+
+[[term]]
+name = "magnification"
+aliases = ["zoom depth", "depth"]
+short = "How far you have zoomed in. 10⁶ means about a million times closer than the view of the whole set."
+long = """
+Fractal Forge, like Fractint, measures magnification so that the view of
+the whole Mandelbrot set is close to 1 (0.67), and shows it as a power of
+ten. Past
+about 10¹³, ordinary 64-bit numbers no longer have enough digits to tell
+neighboring pixels apart (see [[floating point]]).
+"""
+
+[[term]]
+name = "floating point"
+aliases = ["floating-point", "64-bit numbers", "double precision", "f32", "f64", "floatexp"]
+short = "How computers store numbers: a fixed count of significant digits, plus an exponent."
+long = """
+A 64-bit floating-point number keeps about 16 significant digits; the
+32-bit numbers graphics cards are fastest at keep about 7. When pixels are
+closer together than the last digit, neighboring pixels get the same
+number and the picture breaks into blocks.
+
+Fractal Forge iterates in 32-bit numbers on the GPU (f32) while they are
+enough, then switches to [[perturbation]], and at the deepest zooms stores
+the small numbers with a separate, larger exponent (floatexp), because
+even the exponent of a 32-bit number runs out near 10⁻³⁸.
+"""
+links = [
+  { title = "IEEE 754, Wikipedia", url = "https://en.wikipedia.org/wiki/IEEE_754" },
+  { title = "Arbitrary-precision arithmetic, Wikipedia", url = "https://en.wikipedia.org/wiki/Arbitrary-precision_arithmetic" },
+]
+
+[[term]]
+name = "perturbation"
+aliases = ["perturbation theory", "reference orbit"]
+short = "A deep-zoom method: follow one point's orbit with hundreds of digits, then each pixel as a tiny difference from it."
+long = """
+Deep views need hundreds of digits per number, far too slow for millions
+of pixels. Perturbation computes one reference [[orbit]] with all the
+digits it needs, on the CPU, then follows each pixel as a small offset
+from that reference, with fast ordinary numbers on the GPU. The method
+spread through fractal software from about 2013 and is what makes deep
+zooms take seconds rather than days.
+"""
+links = [{ title = "Plotting algorithms for the Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Plotting_algorithms_for_the_Mandelbrot_set" }]
+
+[[term]]
+name = "Newton's method"
+aliases = ["Newton", "Newton fractal", "Newton fractals", "Newton-Raphson"]
+short = "A way to solve equations: make a guess, then keep sliding down the tangent line to a better one."
+long = """
+Isaac Newton and Joseph Raphson worked it out in the late 1600s, and
+computers still use it to solve equations. Run on the
+[[complex number|complex numbers]], each starting guess is pulled to one
+of the equation's [[root|roots]]. Coloring every point by the root it
+reaches, or by how many steps that took, draws a Newton fractal. The
+borders between the roots' regions are [[fractal]], and every point of a
+border touches all of the regions at once.
+"""
+links = [
+  { title = "Newton's method, Wikipedia", url = "https://en.wikipedia.org/wiki/Newton's_method" },
+  { title = "Newton fractal, Wikipedia", url = "https://en.wikipedia.org/wiki/Newton_fractal" },
+]
+
+[[term]]
+name = "root"
+aliases = ["roots"]
+short = "A value where a function equals zero. z³ − 1 has three roots."
+long = """
+The roots of zⁿ − 1 are n points evenly spaced around a circle of radius 1
+in the [[complex plane]]. [[Newton's method]] leads almost every starting
+point to one of them. Newton pictures are often colored by which root each
+starting point reaches, or by how many steps it took to get there.
+"""
+
+[[term]]
+name = "basin of attraction"
+aliases = ["basin", "basins", "basins of attraction"]
+short = "All the starting points whose orbits end up at the same attracting point or cycle."
+long = """
+In a Newton picture, all the starting points that [[Newton's method]]
+leads to one root make up that root's basin. The edge of every basin is
+the same set (the picture's [[Julia set]]), which is why the basins
+interleave so intricately along the borders.
+"""
+links = [{ title = "Attractor, Wikipedia", url = "https://en.wikipedia.org/wiki/Attractor" }]
+
+[[term]]
+name = "iterated function system"
+aliases = ["IFS", "iterated function systems"]
+short = "A handful of shrinking maps. The shape they define is made of shrunken copies of itself, one per map."
+long = """
+Each map moves the plane: it shrinks, turns, slants or shifts it. The
+shape an IFS draws is the one set that is exactly the union of its own
+images under all the maps. John Hutchinson set out the mathematics in
+1981, and Michael Barnsley showed in the 1980s how a few maps can draw
+natural shapes such as ferns. Fractal Forge draws them with the
+[[chaos game]].
+"""
+links = [
+  { title = "Iterated function system, Wikipedia", url = "https://en.wikipedia.org/wiki/Iterated_function_system" },
+  { title = "Barnsley fern, Wikipedia", url = "https://en.wikipedia.org/wiki/Barnsley_fern" },
+]
+
+[[term]]
+name = "chaos game"
+short = "Drawing an IFS fractal by jumping: pick one of its maps at random, apply it to the point, plot, and repeat."
+long = """
+Start anywhere and apply one of the [[iterated function system|IFS]]'s
+maps, chosen at random, again and again. After a few jumps the point is
+always close to the fractal, and the trail of plotted points fills it
+in. How bright each spot gets shows how often the jumps land there.
+"""
+links = [{ title = "Iterated function system, Wikipedia", url = "https://en.wikipedia.org/wiki/Iterated_function_system" }]
+
+[[term]]
+name = "attractor"
+aliases = ["attractors"]
+short = "What a system settles onto over time: a point, a loop, or something far more complicated."
+long = """
+Many different starting points can end up moving on the same attractor.
+A pendulum with friction settles onto a point; a ticking clock onto a
+loop. A [[strange attractor]] is the complicated kind.
+"""
+links = [{ title = "Attractor, Wikipedia", url = "https://en.wikipedia.org/wiki/Attractor" }]
+
+[[term]]
+name = "strange attractor"
+aliases = ["strange attractors"]
+short = "An attractor with fractal structure, on which motion is chaotic."
+long = """
+Edward Lorenz found the most famous one in 1963 in a simplified model of
+air rising and falling. Every path ends up on its two-winged shape, yet
+two paths that start almost together soon move completely differently
+([[chaos]]). That sensitivity, later nicknamed the butterfly effect, is
+why weather cannot be forecast far ahead.
+"""
+links = [
+  { title = "Lorenz system, Wikipedia", url = "https://en.wikipedia.org/wiki/Lorenz_system" },
+  { title = "Hénon map, Wikipedia", url = "https://en.wikipedia.org/wiki/Henon_attractor" },
+]
+
+[[term]]
+name = "chaos"
+aliases = ["chaotic"]
+short = "Behavior that follows exact rules yet is unpredictable in practice, because tiny differences grow quickly."
+long = """
+In a chaotic system two starting points that differ in the tenth decimal
+place soon follow completely different paths. Nothing random is
+involved; the rule is exact. The edges of the Mandelbrot and Julia sets
+are where their rules behave chaotically.
+"""
+links = [{ title = "Chaos theory, Wikipedia", url = "https://en.wikipedia.org/wiki/Chaos_theory" }]
+
+[[term]]
+name = "L-system"
+aliases = ["L-systems", "Lindenmayer system"]
+short = "Rewriting rules that grow a string of symbols step by step; drawn by a turtle, they make plants and curves."
+long = """
+The biologist Aristid Lindenmayer introduced them in 1968 to describe how
+simple plants and algae grow. Each step replaces every symbol that has a
+rule (F might become F[+F]F), then a turtle reads the result: F draws a
+line forward, + and − turn, and [ and ] remember and return to a
+branching point.
+"""
+links = [{ title = "L-system, Wikipedia", url = "https://en.wikipedia.org/wiki/L-system" }]
+
+[[term]]
+name = "palette"
+aliases = ["palettes", "color palette"]
+short = "The list of colors that the numbers in the picture are turned into."
+long = """
+Fractal Forge colors the picture in a separate pass after the fractal is
+computed, so choosing, editing or cycling a palette is instant and never
+computes the fractal again.
+"""
+
+[[term]]
+name = "smooth coloring"
+aliases = ["smooth colouring", "smooth", "normalized iteration count"]
+short = "Coloring by a fractional escape count, so bands blend into each other instead of stepping."
+long = """
+The [[escape time]] is a whole number, which gives visible bands. Taking
+into account how far past the [[bailout]] the orbit got turns it into a
+continuous value, and the colors can then blend smoothly.
+"""
+links = [{ title = "Plotting algorithms for the Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Plotting_algorithms_for_the_Mandelbrot_set" }]
+
+[[term]]
+name = "distance estimate"
+aliases = ["distance estimation", "distance"]
+short = "An estimate, worked out from an escaping orbit, of how far a point is from the set."
+long = """
+Following the orbit's derivative along with the orbit gives the distance
+to the set's edge to within a factor of two: about |z| log|z| / |z′| once
+|z| is large. Fractal Forge uses it for the Distance coloring, and the
+Explain panel uses it to say how far c is from the [[Mandelbrot set]].
+"""
+links = [{ title = "Plotting algorithms for the Mandelbrot set, Wikipedia", url = "https://en.wikipedia.org/wiki/Plotting_algorithms_for_the_Mandelbrot_set" }]

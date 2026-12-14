@@ -55,6 +55,48 @@ pub struct Settings {
     /// Calmer demos: slower cameras and cycling, crossfades for cuts.
     /// `None` follows the system's "Reduce motion".
     pub calmer_demos: Option<bool>,
+    /// The Explain panel ("What am I looking at?") is open when the app
+    /// starts (its "Don't show this on opening" box clears this).
+    pub explain_on_open: bool,
+    /// How much the Explain panel says.
+    pub explain_depth: ExplainDepth,
+    /// Labels on the Mandelbrot set's cardioid and bulbs.
+    pub part_labels: bool,
+}
+
+/// How much the Explain panel says (stored by name).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExplainDepth {
+    /// A museum label.
+    #[default]
+    Plain,
+    /// A popular-science book.
+    More,
+    /// Lecture notes.
+    Math,
+}
+
+impl ExplainDepth {
+    /// As the learning content's depth.
+    pub fn depth(self) -> ff_formats::learn::Depth {
+        use ff_formats::learn::Depth;
+        match self {
+            ExplainDepth::Plain => Depth::Plain,
+            ExplainDepth::More => Depth::More,
+            ExplainDepth::Math => Depth::Math,
+        }
+    }
+
+    /// From the learning content's depth.
+    pub fn from_depth(d: ff_formats::learn::Depth) -> Self {
+        use ff_formats::learn::Depth;
+        match d {
+            Depth::Plain => ExplainDepth::Plain,
+            Depth::More => ExplainDepth::More,
+            Depth::Math => ExplainDepth::Math,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -77,6 +119,9 @@ impl Default for Settings {
             attract_minutes: DEFAULT_ATTRACT_MINUTES,
             attract_explained: false,
             calmer_demos: None,
+            explain_on_open: true,
+            explain_depth: ExplainDepth::Plain,
+            part_labels: false,
         }
     }
 }
@@ -197,6 +242,9 @@ mod tests {
             attract_minutes: 12,
             attract_explained: true,
             calmer_demos: Some(true),
+            explain_on_open: false,
+            explain_depth: ExplainDepth::Math,
+            part_labels: true,
         };
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), s);
@@ -212,6 +260,9 @@ mod tests {
         assert!(loaded.attract && !loaded.demo_notes);
         assert_eq!(loaded.attract_after(), 300.0);
         assert!(loaded.calmer(true) && !loaded.calmer(false));
+        // From before the Explain panel: it opens, in plain words.
+        assert!(loaded.explain_on_open && !loaded.part_labels);
+        assert_eq!(loaded.explain_depth, ExplainDepth::Plain);
         // A broken file gives the defaults.
         std::fs::write(&path, "library_folders = [").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
