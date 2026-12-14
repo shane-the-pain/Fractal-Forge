@@ -320,6 +320,8 @@ flowchart LR
 
 **M7 Demos (v1.2, proposed 2026-12-13).** A guided Tour (interactive tutorial) and a hands-free Showcase, both run by one demo player from `.ffdemo` files. Full spec and acceptance criteria: [`docs/specs/demos.md`](docs/specs/demos.md). Built as four pull requests: M7a player and format, M7b Tour, M7c Showcase (with Notes panel and attract mode), M7d demo recording.
 
+**M8 Smooth navigation (proposed 2026-12-14).** Pans shift the image already on screen and render only the exposed strips, zooms show the old image scaled until the new one arrives, a margin around the canvas is rendered ahead of a drag, and deep pans keep their reference orbit. Full spec and acceptance criteria: [`docs/specs/smooth-navigation.md`](docs/specs/smooth-navigation.md). Built as two pull requests: M8a shift, placeholder and overscan; M8b deep panning.
+
 ## Testing
 
 The CPU interpreter is the oracle, and Iterated Dynamics output is the compatibility reference.
