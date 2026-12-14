@@ -30,7 +30,7 @@ use std::fmt;
 use ff_core::ir::{Program, Symmetry};
 
 pub use builtins::{BuiltinType, BUILTIN_TYPES};
-pub use interp::{Interpreter, PixelInput, PixelOutcome};
+pub use interp::{Interpreter, PixelInput, PixelOutcome, Walk};
 
 /// A position in a file: 1-based line and column (columns count characters).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -20,6 +20,8 @@ mod explain;
 mod glossary;
 mod panel;
 pub mod parts;
+pub mod probe;
+pub mod probe_view;
 pub mod subject;
 #[cfg(test)]
 mod tests;
