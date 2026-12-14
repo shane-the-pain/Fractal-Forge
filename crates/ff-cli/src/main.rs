@@ -26,6 +26,8 @@ use ff_formula::builtins::{self, BUILTIN_TYPES};
 use ff_formula::FrmFile;
 use ff_render::BackendChoice;
 
+mod pan;
+
 #[derive(Debug, Parser)]
 #[command(name = "ff-cli", version, about = "Fractal Forge headless tools")]
 struct Cli {
@@ -227,6 +229,54 @@ enum Command {
         /// Exit with an error if the 95th-percentile batch exceeds this many milliseconds.
         #[arg(long)]
         max_p95_ms: Option<f64>,
+        /// Also print the result as Markdown (for CI job summaries).
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Drag the app's canvas on a headless GPU and time each frame (M8
+    /// target: the picture follows every frame, p95 under 16.7 ms).
+    BenchPan {
+        /// A .par file and entry to pan in (default: the Mandelbrot set).
+        file: Option<String>,
+        entry: Option<String>,
+        /// Location as Fractint's x/y/mag; x and y may have any number of digits.
+        #[arg(long, allow_hyphen_values = true)]
+        center_mag: Option<String>,
+        /// Iteration limit.
+        #[arg(long)]
+        max_iter: Option<u32>,
+        /// Canvas width in pixels.
+        #[arg(long, default_value_t = 2560)]
+        width: u32,
+        /// Canvas height in pixels.
+        #[arg(long, default_value_t = 1600)]
+        height: u32,
+        /// Margin rendered around the canvas, in pixels (0 is off).
+        #[arg(long, default_value_t = ff_app::canvas::DEFAULT_OVERSCAN)]
+        margin: u32,
+        /// Drag frames.
+        #[arg(long, default_value_t = 60)]
+        frames: usize,
+        /// GPU backend: auto, vulkan, metal, dx12 or gl.
+        #[arg(long, default_value = "auto")]
+        backend: BackendChoice,
+        /// Exit with an error if the 95th-percentile frame exceeds this many milliseconds.
+        #[arg(long)]
+        max_p95_ms: Option<f64>,
+        /// Exit with an error if the canvas lacks part of the image for longer than this many milliseconds.
+        #[arg(long)]
+        max_gap_ms: Option<f64>,
+        /// Exit with an error if a reference orbit is computed during the drag.
+        #[arg(long)]
+        no_references: bool,
+        /// Also time new images from scratch this many times with the margin
+        /// and as many without it, taking turns (0 skips this).
+        #[arg(long, default_value_t = 0)]
+        first_image_runs: usize,
+        /// Exit with an error if the visible image takes more than this many
+        /// percent longer with the margin (the median of the rounds' ratios).
+        #[arg(long)]
+        max_visible_slowdown: Option<f64>,
         /// Also print the result as Markdown (for CI job summaries).
         #[arg(long)]
         markdown: bool,
@@ -1261,6 +1311,76 @@ fn run(cli: Cli) -> Result<()> {
                         "95th-percentile batch {:.2} ms exceeds the {limit} ms limit",
                         result.frame_ms.p95
                     );
+                }
+            }
+        }
+        Command::BenchPan {
+            file,
+            entry,
+            center_mag,
+            max_iter,
+            width,
+            height,
+            margin,
+            frames,
+            backend,
+            max_p95_ms,
+            max_gap_ms,
+            no_references,
+            first_image_runs,
+            max_visible_slowdown,
+            markdown,
+        } => {
+            if max_visible_slowdown.is_some() && first_image_runs == 0 {
+                bail!("--max-visible-slowdown needs --first-image-runs");
+            }
+            let par = match (file, entry) {
+                (Some(f), Some(e)) => Some((f, e)),
+                (None, None) => None,
+                _ => bail!("give a .par file and an entry, or neither"),
+            };
+            let view = pan::PanView {
+                par,
+                center_mag,
+                max_iter,
+            };
+            let overscan = ff_app::canvas::Overscan { margin, deep: true };
+            let report = pan::run(
+                backend,
+                &view,
+                [width, height],
+                overscan,
+                frames,
+                first_image_runs,
+            )
+            .map_err(anyhow::Error::msg)?;
+            pan::print(&report, markdown);
+            let result = &report.pan;
+            let p95 = pan::percentile(&result.frame_ms, 0.95);
+            if let Some(limit) = max_p95_ms {
+                if p95 > limit {
+                    bail!("95th-percentile frame {p95:.2} ms exceeds the {limit} ms limit");
+                }
+            }
+            if let Some(limit) = max_gap_ms {
+                if result.longest_behind_ms > limit {
+                    bail!(
+                        "the canvas lacked part of the image for {:.0} ms, over the {limit} ms limit",
+                        result.longest_behind_ms
+                    );
+                }
+            }
+            if no_references && result.references > 0 {
+                bail!(
+                    "{} reference orbits were computed during the drag",
+                    result.references
+                );
+            }
+            if let (Some(limit), Some(s)) =
+                (max_visible_slowdown, pan::visible_slowdown(&report.first))
+            {
+                if s > limit {
+                    bail!("the visible image took {s:.1}% longer with the margin, over the {limit}% limit");
                 }
             }
         }

@@ -413,11 +413,12 @@ impl Gen<'_> {
         self.out.push_str("@compute @workgroup_size(8, 8, 1)\n");
         self.out
             .push_str("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n");
-        // A dispatch covers rows from `row_offset` on (bands); `origin` is
+        // A dispatch covers rows from `row_offset` and columns from
+        // `col_offset` on (bands, and strips a pan exposes); `origin` is
         // where this image sits in the whole picture (export tiles).
-        self.line("let col = gid.x;");
+        self.line("let col = gid.x + params.col_offset;");
         self.line("let row = gid.y + params.row_offset;");
-        self.line("if (col >= params.size.x || row >= params.size.y || row >= params.row_end) {");
+        self.line("if (col >= params.size.x || col >= params.col_end || row >= params.size.y || row >= params.row_end) {");
         self.line("    return;");
         self.line("}");
         self.line("let abs_col = col + params.origin.x;");
@@ -841,6 +842,7 @@ Everything(XAXIS) {
             ("FLAG_MAX_ITER", RecordFlags::MAX_ITER),
             ("FLAG_INTERIOR_SHORTCUT", RecordFlags::INTERIOR_SHORTCUT),
             ("FLAG_PERIOD", RecordFlags::PERIOD),
+            ("FLAG_EMPTY", RecordFlags::EMPTY),
             ("ROOT_SHIFT", ff_core::ir::ROOT_SHIFT),
             ("ROOT_MASK", ff_core::ir::ROOT_MASK),
             ("COUNT_SHIFT", ff_core::ir::COUNT_SHIFT),

@@ -55,6 +55,12 @@ pub struct Settings {
     /// Calmer demos: slower cameras and cycling, crossfades for cuts.
     /// `None` follows the system's "Reduce motion".
     pub calmer_demos: Option<bool>,
+    /// Pixels rendered beyond each edge of the canvas ahead of a pan, in
+    /// physical screen pixels (0 is off).
+    pub overscan: u32,
+    /// Whether deep-zoom images get that margin too (it adds to every
+    /// deep image's time).
+    pub overscan_deep: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +83,8 @@ impl Default for Settings {
             attract_minutes: DEFAULT_ATTRACT_MINUTES,
             attract_explained: false,
             calmer_demos: None,
+            overscan: crate::canvas::DEFAULT_OVERSCAN,
+            overscan_deep: true,
         }
     }
 }
@@ -197,6 +205,8 @@ mod tests {
             attract_minutes: 12,
             attract_explained: true,
             calmer_demos: Some(true),
+            overscan: 64,
+            overscan_deep: false,
         };
         s.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), s);

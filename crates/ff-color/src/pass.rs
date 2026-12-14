@@ -324,7 +324,7 @@ fn iter_at(records: &[PixelRecord], size: [u32; 2], x: i64, y: i64) -> f32 {
     let xx = x.clamp(0, i64::from(size[0]) - 1) as usize;
     let yy = y.clamp(0, i64::from(size[1]) - 1) as usize;
     let r = records[yy * size[0] as usize + xx];
-    if r.flags().contains(RecordFlags::ESCAPED) {
+    if r.flags().contains(RecordFlags::ESCAPED) && !r.is_empty() {
         r.iter
     } else {
         -1.0
@@ -382,6 +382,9 @@ struct ParamsUniform {
     options: u32,
     row_offset: u32,
     row_end: u32,
+    col_offset: u32,
+    col_end: u32,
+    _pad: [u32; 2],
 }
 
 /// Compute pipeline, palette buffer and uniforms for the color pass.
@@ -521,6 +524,9 @@ impl ColorPass {
             options: u32::from(settings.edge_shading),
             row_offset: 0,
             row_end: size[1],
+            col_offset: 0,
+            col_end: size[0],
+            _pad: [0; 2],
         }
     }
 
@@ -568,17 +574,48 @@ impl ColorPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        (records, output, target_key): (&wgpu::Buffer, &wgpu::TextureView, u64),
+        target: (&wgpu::Buffer, &wgpu::TextureView, u64),
         size: [u32; 2],
         rows: std::ops::Range<u32>,
         settings: &ColorSettings,
         frame: &ColorFrame,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
-        let rows = rows.start.min(size[1])..rows.end.min(size[1]);
+        self.encode_rect(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            [rows, 0..size[0]],
+            settings,
+            frame,
+            timestamp_writes,
+        );
+    }
+
+    /// [`Self::encode_rows`] for a rectangle `[rows, cols]` of the image (the
+    /// strips a pan exposes, and the pixels next to them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        (records, output, target_key): (&wgpu::Buffer, &wgpu::TextureView, u64),
+        size: [u32; 2],
+        [rows, cols]: [std::ops::Range<u32>; 2],
+        settings: &ColorSettings,
+        frame: &ColorFrame,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        let rows = rows.start.min(size[1])..rows.end.min(size[1]).max(rows.start.min(size[1]));
+        let cols = cols.start.min(size[0])..cols.end.min(size[0]).max(cols.start.min(size[0]));
         let mut uniform = self.uniform_for(size, settings, frame);
         uniform.row_offset = rows.start;
         uniform.row_end = rows.end;
+        uniform.col_offset = cols.start;
+        uniform.col_end = cols.end;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
         if self.bind_group.as_ref().map(|(k, _)| *k) != Some(target_key) {
@@ -617,9 +654,9 @@ impl ColorPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        let height = rows.end - rows.start;
-        if size[0] > 0 && height > 0 {
-            pass.dispatch_workgroups(size[0].div_ceil(8), height.div_ceil(8), 1);
+        let (width, height) = (cols.end - cols.start, rows.end - rows.start);
+        if width > 0 && height > 0 {
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
     }
 }
@@ -631,12 +668,14 @@ mod tests {
 
     #[test]
     fn uniform_matches_wgsl_layout() {
-        assert_eq!(std::mem::size_of::<ParamsUniform>(), 96);
+        assert_eq!(std::mem::size_of::<ParamsUniform>(), 112);
         assert_eq!(std::mem::offset_of!(ParamsUniform, inside_color), 32);
         assert_eq!(std::mem::offset_of!(ParamsUniform, inside_mode), 48);
         assert_eq!(std::mem::offset_of!(ParamsUniform, options), 84);
         assert_eq!(std::mem::offset_of!(ParamsUniform, row_offset), 88);
         assert_eq!(std::mem::offset_of!(ParamsUniform, row_end), 92);
+        assert_eq!(std::mem::offset_of!(ParamsUniform, col_offset), 96);
+        assert_eq!(std::mem::offset_of!(ParamsUniform, col_end), 100);
     }
 
     #[test]

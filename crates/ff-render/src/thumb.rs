@@ -16,6 +16,8 @@ const SHADER: &str = r#"
 struct Params {
     src_size: vec2<u32>,
     dst_size: vec2<u32>,
+    src_origin: vec2<u32>,
+    _pad: vec2<u32>,
 }
 
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -40,7 +42,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var n = 0.0;
     for (var y = y0; y < y1; y += sy) {
         for (var x = x0; x < x1; x += sx) {
-            sum += textureLoad(src, vec2<u32>(x, y), 0);
+            sum += textureLoad(src, vec2<u32>(x, y) + params.src_origin, 0);
             n += 1.0;
         }
     }
@@ -54,6 +56,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct Params {
     src_size: [u32; 2],
     dst_size: [u32; 2],
+    src_origin: [u32; 2],
+    _pad: [u32; 2],
 }
 
 /// The thumbnail size for an image of `size` that fits in `max_dim` pixels
@@ -154,6 +158,20 @@ impl Thumbnailer {
         size: [u32; 2],
         max_dim: u32,
     ) -> ThumbnailJob {
+        self.request_at(device, queue, target, [0, 0], size, max_dim)
+    }
+
+    /// [`Self::request`] for the `size` pixels from `origin` on (the canvas
+    /// renders a margin around what it shows).
+    pub fn request_at(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &RenderTarget,
+        origin: [u32; 2],
+        size: [u32; 2],
+        max_dim: u32,
+    ) -> ThumbnailJob {
         let dst_size = thumbnail_size(size, max_dim);
         let bytes = u64::from(dst_size[0]) * u64::from(dst_size[1]) * 4;
         let storage = device.create_buffer(&wgpu::BufferDescriptor {
@@ -171,6 +189,8 @@ impl Thumbnailer {
         let params = Params {
             src_size: size,
             dst_size,
+            src_origin: origin,
+            _pad: [0; 2],
         };
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("thumbnail params"),

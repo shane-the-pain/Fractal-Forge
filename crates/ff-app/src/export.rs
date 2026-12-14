@@ -690,6 +690,7 @@ impl Renderer {
                     let end = (row + self.sizer.rows(w)).min(sh);
                     let band = Band {
                         rows: row..end,
+                        cols: None,
                         origin: [0, y0],
                     };
                     let start = Instant::now();

@@ -30,7 +30,11 @@ struct Params {
     row_offset: u32,          // first row of this dispatch (images render in bands)
     origin: vec2<u32>,        // this image's top-left pixel in the whole picture (tiles)
     row_end: u32,             // end of this dispatch's rows (whole workgroups overshoot)
-    _pad: u32,
+    col_offset: u32,          // first column of this dispatch (strips exposed by a pan)
+    col_end: u32,             // end of this dispatch's columns
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;

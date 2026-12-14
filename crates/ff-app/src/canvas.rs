@@ -15,12 +15,22 @@ use ff_core::{BigComplex, Complex, FeComplex, PixelMap, PrecisionMode};
 use ff_render::{
     glitch_pick, preview_size, read_records, Band, BatchSizer, FormulaParams, FormulaPass,
     FormulaShader, GeometryJob, GeometryPass, GpuTimer, PerturbParams, PerturbPass, RenderTarget,
-    Scene, ThumbnailJob, Thumbnailer, BAND_ROWS,
+    Scene, ShiftPass, ThumbnailJob, Thumbnailer, BAND_ROWS,
 };
 
 use crate::document::{scroll_action, Document, ScrollAction, ScrollSource, ScrollUnit, Source};
 use crate::library::Pick;
 use crate::navigate::{to_pixel, LocalFrame, Tool, ZoomBox};
+
+pub mod bench;
+mod place;
+mod work;
+
+#[cfg(test)]
+mod pan_tests;
+
+use place::{pixel_shift, place, Place};
+use work::{PixRect, Work};
 
 /// Render-target capacities are rounded up to this many pixels so that dragging a
 /// window edge does not reallocate GPU memory every frame.
@@ -29,12 +39,16 @@ const CAPACITY_STEP: u32 = 256;
 /// Zoom factor for keyboard zoom and double-click.
 const STEP_ZOOM: f64 = 2.0;
 
+/// Most rectangles of an f32 image sent to the GPU in one frame.
+const MAX_RECTS_PER_BATCH: usize = 16;
+
 /// Glitch-correction rounds allowed per deep image.
 const MAX_CORRECTIONS: u32 = 16;
 
-/// What the last render was made from.
+/// What an image is made from.
 #[derive(Clone, Debug, PartialEq)]
 struct IterateKey {
+    /// The canvas's pixels (the margin is added around them).
     map: PixelMap,
     /// The centre at full precision: deep pans move only this.
     center: BigComplex,
@@ -42,6 +56,76 @@ struct IterateKey {
     params: ProgramParams,
     /// The precision mode the user forced, if any.
     precision: Option<PrecisionMode>,
+    /// Pixels rendered beyond each edge of the canvas, ahead of a pan.
+    margin: u32,
+}
+
+impl IterateKey {
+    /// The whole image's pixels, margin included.
+    fn target_map(&self) -> PixelMap {
+        self.map.expanded(self.margin)
+    }
+
+    /// The part of the image the canvas shows.
+    fn view(&self) -> PixRect {
+        let m = self.margin;
+        PixRect::new(m, m, m + self.map.size[0], m + self.map.size[1])
+    }
+
+    /// Where the whole image is.
+    fn place(&self) -> Place {
+        Place {
+            center: self.center.clone(),
+            map: self.target_map(),
+        }
+    }
+
+    /// Where the canvas is.
+    fn canvas_place(&self) -> Place {
+        Place {
+            center: self.center.clone(),
+            map: self.map,
+        }
+    }
+
+    /// Whether `other` is this view moved, with nothing else changed.
+    fn same_but_center(&self, other: &Self) -> bool {
+        let strip = |k: &Self| {
+            let mut k = k.clone();
+            k.center = BigComplex::zero(1);
+            k.map.center = Complex::ZERO;
+            k
+        };
+        strip(self) == strip(other)
+    }
+}
+
+/// The precision `doc` renders `map` with.
+fn mode_for(doc: &Document, map: &PixelMap) -> PrecisionMode {
+    let auto = PrecisionMode::for_map(map);
+    match doc.precision {
+        Some(PrecisionMode::CpuBignum) | None => auto,
+        Some(forced) => forced,
+    }
+}
+
+/// Whether `mode` is a deep-zoom (perturbation) mode.
+fn is_deep(mode: PrecisionMode) -> bool {
+    matches!(
+        mode,
+        PrecisionMode::PerturbationF32 | PrecisionMode::PerturbationFloatExp
+    )
+}
+
+/// Deep-zoom settings for `doc` over `map`, or why there are none.
+fn deep_params(
+    doc: &Document,
+    mode: PrecisionMode,
+    map: PixelMap,
+) -> Result<PerturbParams, String> {
+    let name = doc.builtin().map_or("formula", |t| t.name);
+    let floatexp = mode == PrecisionMode::PerturbationFloatExp;
+    PerturbParams::for_type(name, &doc.effective_params(), map, floatexp)
 }
 
 /// A deep-zoom image in the making. Its reference orbit is computed on a
@@ -52,6 +136,10 @@ struct DeepJob {
     params: PerturbParams,
     center: BigComplex,
     stage: DeepStage,
+    /// Pixels still to compute in this round.
+    work: Work,
+    /// Pixels the canvas shows.
+    visible_pixels: u64,
     /// References used so far (one more per glitch-correction round).
     references: u32,
     /// The reference being computed belongs to an older view: compute the
@@ -69,13 +157,12 @@ enum DeepStage {
         rx: mpsc::Receiver<(Reference, BlaTable)>,
         only_glitched: bool,
     },
-    /// Rows from `next` on are still to dispatch; `idle` is set once the
-    /// GPU has finished the last batch.
+    /// The work is being dispatched; `idle` is set once the GPU has
+    /// finished the last batch.
     Bands {
-        next: u32,
         only_glitched: bool,
         idle: Arc<AtomicBool>,
-        batch_started: Instant,
+        batch_started: Option<Instant>,
     },
 }
 
@@ -104,12 +191,21 @@ pub struct DeepStatus {
     pub glitched_left: u32,
 }
 
+/// Reference orbits computed for the canvas so far (for `bench-pan`).
+static REFERENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many reference orbits the canvas has computed in this process.
+pub fn references_computed() -> u64 {
+    REFERENCES.load(Ordering::Relaxed)
+}
+
 /// Computes a reference orbit at `point` and its approximation table on a
 /// worker thread.
 fn spawn_reference(
     params: &PerturbParams,
     point: BigComplex,
 ) -> mpsc::Receiver<(Reference, BlaTable)> {
+    REFERENCES.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
     let (settings, offset, map) = (params.settings, params.offset, params.map);
     std::thread::Builder::new()
@@ -126,15 +222,17 @@ fn spawn_reference(
 }
 
 impl DeepJob {
-    fn start(key: IterateKey, params: PerturbParams, center: BigComplex) -> Self {
+    fn start(key: IterateKey, params: PerturbParams, center: BigComplex, work: Work) -> Self {
         Self {
             stage: DeepStage::Reference {
                 rx: spawn_reference(&params, center.clone()),
                 only_glitched: false,
             },
+            visible_pixels: key.view().area(),
             key,
             params,
             center,
+            work,
             references: 1,
             stale: false,
             bands_per_batch: 2,
@@ -143,29 +241,60 @@ impl DeepJob {
         }
     }
 
-    /// Switches to a new view. A reference already being computed finishes
-    /// first, so at most one worker runs.
-    fn retarget(&mut self, key: IterateKey, params: PerturbParams, center: BigComplex) {
+    /// Switches to a new view with `work` to do. A reference already being
+    /// computed finishes first, so at most one worker runs.
+    fn retarget(&mut self, key: IterateKey, params: PerturbParams, center: BigComplex, work: Work) {
         if let DeepStage::Reference { only_glitched, .. } = &mut self.stage {
             *only_glitched = false;
             self.stale = true;
+            self.visible_pixels = key.view().area();
             self.key = key;
             self.params = params;
             self.center = center;
+            self.work = work;
             self.references = 1;
             self.glitched_left = 0;
             self.started = Instant::now();
         } else {
             let bands = self.bands_per_batch;
-            *self = Self::start(key, params, center);
+            *self = Self::start(key, params, center, work);
             self.bands_per_batch = bands;
         }
     }
 
+    /// The view moved by `d` whole pixels and the image with it: what was
+    /// left moves too, and the exposed strips are added. Glitch correction
+    /// in progress is dropped (its reference belongs to the old view).
+    fn shift(&mut self, d: [i32; 2], key: IterateKey, params: PerturbParams, center: BigComplex) {
+        let correcting = matches!(
+            self.stage,
+            DeepStage::Reference {
+                only_glitched: true,
+                ..
+            } | DeepStage::Bands {
+                only_glitched: true,
+                ..
+            }
+        );
+        let mut work = if correcting {
+            Work::none(self.work_size(), self.key.view())
+        } else {
+            std::mem::take(&mut self.work)
+        };
+        work.shift(d);
+        let started = self.started;
+        self.retarget(key, params, center, work);
+        self.started = started;
+    }
+
+    fn work_size(&self) -> [u32; 2] {
+        self.key.target_map().size
+    }
+
     fn status(&self, finished: bool) -> DeepStatus {
         let progress = match &self.stage {
-            DeepStage::Reference { .. } => 0.0,
-            DeepStage::Bands { next, .. } => *next as f32 / self.params.map.size[1].max(1) as f32,
+            DeepStage::Reference { .. } if self.references == 1 => 0.0,
+            _ => 1.0 - self.work.visible_left() as f32 / self.visible_pixels.max(1) as f32,
         };
         DeepStatus {
             progress: if finished { 1.0 } else { progress },
@@ -183,6 +312,7 @@ impl DeepJob {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: &RenderTarget,
+        iterated: &mut u64,
     ) -> Result<DeepStep, String> {
         loop {
             match &mut self.stage {
@@ -205,14 +335,12 @@ impl DeepJob {
                     perturb.upload(device, queue, &reference, &table);
                     perturb.reset_glitch_count(queue);
                     self.stage = DeepStage::Bands {
-                        next: 0,
                         only_glitched: *only_glitched,
                         idle: Arc::new(AtomicBool::new(true)),
-                        batch_started: Instant::now(),
+                        batch_started: None,
                     };
                 }
                 DeepStage::Bands {
-                    next,
                     only_glitched,
                     idle,
                     batch_started,
@@ -220,17 +348,17 @@ impl DeepJob {
                     if !idle.load(Ordering::Acquire) {
                         return Ok(DeepStep::Waiting);
                     }
-                    let [w, h] = self.params.map.size;
-                    if *next > 0 {
+                    if let Some(t) = batch_started.take() {
                         // Aim for batches of a frame or two.
-                        let ms = batch_started.elapsed().as_secs_f64() * 1e3;
+                        let ms = t.elapsed().as_secs_f64() * 1e3;
                         if ms < 10.0 {
                             self.bands_per_batch = (self.bands_per_batch * 2).min(64);
                         } else if ms > 40.0 {
                             self.bands_per_batch = (self.bands_per_batch / 2).max(1);
                         }
                     }
-                    if *next >= h {
+                    let [w, h] = self.params.map.size;
+                    if self.work.is_done() {
                         self.glitched_left = perturb.glitch_count(device, queue);
                         if self.glitched_left > 0 && self.references <= MAX_CORRECTIONS {
                             // A new reference at the glitched pixel nearest the
@@ -241,6 +369,7 @@ impl DeepJob {
                                     deep::pixel_dc(FeComplex::ZERO, &self.params.map, col, row);
                                 self.params.offset = dc.neg();
                                 self.references += 1;
+                                self.work = Work::whole([w, h], self.key.view());
                                 self.stage = DeepStage::Reference {
                                     rx: spawn_reference(&self.params, self.center.offset(dc)),
                                     only_glitched: true,
@@ -250,41 +379,60 @@ impl DeepJob {
                         }
                         return Ok(DeepStep::Finished);
                     }
-                    let mut row = *next;
                     for _ in 0..self.bands_per_batch {
-                        if row >= h {
+                        let Some(rect) = self.work.next_batch(BAND_ROWS) else {
                             break;
-                        }
-                        let end = (row + BAND_ROWS).min(h);
+                        };
                         let mut encoder =
                             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("deep-zoom band"),
                             });
                         perturb
-                            .encode(
+                            .encode_rect(
                                 device,
                                 queue,
                                 &mut encoder,
                                 target,
                                 &self.params,
-                                row..end,
+                                [rect.rows(), rect.cols()],
                                 *only_glitched,
                                 None,
                             )
                             .map_err(|e| e.to_string())?;
                         // One band per submission: each writes the uniform.
                         queue.submit([encoder.finish()]);
-                        row = end;
+                        *iterated += rect.area();
                     }
-                    *next = row;
                     idle.store(false, Ordering::Release);
                     let flag = Arc::clone(idle);
                     queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
-                    *batch_started = Instant::now();
+                    *batch_started = Some(Instant::now());
                     return Ok(DeepStep::Drew);
                 }
             }
         }
+    }
+}
+
+/// What a batch seen finished says about the size of the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Learned {
+    /// The GPU kept up: the next batch may grow.
+    Grow,
+    /// It took about this many milliseconds.
+    Took(f64),
+}
+
+/// Learns from a batch seen finished `frames` frames after it was sent at
+/// `sent`. The canvas looks once a frame, so every batch seems to take a
+/// frame or more (at 60 Hz, sizing from that shrank batches to the
+/// smallest): seen at the very next frame, the GPU kept up; seen later, it
+/// took longer than a frame, and the time since it was sent says how long.
+fn learned(frames: u64, sent: Instant) -> Learned {
+    if frames <= 1 {
+        Learned::Grow
+    } else {
+        Learned::Took(sent.elapsed().as_secs_f64() * 1e3)
     }
 }
 
@@ -324,27 +472,34 @@ impl Quality {
     }
 }
 
-/// An f32 image in the making: a quarter-size preview first, then the full
-/// image, one batch of rows per frame (see [`BatchSizer`]).
+/// An f32 image in the making: a quarter-size preview first (unless it
+/// continues an image moved by a pan), then the full image, one batch per
+/// frame (see [`BatchSizer`]), what the canvas shows before the margin.
 struct F32Job {
     key: IterateKey,
+    /// Over the whole image, margin included.
     params: FormulaParams,
-    preview: FormulaParams,
+    /// The preview's parameters and where it is.
+    preview: Option<(FormulaParams, Place)>,
     shader: FormulaShader,
     stage: F32Stage,
+    work: Work,
     /// Set once the GPU has finished the last batch.
     idle: Arc<AtomicBool>,
-    /// When the batch in flight was submitted, and its size in pixels.
-    batch: Option<(Instant, u64)>,
+    /// When the batch in flight was submitted, its size in pixels, and the
+    /// frame that sent it.
+    batch: Option<(Instant, u64, u64)>,
     started: Instant,
+    /// The part the canvas shows is complete (only the margin is left).
+    shown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum F32Stage {
     /// Rows of the preview from this one on are still to compute.
     Preview(u32),
-    /// Rows of the full image from this one on are still to compute.
-    Full(u32),
+    /// The full image's work.
+    Full,
 }
 
 /// A drawn image (L-system, IFS or attractor) in the making: one batch of
@@ -355,8 +510,9 @@ struct DrawnJob {
     job: GeometryJob,
     /// Set once the GPU has finished the last batch.
     idle: Arc<AtomicBool>,
-    /// When the batch in flight was submitted, and its size in units.
-    batch: Option<(Instant, u64)>,
+    /// When the batch in flight was submitted, its size in units, and the
+    /// frame that sent it.
+    batch: Option<(Instant, u64, u64)>,
     started: Instant,
 }
 
@@ -414,21 +570,132 @@ impl Layer {
     /// The part of the texture holding a `size` image.
     fn uv(&self, size: [u32; 2]) -> Rect {
         let (cw, ch) = self.target.as_ref().map_or((1, 1), |t| t.capacity());
-        Rect::from_min_max(
-            Pos2::ZERO,
-            Pos2::new(size[0] as f32 / cw as f32, size[1] as f32 / ch as f32),
-        )
+        uv_of(size, [cw, ch])
     }
 }
 
-/// What to paint on the canvas this frame.
-#[derive(Clone, Copy, Debug)]
+/// The part of a `capacity` texture holding a `size` image.
+fn uv_of(size: [u32; 2], capacity: [u32; 2]) -> Rect {
+    Rect::from_min_max(
+        Pos2::ZERO,
+        Pos2::new(
+            size[0] as f32 / capacity[0].max(1) as f32,
+            size[1] as f32 / capacity[1].max(1) as f32,
+        ),
+    )
+}
+
+/// A copy of the last whole image, shown scaled and moved while a zoom
+/// renders (docs/specs/smooth-navigation.md).
+#[derive(Default)]
+struct Stand {
+    texture: Option<(wgpu::Texture, egui::TextureId, [u32; 2])>,
+    /// Where the copy is, and its size; `None` while there is none to show.
+    place: Option<Place>,
+}
+
+impl Stand {
+    /// Copies the `size` image at the top left of `target`'s output.
+    fn capture(
+        &mut self,
+        render_state: &egui_wgpu::RenderState,
+        target: &RenderTarget,
+        size: [u32; 2],
+        place: Place,
+    ) {
+        let device = &render_state.device;
+        let fits = self
+            .texture
+            .as_ref()
+            .is_some_and(|(_, _, cap)| cap[0] >= size[0] && cap[1] >= size[1]);
+        if !fits {
+            let cap = size.map(|v| v.div_ceil(CAPACITY_STEP) * CAPACITY_STEP);
+            let (tc, th) = target.capacity();
+            let cap = [cap[0].min(tc).max(size[0]), cap[1].min(th).max(size[1])];
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("stand-in"),
+                size: wgpu::Extent3d {
+                    width: cap[0],
+                    height: cap[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ff_render::OUTPUT_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut renderer = render_state.renderer.write();
+            let id = match self.texture.take() {
+                Some((_, id, _)) => {
+                    renderer.update_egui_texture_from_wgpu_texture(
+                        device,
+                        &view,
+                        wgpu::FilterMode::Linear,
+                        id,
+                    );
+                    id
+                }
+                None => renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear),
+            };
+            self.texture = Some((texture, id, cap));
+        }
+        let Some((texture, _, _)) = &self.texture else {
+            return;
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("stand-in copy"),
+        });
+        encoder.copy_texture_to_texture(
+            target.output_texture().as_image_copy(),
+            texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+        );
+        render_state.queue.submit([encoder.finish()]);
+        self.place = Some(place);
+    }
+}
+
+/// One image to paint on the canvas: its texture, the part of it holding
+/// the image, and where that lands in canvas pixels (`[x0, y0, x1, y1]`,
+/// render pixels; may reach past the canvas, which clips it).
+pub type Painted = (egui::TextureId, Rect, [f64; 4]);
+
+/// What to paint on the canvas this frame, back to front.
+#[derive(Clone, Debug, Default)]
 pub struct Frame {
-    /// The full-size texture and the part of it holding the image.
-    pub full: Option<(egui::TextureId, Rect)>,
-    /// While an image is coming in: the quarter-size preview behind it, and
-    /// how many of the full image's rows (as a fraction) are done.
-    pub preview: Option<(egui::TextureId, Rect, f32)>,
+    pub layers: Vec<Painted>,
+}
+
+/// Pixels rendered beyond each edge of the canvas, so the start of a pan
+/// shows pixels already there (docs/specs/smooth-navigation.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overscan {
+    /// Margin in physical screen pixels (0 is off).
+    pub margin: u32,
+    /// Whether deep-zoom images get the margin too.
+    pub deep: bool,
+}
+
+/// The margin rendered around the canvas unless the settings say otherwise.
+pub const DEFAULT_OVERSCAN: u32 = 128;
+
+/// The margins the settings offer.
+pub const OVERSCAN_CHOICES: [u32; 4] = [0, 64, 128, 256];
+
+impl Default for Overscan {
+    fn default() -> Self {
+        Self {
+            margin: DEFAULT_OVERSCAN,
+            deep: true,
+        }
+    }
 }
 
 /// GPU state behind the canvas.
@@ -436,29 +703,44 @@ pub struct CanvasRenderer {
     render_state: egui_wgpu::RenderState,
     iterate: FormulaPass,
     perturb: PerturbPass,
+    shift: ShiftPass,
     deep: Option<DeepJob>,
     f32_job: Option<F32Job>,
     geometry: Option<GeometryPass>,
     drawn_job: Option<DrawnJob>,
     sizer: BatchSizer,
+    /// Frames prepared so far (to tell whether a batch kept up).
+    frame_no: u64,
+    /// Pixels of the batch whose GPU time the timer is measuring, if it is
+    /// measuring a batch.
+    timed_batch: Option<u64>,
     color: ColorPass,
     preview_color: ColorPass,
     timer: Option<GpuTimer>,
     full: Layer,
     small: Layer,
+    stand: Stand,
     thumbnailer: Thumbnailer,
     thumbnail: Option<(u64, ThumbnailJob)>,
     last_iterate: Option<IterateKey>,
     last_colors: Option<(ColorSettings, ColorFrame)>,
     palette: Palette,
     max_pixels: u64,
+    /// What the full target holds (or is being filled with), in which mode,
+    /// and whether the part the canvas shows is complete.
+    image: Option<(IterateKey, PrecisionMode, bool)>,
+    /// The margin of `image` still holds whatever was there before: an
+    /// `f32` image clears it only once it is needed (before the margin is
+    /// rendered or shifted into view, so by the frame that shows the image),
+    /// so that the margin costs the visible image nothing.
+    margin_stale: bool,
     /// GPU time of the most recent timed batch or recolor, in milliseconds.
     pub last_gpu_ms: Option<f64>,
     /// Wall time of the last finished image, in seconds.
     pub last_render_s: Option<f64>,
     /// Why the last shader could not be built, if it could not.
     pub error: Option<String>,
-    /// Size actually rendered last, in pixels.
+    /// Size actually rendered last (the canvas, without the margin), in pixels.
     pub rendered_size: [u32; 2],
     /// The arithmetic of the image on screen.
     pub precision: PrecisionMode,
@@ -468,6 +750,10 @@ pub struct CanvasRenderer {
     pub progress: Option<f32>,
     /// Why the view is not rendered as deep as it needs, if it is not.
     pub notice: Option<String>,
+    /// Pans that reused the image on screen instead of starting over.
+    pub shifts: u64,
+    /// Pixels of full-size images iterated so far (previews not counted).
+    pub pixels_iterated: u64,
 }
 
 impl std::fmt::Debug for CanvasRenderer {
@@ -496,22 +782,28 @@ impl CanvasRenderer {
         Self {
             iterate: FormulaPass::new(device),
             perturb: PerturbPass::new(device),
+            shift: ShiftPass::new(device),
             deep: None,
             f32_job: None,
             geometry: None,
             drawn_job: None,
             sizer: BatchSizer::default(),
+            frame_no: 0,
+            timed_batch: None,
             color: ColorPass::new(device, queue, &Palette::default()),
             preview_color: ColorPass::new(device, queue, &Palette::default()),
             palette: Palette::default(),
             timer: GpuTimer::new(device, queue),
             full: Layer::default(),
             small: Layer::default(),
+            stand: Stand::default(),
             thumbnailer: Thumbnailer::new(device),
             thumbnail: None,
             last_iterate: None,
             last_colors: None,
             max_pixels: RenderTarget::max_pixels(&device.limits()),
+            image: None,
+            margin_stale: false,
             last_gpu_ms: None,
             last_render_s: None,
             error: None,
@@ -520,6 +812,8 @@ impl CanvasRenderer {
             deep_status: None,
             progress: None,
             notice: None,
+            shifts: 0,
+            pixels_iterated: 0,
             render_state: render_state.clone(),
         }
     }
@@ -548,19 +842,84 @@ impl CanvasRenderer {
         ]
     }
 
-    /// Whether an image is still coming in.
+    /// Whether the image the canvas shows is still coming in (the margin
+    /// around it may still be).
     pub fn busy(&self) -> bool {
+        self.deep.is_some()
+            || self.f32_job.as_ref().is_some_and(|j| !j.shown)
+            || self.drawn_job.is_some()
+    }
+
+    /// Whether any rendering is going on, the margin included.
+    fn working(&self) -> bool {
         self.deep.is_some() || self.f32_job.is_some() || self.drawn_job.is_some()
+    }
+
+    /// The margin around the canvas for `doc` in `mode`, given the setting.
+    fn margin_for(
+        &self,
+        doc: &Document,
+        mode: PrecisionMode,
+        size: [u32; 2],
+        overscan: Overscan,
+    ) -> u32 {
+        let m = overscan.margin;
+        if m == 0 || doc.drawn().is_some() || (is_deep(mode) && !overscan.deep) {
+            return 0;
+        }
+        if doc.program().uses_pixel_position() {
+            return 0;
+        }
+        let pixels = u64::from(size[0] + 2 * m) * u64::from(size[1] + 2 * m);
+        if pixels > self.max_pixels {
+            return 0;
+        }
+        m
+    }
+
+    /// The canvas has shown the whole of `key`.
+    fn mark_shown(&mut self, key: &IterateKey) {
+        self.last_iterate = Some(key.clone());
+        self.rendered_size = key.map.size;
+        if let Some((k, _, shown)) = &mut self.image {
+            if k == key {
+                *shown = true;
+            }
+        }
+        self.stand.place = None;
     }
 
     /// Renders `doc` for a canvas of `size` pixels if anything changed, a
     /// batch at a time, and returns what to paint. `ctx` is asked to
     /// repaint until the image is complete.
-    fn prepare(&mut self, doc: &Document, size: [u32; 2], ctx: &egui::Context) -> Frame {
+    fn prepare(
+        &mut self,
+        doc: &Document,
+        size: [u32; 2],
+        overscan: Overscan,
+        ctx: &egui::Context,
+    ) -> Frame {
+        self.frame_no += 1;
         let render_size = self.fit_size(size);
+        let params = doc.formula_params(render_size);
+        let mode = mode_for(doc, &params.map);
+        let margin = if render_size == size {
+            self.margin_for(doc, mode, render_size, overscan)
+        } else {
+            0
+        };
+        let key = IterateKey {
+            map: params.map,
+            center: doc.precise_center.clone(),
+            source: doc.source.clone(),
+            params: params.program.clone(),
+            precision: doc.precision,
+            margin,
+        };
+        let target_size = key.target_map().size;
         if self.full.ensure(
             &self.render_state,
-            render_size,
+            target_size,
             self.max_pixels,
             wgpu::FilterMode::Nearest,
         ) {
@@ -571,30 +930,18 @@ impl CanvasRenderer {
             self.f32_job = None;
             self.drawn_job = None;
             self.thumbnail = None;
+            self.image = None;
         }
-        let small_size = preview_size(render_size);
         self.small.ensure(
             &self.render_state,
-            small_size,
+            preview_size(params.map.size),
             self.max_pixels,
             wgpu::FilterMode::Linear,
         );
-        let empty = Frame {
-            full: None,
-            preview: None,
-        };
-        let (Some(full_texture), Some(_)) = (self.full.texture, self.full.target.as_ref()) else {
-            return empty;
-        };
+        if self.full.texture.is_none() || self.full.target.is_none() {
+            return Frame::default();
+        }
 
-        let params = doc.formula_params(render_size);
-        let key = IterateKey {
-            map: params.map,
-            center: doc.precise_center.clone(),
-            source: doc.source.clone(),
-            params: params.program.clone(),
-            precision: doc.precision,
-        };
         let frame = if doc.drawn().is_some() {
             ColorFrame::DRAWN
         } else {
@@ -614,16 +961,28 @@ impl CanvasRenderer {
             || self.f32_job.as_ref().is_some_and(|j| j.key == key)
             || self.drawn_job.as_ref().is_some_and(|j| j.key == key);
         if !shown && !in_progress {
-            self.start(doc, &key, &params);
+            if self.try_shift(doc, &key, &params, mode, &frame) {
+                recolor = true;
+            } else {
+                self.start(doc, &key, &params, mode, &frame);
+            }
         }
 
         let device = self.render_state.device.clone();
         let queue = self.render_state.queue.clone();
+        // Hears of batches the GPU has finished since the last frame.
+        let _ = device.poll(wgpu::PollType::Poll);
 
         // Deep work for this frame.
         let mut deep_drew = false;
         if let (Some(job), Some(target)) = (&mut self.deep, self.full.target.as_ref()) {
-            match job.advance(&mut self.perturb, &device, &queue, target) {
+            match job.advance(
+                &mut self.perturb,
+                &device,
+                &queue,
+                target,
+                &mut self.pixels_iterated,
+            ) {
                 Ok(DeepStep::Waiting) => self.deep_status = Some(job.status(false)),
                 Ok(DeepStep::Drew) => {
                     deep_drew = true;
@@ -631,12 +990,12 @@ impl CanvasRenderer {
                 }
                 Ok(DeepStep::Finished) => {
                     let status = job.status(true);
+                    let key = job.key.clone();
                     self.last_render_s = Some(status.seconds);
                     self.deep_status = Some(status);
-                    self.last_iterate = Some(job.key.clone());
-                    self.rendered_size = render_size;
                     self.error = None;
                     self.deep = None;
+                    self.mark_shown(&key);
                     recolor = true;
                 }
                 Err(e) => {
@@ -650,15 +1009,14 @@ impl CanvasRenderer {
         // Drawn work for this frame: each batch recolors the whole image.
         let mut drawn_drew = false;
         if self.drawn_job.is_some() {
-            match self.advance_drawn(&device, &queue, doc, &frame, render_size) {
+            match self.advance_drawn(&device, &queue, doc, &frame, target_size) {
                 F32Step::Waiting => {}
                 F32Step::Drew(_) => drawn_drew = true,
                 F32Step::Finished => {
                     if let Some(job) = self.drawn_job.take() {
                         self.last_render_s = Some(job.started.elapsed().as_secs_f64());
-                        self.last_iterate = Some(job.key);
+                        self.mark_shown(&job.key);
                     }
-                    self.rendered_size = render_size;
                     self.progress = None;
                 }
             }
@@ -672,27 +1030,29 @@ impl CanvasRenderer {
                 F32Step::Drew(preview) => f32_drew = Some(preview),
                 F32Step::Finished => {
                     if let Some(job) = self.f32_job.take() {
-                        self.last_render_s = Some(job.started.elapsed().as_secs_f64());
-                        self.last_iterate = Some(job.key);
+                        if !job.shown {
+                            self.last_render_s = Some(job.started.elapsed().as_secs_f64());
+                            self.mark_shown(&job.key);
+                        }
                     }
-                    self.rendered_size = render_size;
                     self.progress = None;
                 }
             }
         }
-        if self.busy() {
+        if self.working() {
             ctx.request_repaint_after(Duration::from_millis(8));
             // Lets `on_submitted_work_done` fire.
             let _ = device.poll(wgpu::PollType::Poll);
         }
 
-        // Recolor (palette edits, cycling) without iterating. f32 batches
-        // color only the rows they wrote, so a color change recolors the
-        // whole image and its preview; deep bands are colored here.
-        let have_image = self.last_iterate.is_some() || self.busy();
+        // Recolor (palette edits, cycling, a pan) without iterating. f32
+        // batches color only the pixels they wrote, so a color change
+        // recolors the whole image and its preview; deep bands are colored
+        // here.
+        let have_image = self.last_iterate.is_some() || self.working();
         if (recolor && have_image && !drawn_drew) || deep_drew {
             let timed = recolor && !deep_drew;
-            self.color_full(&device, &queue, doc, &frame, render_size, timed);
+            self.color_full(&device, &queue, doc, &frame, target_size, timed);
         }
         if recolor && self.f32_job.is_some() {
             self.color_preview(&device, &queue, doc, &frame);
@@ -707,47 +1067,281 @@ impl CanvasRenderer {
                 let _ = device.poll(wgpu::PollType::Poll);
                 if let Some(ms) = timer.try_take_ms() {
                     self.last_gpu_ms = Some(ms);
+                    // A batch's own GPU time sizes the next ones.
+                    if let Some(pixels) = self.timed_batch.take() {
+                        self.sizer.record(pixels, ms);
+                    }
                 }
                 ctx.request_repaint_after(Duration::from_millis(30));
             }
         }
 
-        let full = Some((full_texture, self.full.uv(render_size)));
-        let preview = match (&self.f32_job, self.small.texture) {
-            (Some(job), Some(texture)) => {
-                let done = match job.stage {
-                    F32Stage::Preview(_) => None,
-                    F32Stage::Full(next) => Some(next as f32 / render_size[1].max(1) as f32),
-                };
-                done.map(|d| (texture, self.small.uv(job.preview.map.size), d))
-            }
-            _ => None,
-        };
-        Frame { full, preview }
+        self.layers(&key)
     }
 
-    /// Starts rendering `key`: perturbation when the view is too deep for
-    /// `f32` (or the user forced it), plain `f32` otherwise.
-    fn start(&mut self, doc: &Document, key: &IterateKey, params: &FormulaParams) {
+    /// What to paint for the canvas showing `key`, back to front: the
+    /// stand-in from before a zoom, the preview of the image coming in, and
+    /// the image (transparent where it is not computed yet).
+    fn layers(&self, key: &IterateKey) -> Frame {
+        let canvas = key.canvas_place();
+        let identity = |p: &Place| {
+            let [w, h] = p.map.size.map(f64::from);
+            let [cw, ch] = canvas.map.size.map(f64::from);
+            let (x0, y0) = ((cw - w) * 0.5, (ch - h) * 0.5);
+            [x0, y0, x0 + w, y0 + h]
+        };
+        let mut layers = Vec::new();
+        if let (Some((_, id, cap)), Some(p)) = (&self.stand.texture, &self.stand.place) {
+            if let Some(r) = place(p, &canvas) {
+                layers.push((*id, uv_of(p.map.size, *cap), r));
+            }
+        }
+        if let (Some(job), Some(texture)) = (&self.f32_job, self.small.texture) {
+            if let (F32Stage::Full, Some((preview, p))) = (job.stage, &job.preview) {
+                let r = place(p, &canvas).unwrap_or_else(|| identity(p));
+                layers.push((texture, self.small.uv(preview.map.size), r));
+            }
+        }
+        if let (Some(texture), Some((image, _, _))) = (self.full.texture, &self.image) {
+            let p = image.place();
+            let r = place(&p, &canvas).unwrap_or_else(|| identity(&p));
+            layers.push((texture, self.full.uv(p.map.size), r));
+        }
+        Frame { layers }
+    }
+
+    /// Marks `rects` (`[x0, y0, x1, y1]` in the full target) of the image as
+    /// not computed and paints them transparent, one submission each.
+    fn clear_rects(&mut self, doc: &Document, frame: &ColorFrame, rects: &[[u32; 4]]) {
+        let (Some(target), Some((key, _, _))) = (self.full.target.as_ref(), &self.image) else {
+            return;
+        };
+        let size = key.target_map().size;
+        let device = &self.render_state.device;
+        let queue = &self.render_state.queue;
+        for &[x0, y0, x1, y1] in rects {
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("canvas clear"),
+            });
+            self.shift
+                .clear(device, queue, &mut encoder, target, size, [x0, y0, x1, y1]);
+            self.color.encode_rect(
+                device,
+                queue,
+                &mut encoder,
+                (target.records(), target.output_view(), target.generation()),
+                size,
+                [y0..y1, x0..x1],
+                &doc.colors,
+                frame,
+                None,
+            );
+            queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// Clears the image's margin if it still holds an older image: before
+    /// the margin is rendered or shifted into view.
+    fn clear_stale_margin(&mut self, doc: &Document, frame: &ColorFrame) {
+        if !std::mem::take(&mut self.margin_stale) {
+            return;
+        }
+        let Some((key, _, _)) = &self.image else {
+            return;
+        };
+        let [w, h] = key.target_map().size;
+        let v = key.view();
+        let rects = [
+            [0, 0, w, v.y0],
+            [0, v.y1, w, h],
+            [0, v.y0, v.x0, v.y1],
+            [v.x1, v.y0, w, v.y1],
+        ];
+        self.clear_rects(doc, frame, &rects);
+    }
+
+    /// Moves the image already there when `key` is it moved by whole
+    /// pixels, and queues only the strips the move exposes. False if the
+    /// image must start over.
+    fn try_shift(
+        &mut self,
+        doc: &Document,
+        key: &IterateKey,
+        params: &FormulaParams,
+        mode: PrecisionMode,
+        frame: &ColorFrame,
+    ) -> bool {
+        let Some((old, old_mode, _)) = &self.image else {
+            return false;
+        };
+        if doc.drawn().is_some() || *old_mode != mode || !old.same_but_center(key) {
+            return false;
+        }
+        // `scrnpix`, `whitesq` and random numbers follow the pixel, not the
+        // point: moved pixels would be wrong.
+        if doc.program().uses_pixel_position() {
+            return false;
+        }
+        let Some(d) = pixel_shift(&old.place(), &key.place()) else {
+            return false;
+        };
+        // A preview still coming in is quicker to redo than to move.
+        if self
+            .f32_job
+            .as_ref()
+            .is_some_and(|j| matches!(j.stage, F32Stage::Preview(_)))
+        {
+            return false;
+        }
+        if self.f32_job.is_none() && self.deep.is_none() && self.last_iterate.as_ref() != Some(old)
+        {
+            // An image that stopped on an error.
+            return false;
+        }
+        let deep = if is_deep(mode) {
+            match deep_params(doc, mode, key.target_map()) {
+                Ok(pp) => Some(pp),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
+        let target_params = FormulaParams {
+            map: key.target_map(),
+            ..params.clone()
+        };
+        let shader = match (&deep, &self.f32_job) {
+            (Some(_), _) => None,
+            (None, Some(job)) => Some(job.shader.clone()),
+            (None, None) => {
+                let device = self.render_state.device.clone();
+                match self
+                    .iterate
+                    .shader(&device, &doc.program(), &params.program)
+                {
+                    Ok(s) => Some(s),
+                    Err(_) => return false,
+                }
+            }
+        };
+        // The margin moves into view: it must not show an older image.
+        self.clear_stale_margin(doc, frame);
+        let size = key.target_map().size;
+        let Some(target) = self.full.target.as_mut() else {
+            return false;
+        };
+        if d != [0, 0] {
+            let device = &self.render_state.device;
+            let queue = &self.render_state.queue;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("canvas pan"),
+            });
+            self.shift
+                .shift(device, queue, &mut encoder, target, size, d);
+            queue.submit([encoder.finish()]);
+        }
+        self.thumbnail = None;
+        self.shifts += 1;
+        let view = key.view();
+        match (deep, shader) {
+            (Some(pp), _) => {
+                let center = doc.precise_center.clone();
+                match &mut self.deep {
+                    Some(job) => job.shift(d, key.clone(), pp, center),
+                    None => {
+                        let mut work = Work::none(size, view);
+                        work.shift(d);
+                        self.deep = Some(DeepJob::start(key.clone(), pp, center, work));
+                    }
+                }
+            }
+            (None, Some(shader)) => match &mut self.f32_job {
+                Some(job) => {
+                    job.work.shift(d);
+                    job.key = key.clone();
+                    job.params = target_params;
+                    job.shown = false;
+                }
+                None => {
+                    let mut work = Work::none(size, view);
+                    work.shift(d);
+                    self.f32_job = Some(F32Job {
+                        key: key.clone(),
+                        params: target_params,
+                        preview: None,
+                        shader,
+                        stage: F32Stage::Full,
+                        work,
+                        idle: Arc::new(AtomicBool::new(true)),
+                        batch: None,
+                        started: Instant::now(),
+                        shown: false,
+                    });
+                }
+            },
+            (None, None) => return false,
+        }
+        if self.f32_job.is_some() {
+            self.progress = Some(0.0);
+        }
+        self.image = Some((key.clone(), mode, false));
+        true
+    }
+
+    /// Starts rendering `key` from scratch: perturbation when the view is
+    /// too deep for `f32` (or the user forced it), plain `f32` otherwise.
+    /// The last whole image stays on screen, scaled and moved, until the
+    /// new one covers it.
+    fn start(
+        &mut self,
+        doc: &Document,
+        key: &IterateKey,
+        params: &FormulaParams,
+        mode: PrecisionMode,
+        frame: &ColorFrame,
+    ) {
         self.drawn_job = None;
+        self.thumbnail = None;
+        let size = key.target_map().size;
+        if let (Some((old, _, true)), Some(target)) = (&self.image, self.full.target.as_ref()) {
+            // The frame that shows an image clears its margin.
+            debug_assert!(!self.margin_stale, "a shown image's margin is cleared");
+            if old.source == key.source {
+                let place = old.place();
+                let old_size = place.map.size;
+                self.stand
+                    .capture(&self.render_state, target, old_size, place);
+            }
+        }
+        // Only the visible part is cleared now when the margin comes after
+        // it (`f32`); deep images and drawings clear everything.
+        let defer = key.margin > 0 && !is_deep(mode) && doc.drawn().is_none();
+        let v = key.view();
+        let clear = if defer {
+            [v.x0, v.y0, v.x1, v.y1]
+        } else {
+            [0, 0, size[0], size[1]]
+        };
+        self.image = Some((key.clone(), mode, false));
+        self.margin_stale = false;
+        self.clear_rects(doc, frame, &[clear]);
+        self.margin_stale = defer;
+        let device = self.render_state.device.clone();
+
         if let Some(drawn) = doc.drawn() {
             self.start_drawn(doc, drawn, key, params);
             return;
         }
+        let deep = if is_deep(mode) {
+            deep_params(doc, mode, key.target_map()).map(Some)
+        } else {
+            Ok(None)
+        };
         let auto = PrecisionMode::for_map(&params.map);
-        let mode = match doc.precision {
-            Some(PrecisionMode::CpuBignum) | None => auto,
-            Some(forced) => forced,
-        };
-        let deep = match mode {
-            PrecisionMode::F32 | PrecisionMode::CpuBignum => Ok(None),
-            PrecisionMode::PerturbationF32 | PrecisionMode::PerturbationFloatExp => {
-                let name = doc.builtin().map_or("formula", |t| t.name);
-                let floatexp = mode == PrecisionMode::PerturbationFloatExp;
-                PerturbParams::for_type(name, &params.program, params.map, floatexp).map(Some)
-            }
-        };
-        self.thumbnail = None;
+        let work = Work::whole(size, key.view());
         match deep {
             Ok(Some(pp)) => {
                 self.notice = None;
@@ -756,8 +1350,8 @@ impl CanvasRenderer {
                 self.progress = None;
                 let center = doc.precise_center.clone();
                 match &mut self.deep {
-                    Some(job) => job.retarget(key.clone(), pp, center),
-                    None => self.deep = Some(DeepJob::start(key.clone(), pp, center)),
+                    Some(job) => job.retarget(key.clone(), pp, center, work),
+                    None => self.deep = Some(DeepJob::start(key.clone(), pp, center, work)),
                 }
             }
             Ok(None) | Err(_) => {
@@ -771,29 +1365,41 @@ impl CanvasRenderer {
                     _ => None,
                 };
                 self.precision = PrecisionMode::F32;
+                // A pan's shift is only for images in the same mode.
+                self.image = Some((key.clone(), PrecisionMode::F32, false));
                 self.deep = None;
                 self.deep_status = None;
-                let device = self.render_state.device.clone();
                 match self
                     .iterate
                     .shader(&device, &doc.program(), &params.program)
                 {
                     Ok(shader) => {
                         self.error = None;
-                        let preview_map = params.map.resized(preview_size(params.map.size));
-                        let preview = FormulaParams {
-                            map: preview_map,
+                        let target_params = FormulaParams {
+                            map: key.target_map(),
                             ..params.clone()
+                        };
+                        // The preview covers the visible image only: the
+                        // margin must not delay the first sharp picture.
+                        let preview = FormulaParams {
+                            map: params.map.resized(preview_size(params.map.size)),
+                            ..params.clone()
+                        };
+                        let preview_place = Place {
+                            center: key.center.clone(),
+                            map: preview.map,
                         };
                         self.f32_job = Some(F32Job {
                             key: key.clone(),
-                            params: params.clone(),
-                            preview,
+                            params: target_params,
+                            preview: Some((preview, preview_place)),
                             shader,
                             stage: F32Stage::Preview(0),
+                            work,
                             idle: Arc::new(AtomicBool::new(true)),
                             batch: None,
                             started: Instant::now(),
+                            shown: false,
                         });
                         self.progress = Some(0.0);
                     }
@@ -867,8 +1473,11 @@ impl CanvasRenderer {
         if !dj.idle.load(Ordering::Acquire) {
             return F32Step::Waiting;
         }
-        if let Some((t, units)) = dj.batch.take() {
-            dj.job.record(units, t.elapsed().as_secs_f64() * 1e3);
+        if let Some((t, units, sent)) = dj.batch.take() {
+            match learned(self.frame_no - sent, t) {
+                Learned::Grow => dj.job.grow(),
+                Learned::Took(ms) => dj.job.record(units, ms),
+            }
         }
         if dj.job.is_done() {
             return F32Step::Finished;
@@ -893,12 +1502,14 @@ impl CanvasRenderer {
         dj.idle.store(false, Ordering::Release);
         let flag = Arc::clone(&dj.idle);
         queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
-        dj.batch = Some((Instant::now(), units));
+        dj.batch = Some((Instant::now(), units, self.frame_no));
         self.progress = Some(dj.job.progress());
         F32Step::Drew(false)
     }
 
-    /// Does this frame's share of an f32 image.
+    /// Does this frame's share of an f32 image: a batch of preview rows, or
+    /// up to a batch's worth of rectangles of the image (a pan can expose
+    /// several small strips at once).
     fn advance_f32(
         &mut self,
         device: &wgpu::Device,
@@ -906,51 +1517,129 @@ impl CanvasRenderer {
         doc: &Document,
         frame: &ColorFrame,
     ) -> F32Step {
+        // Once the GPU has finished the visible image, it is shown, and the
+        // margin goes on in the same frame: a drag shifts the image every
+        // frame, and a frame spent only saying so would starve the margin.
+        let visible_finished = self.f32_job.as_ref().is_some_and(|j| {
+            matches!(j.stage, F32Stage::Full)
+                && !j.shown
+                && j.work.visible_done()
+                && j.idle.load(Ordering::Acquire)
+        });
+        if visible_finished {
+            if let Some(job) = self.f32_job.as_mut() {
+                job.shown = true;
+                let (key, seconds) = (job.key.clone(), job.started.elapsed().as_secs_f64());
+                self.last_render_s = Some(seconds);
+                self.mark_shown(&key);
+                self.progress = None;
+            }
+        }
+        // The margin comes next: clear what an older image left there.
+        if self.margin_stale
+            && self
+                .f32_job
+                .as_ref()
+                .is_some_and(|j| j.shown && j.idle.load(Ordering::Acquire))
+        {
+            self.clear_stale_margin(doc, frame);
+        }
         let Some(job) = self.f32_job.as_mut() else {
             return F32Step::Waiting;
         };
         if !job.idle.load(Ordering::Acquire) {
             return F32Step::Waiting;
         }
-        if let Some((t, pixels)) = job.batch.take() {
-            self.sizer.record(pixels, t.elapsed().as_secs_f64() * 1e3);
-        }
-        loop {
-            let (params, target, next, preview) = match job.stage {
-                F32Stage::Preview(next) => (&job.preview, self.small.target.as_ref(), next, true),
-                F32Stage::Full(next) => (&job.params, self.full.target.as_ref(), next, false),
-            };
-            let Some(target) = target else {
-                return F32Step::Waiting;
-            };
-            let [w, h] = params.map.size;
-            if next >= h {
-                match job.stage {
-                    F32Stage::Preview(_) => {
-                        job.stage = F32Stage::Full(0);
-                        continue;
-                    }
-                    F32Stage::Full(_) => return F32Step::Finished,
+        if let Some((t, pixels, sent)) = job.batch.take() {
+            // With GPU timestamps the timer sizes batches (above).
+            if self.timer.is_none() {
+                match learned(self.frame_no - sent, t) {
+                    Learned::Grow => self.sizer.grow(),
+                    Learned::Took(ms) => self.sizer.record(pixels, ms),
                 }
             }
-            let rows = if preview {
-                self.sizer.rows(w)
+        }
+        // The batch: rows of the preview, or rectangles of the image.
+        let (params, target, rects, preview) = match (job.stage, &job.preview) {
+            (F32Stage::Preview(next), Some((preview, _))) => {
+                let [w, h] = preview.map.size;
+                if next >= h {
+                    job.stage = F32Stage::Full;
+                    return F32Step::Drew(true);
+                }
+                let end = (next + self.sizer.rows(w)).min(h);
+                job.stage = F32Stage::Preview(end);
+                let rect = PixRect::new(0, next, w, end);
+                (preview, self.small.target.as_ref(), vec![rect], true)
+            }
+            (F32Stage::Preview(_), None) => {
+                job.stage = F32Stage::Full;
+                return F32Step::Waiting;
+            }
+            (F32Stage::Full, _) => {
+                // At most a sixteenth of the visible image per batch (see
+                // `BatchSizer::rows_capped`), counted in pixels: the strips
+                // a pan exposes are narrow and tall. The margin does not
+                // change how the visible image comes in.
+                let cap = job.key.view().area() / u64::from(BatchSizer::MIN_BATCHES_PER_IMAGE);
+                let budget = self.sizer.pixels().min(cap).max(1);
+                let mut rects = Vec::new();
+                let mut area = 0;
+                while area < budget && rects.len() < MAX_RECTS_PER_BATCH {
+                    let Some(width) = job.work.next_width() else {
+                        break;
+                    };
+                    let width = u64::from(width.max(1));
+                    let rows = ((budget - area) / width).max(1);
+                    // Whole workgroups of rows unless the batch is smaller.
+                    let rows = if rows >= 8 { rows / 8 * 8 } else { rows };
+                    let Some(rect) = job.work.next_batch(rows.min(u64::from(u32::MAX)) as u32)
+                    else {
+                        break;
+                    };
+                    area += rect.area();
+                    rects.push(rect);
+                    // Stop at the end of the visible work: the canvas shows a
+                    // whole image as soon as it can.
+                    if !job.shown && job.work.visible_done() {
+                        break;
+                    }
+                }
+                if rects.is_empty() {
+                    return F32Step::Finished;
+                }
+                (&job.params, self.full.target.as_ref(), rects, false)
+            }
+        };
+        let Some(target) = target else {
+            return F32Step::Waiting;
+        };
+        let image_size = params.map.size;
+        let mut area = 0;
+        let mut timed = false;
+        for (i, rect) in rects.into_iter().enumerate() {
+            // The first rectangle's passes are timed.
+            let writes = if i == 0 {
+                self.timer.as_mut().and_then(GpuTimer::frame_writes)
             } else {
-                self.sizer.rows_capped(w, h)
+                None
             };
-            let end = (next + rows).min(h);
-            let band = Band {
-                rows: next..end,
-                origin: [0, 0],
-            };
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("canvas batch"),
-            });
-            let writes = self.timer.as_mut().and_then(GpuTimer::frame_writes);
+            if writes.is_some() {
+                self.timed_batch = Some(rect.area());
+            }
             let (first, last) = match writes {
                 Some(w) => (Some(w.first), Some(w.last)),
                 None => (None, None),
             };
+            let band = Band {
+                rows: rect.rows(),
+                cols: Some(rect.cols()),
+                origin: [0, 0],
+            };
+            // One rectangle per submission: each pass writes its uniforms.
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("canvas batch"),
+            });
             self.iterate.encode_band(
                 device,
                 queue,
@@ -966,42 +1655,50 @@ impl CanvasRenderer {
             } else {
                 &mut self.color
             };
-            // Only the new rows, and the one above them for distance
-            // shading's seam: the rows before are colored already.
-            color.encode_rows(
+            // Only the new pixels, and the ones next to them for distance
+            // shading's seam: the rest are colored already.
+            let around = rect.grown(image_size);
+            color.encode_rect(
                 device,
                 queue,
                 &mut encoder,
                 (target.records(), target.output_view(), target.generation()),
-                [w, h],
-                next.saturating_sub(1)..end,
+                image_size,
+                [around.rows(), around.cols()],
                 &doc.colors,
                 frame,
                 last,
             );
-            if let Some(timer) = self.timer.as_mut() {
-                timer.resolve(&mut encoder);
+            if i == 0 {
+                if let Some(timer) = self.timer.as_mut() {
+                    timer.resolve(&mut encoder);
+                    timed = true;
+                }
             }
             queue.submit([encoder.finish()]);
+            area += rect.area();
+        }
+        if timed {
             if let Some(timer) = self.timer.as_mut() {
                 timer.after_submit();
             }
-            job.idle.store(false, Ordering::Release);
-            let flag = Arc::clone(&job.idle);
-            queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
-            job.batch = Some((Instant::now(), u64::from(w) * u64::from(end - next)));
-            job.stage = if preview {
-                F32Stage::Preview(end)
-            } else {
-                F32Stage::Full(end)
-            };
-            let full_rows = job.params.map.size[1].max(1);
-            self.progress = Some(match job.stage {
-                F32Stage::Preview(_) => 0.0,
-                F32Stage::Full(r) => r as f32 / full_rows as f32,
-            });
-            return F32Step::Drew(preview);
         }
+        job.idle.store(false, Ordering::Release);
+        let flag = Arc::clone(&job.idle);
+        queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+        job.batch = Some((Instant::now(), area, self.frame_no));
+        if !preview {
+            self.pixels_iterated += area;
+        }
+        if !job.shown {
+            let visible = job.key.view().area().max(1);
+            self.progress = Some(if preview {
+                0.0
+            } else {
+                1.0 - job.work.visible_left() as f32 / visible as f32
+            });
+        }
+        F32Step::Drew(preview)
     }
 
     /// Recolors the full image; `timed` measures the color pass alone.
@@ -1028,6 +1725,9 @@ impl CanvasRenderer {
         } else {
             None
         };
+        if only.is_some() {
+            self.timed_batch = None;
+        }
         self.color.encode(
             device,
             queue,
@@ -1060,6 +1760,9 @@ impl CanvasRenderer {
         let (Some(job), Some(target)) = (&self.f32_job, self.small.target.as_ref()) else {
             return;
         };
+        let Some((preview, _)) = &job.preview else {
+            return;
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("preview recolor"),
         });
@@ -1070,12 +1773,18 @@ impl CanvasRenderer {
             target.records(),
             target.output_view(),
             target.generation(),
-            job.preview.map.size,
+            preview.map.size,
             &doc.colors,
             frame,
             None,
         );
         queue.submit([encoder.finish()]);
+    }
+
+    /// Where the image the canvas last showed whole sits in the target.
+    fn shown_origin(&self) -> [u32; 2] {
+        let m = self.last_iterate.as_ref().map_or(0, |k| k.margin);
+        [m, m]
     }
 
     /// The image last rendered, as 8-bit sRGB RGBA: width, height and pixels.
@@ -1091,10 +1800,11 @@ impl CanvasRenderer {
         if w == 0 || h == 0 {
             return None;
         }
-        let pixels = ff_render::read_output_rgba(
+        let pixels = ff_render::read_output_rgba_at(
             &self.render_state.device,
             &self.render_state.queue,
             target,
+            self.shown_origin(),
             w,
             h,
         );
@@ -1114,10 +1824,11 @@ impl CanvasRenderer {
         let Some(target) = self.full.target.as_ref() else {
             return false;
         };
-        let job = self.thumbnailer.request(
+        let job = self.thumbnailer.request_at(
             &self.render_state.device,
             &self.render_state.queue,
             target,
+            self.shown_origin(),
             self.rendered_size,
             max_dim,
         );
@@ -1150,7 +1861,21 @@ impl CanvasRenderer {
 
     /// How many iterate passes have run (color-only changes must not add any).
     pub fn iterate_dispatches(&self) -> u64 {
-        self.iterate.dispatch_count()
+        self.iterate.dispatch_count() + self.perturb.dispatch_count()
+    }
+
+    /// Pixels the canvas shows that are not computed yet, not counting
+    /// batches already sent to the GPU.
+    pub fn visible_pixels_left(&self) -> u64 {
+        let f32_left = self.f32_job.as_ref().map_or(0, |j| match j.stage {
+            F32Stage::Preview(_) => j.key.view().area(),
+            F32Stage::Full => j.work.visible_left(),
+        });
+        let deep_left = self.deep.as_ref().map_or(0, |j| match j.stage {
+            DeepStage::Reference { .. } => j.key.view().area(),
+            DeepStage::Bands { .. } => j.work.visible_left(),
+        });
+        f32_left + deep_left
     }
 }
 
@@ -1172,8 +1897,13 @@ pub struct CanvasState {
     /// The canvas is a demo's stage: the mouse, trackpad and keys do not
     /// move the view.
     pub locked: bool,
+    /// The margin rendered around the canvas.
+    pub overscan: Overscan,
     /// Where a zoom-box drag started.
     drag_start: Option<Pos2>,
+    /// The part of a pixel panned but not applied yet: pans move the view by
+    /// whole pixels, so the image on screen can be moved instead of redone.
+    pan_carry: [f64; 2],
 }
 
 impl CanvasState {
@@ -1229,6 +1959,17 @@ pub struct CanvasInfo {
 /// Most orbit points traced.
 const ORBIT_POINTS: usize = 2000;
 
+/// Pans `frame` by `(dx, dy)` pixels plus what `carry` held over, in
+/// whole pixels; the rest is held over for the next pan.
+fn pan_whole(frame: &mut LocalFrame, carry: &mut [f64; 2], dx: f64, dy: f64) {
+    let total = [carry[0] + dx, carry[1] + dy];
+    let whole = total.map(f64::round);
+    *carry = [total[0] - whole[0], total[1] - whole[1]];
+    if whole != [0.0, 0.0] {
+        frame.pan(whole[0], whole[1]);
+    }
+}
+
 /// Shows the canvas and applies pan/zoom input to `doc`.
 pub fn canvas_ui(
     ui: &mut egui::Ui,
@@ -1267,7 +2008,12 @@ pub fn canvas_ui(
             || (state.tool == Tool::Pan && response.dragged_by(PointerButton::Primary)));
     if pan_drag {
         let d = response.drag_delta() * ppp;
-        frame.pan(f64::from(d.x), f64::from(d.y));
+        pan_whole(
+            &mut frame,
+            &mut state.pan_carry,
+            f64::from(d.x),
+            f64::from(d.y),
+        );
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if input && state.tool == Tool::Box {
@@ -1318,7 +2064,8 @@ pub fn canvas_ui(
                 match scroll_action(source, unit, [delta.x, delta.y], zoom_modifier) {
                     ScrollAction::Zoom(f) => frame.zoom_at(px, py, f),
                     ScrollAction::Pan(dx, dy) => {
-                        frame.pan(f64::from(dx * ppp), f64::from(dy * ppp));
+                        let (dx, dy) = (f64::from(dx * ppp), f64::from(dy * ppp));
+                        pan_whole(&mut frame, &mut state.pan_carry, dx, dy);
                     }
                     ScrollAction::Ignore => {}
                 }
@@ -1364,7 +2111,9 @@ pub fn canvas_ui(
                     state.zoom_box = None;
                 }
             } else {
-                let step = 0.1 * w.min(h);
+                // Whole pixels, so the image on screen moves instead of
+                // starting over.
+                let step = (0.1 * w.min(h)).round();
                 if i.key_pressed(Key::ArrowLeft) {
                     frame.pan(step, 0.0);
                 }
@@ -1389,22 +2138,15 @@ pub fn canvas_ui(
     painter.rect_filled(rect, 0.0, Color32::BLACK);
     match renderer {
         Some(renderer) => {
-            let shown = renderer.prepare(doc, size_px, ui.ctx());
-            match (shown.preview, shown.full) {
-                (Some((small, small_uv, done)), Some((full, full_uv))) => {
-                    painter.image(small, rect, small_uv, Color32::WHITE);
-                    if done > 0.0 {
-                        let mut part = rect;
-                        part.max.y = rect.min.y + rect.height() * done;
-                        let mut uv = full_uv;
-                        uv.max.y = full_uv.min.y + full_uv.height() * done;
-                        painter.image(full, part, uv, Color32::WHITE);
-                    }
-                }
-                (_, Some((full, uv))) => {
-                    painter.image(full, rect, uv, Color32::WHITE);
-                }
-                _ => {}
+            // The margin is in physical pixels; the canvas may render fewer.
+            let overscan = Overscan {
+                margin: (state.overscan.margin as f32 * state.quality.scale()).round() as u32,
+                ..state.overscan
+            };
+            let shown = renderer.prepare(doc, size_px, overscan, ui.ctx());
+            for (texture, uv, [x0, y0, x1, y1]) in shown.layers {
+                let r = Rect::from_min_max(from_px(x0, y0), from_px(x1, y1));
+                painter.image(texture, r, uv, Color32::WHITE);
             }
             let message = match (&renderer.error, &renderer.notice) {
                 (Some(error), _) => Some((error, Color32::from_rgb(255, 120, 100))),
@@ -1587,6 +2329,7 @@ mod tests {
             run(&mut |e| {
                 let band = Band {
                     rows: rows.clone(),
+                    cols: None,
                     origin: [0, 0],
                 };
                 iterate.encode_band(device, queue, e, &target, &shader, params, &band, None);

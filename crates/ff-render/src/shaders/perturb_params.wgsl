@@ -35,7 +35,11 @@ struct Params {
     zero_len: u32,
     zero_first: u32,
     zero_levels: u32,
-    _pad: u32,
+    col_offset: u32,          // first column of this dispatch
+    col_count: u32,           // columns in this dispatch
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 // A reference orbit value, floatexp: m × 2^e.

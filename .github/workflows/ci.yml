@@ -159,6 +159,24 @@ jobs:
             ./target/release/ff-cli bench-progressive --backend ${{ matrix.backend }} --markdown $limit \
               --center-mag=-0.74364/0.13182/800 --max-iter 20000
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Panning (M8 target the picture follows every frame, p95 under 16.7 ms at 2560x1600; the margin leaves the visible image within 5%)
+        run: |
+          # The app's canvas renderer, dragged 1 to 40 pixels a frame for 60
+          # frames, then new images timed with and without the 128 px margin,
+          # taking turns. Only the macOS runner has a real GPU, so the limits
+          # are enforced there alone.
+          # Software adapters drag a smaller canvas.
+          args="--width 1280 --height 800 --first-image-runs 9"
+          if [ "${{ matrix.backend }}" = "metal" ]; then
+            args="--max-p95-ms 16.7 --first-image-runs 15 --max-visible-slowdown 5"
+          fi
+          {
+            echo
+            ./target/release/ff-cli bench-pan --backend ${{ matrix.backend }} --markdown $args
+            echo
+            ./target/release/ff-cli bench-pan --backend ${{ matrix.backend }} --markdown $args \
+              --center-mag=-0.74364/0.13182/800 --max-iter 20000
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Deep zoom (M4 targets 1e-100 at 1080p with 100k iterations under 10 s, 1e-300 without glitches)
         run: |
           # Only the macOS runner has a real GPU; elsewhere one run without a time limit is enough.

@@ -66,6 +66,18 @@ pub fn read_output_rgba(
     width: u32,
     height: u32,
 ) -> Vec<[f32; 4]> {
+    read_output_rgba_at(device, queue, target, [0, 0], width, height)
+}
+
+/// [`read_output_rgba`] for the `width × height` pixels from `origin` on.
+pub fn read_output_rgba_at(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &RenderTarget,
+    origin: [u32; 2],
+    width: u32,
+    height: u32,
+) -> Vec<[f32; 4]> {
     const BYTES_PER_PIXEL: usize = 8; // Rgba16Float
     let unpadded = width * BYTES_PER_PIXEL as u32;
     let padded =
@@ -83,7 +95,11 @@ pub fn read_output_rgba(
         wgpu::TexelCopyTextureInfo {
             texture: target.output_texture(),
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
+            origin: wgpu::Origin3d {
+                x: origin[0],
+                y: origin[1],
+                z: 0,
+            },
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {

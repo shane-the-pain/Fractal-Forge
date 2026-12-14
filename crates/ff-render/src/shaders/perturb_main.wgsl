@@ -80,16 +80,20 @@ fn c_powu(z: vec2<f32>, d: u32) -> vec2<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= params.size.x || gid.y >= params.row_count) {
+    if (gid.x >= params.col_count || gid.y >= params.row_count) {
         return;
     }
-    let col = gid.x;
+    let col = gid.x + params.col_offset;
     let row = gid.y + params.row_offset;
-    if (row >= params.size.y) {
+    if (col >= params.size.x || row >= params.size.y) {
         return;
     }
     let index = row * params.size.x + col;
-    if ((params.options & OPT_ONLY_GLITCHED) != 0u && (records[index].flags & FLAG_GLITCH) == 0u) {
+    // Glitch correction redoes glitched pixels only, never ones not yet
+    // computed (FLAG_EMPTY sets every bit).
+    let old_flags = records[index].flags;
+    if ((params.options & OPT_ONLY_GLITCHED) != 0u
+        && ((old_flags & FLAG_GLITCH) == 0u || old_flags == FLAG_EMPTY)) {
         return;
     }
     let half_size = vec2<f32>(params.size) * 0.5;

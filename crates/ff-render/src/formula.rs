@@ -31,7 +31,12 @@ impl FormulaParams {
         shader_options(&self.program)
     }
 
-    fn uniform(&self, rows: std::ops::Range<u32>, origin: [u32; 2]) -> ParamsUniform {
+    fn uniform(
+        &self,
+        rows: std::ops::Range<u32>,
+        cols: std::ops::Range<u32>,
+        origin: [u32; 2],
+    ) -> ParamsUniform {
         let p = &self.program;
         let c = |v: ff_core::Complex| [v.re as f32, v.im as f32];
         let [center, step_x, step_y] = self.map.f32_terms();
@@ -61,7 +66,9 @@ impl FormulaParams {
             row_offset: rows.start,
             origin,
             row_end: rows.end,
-            _pad: 0,
+            col_offset: cols.start,
+            col_end: cols.end,
+            _pad: [0; 3],
         }
     }
 }
@@ -103,7 +110,9 @@ struct ParamsUniform {
     row_offset: u32,
     origin: [u32; 2],
     row_end: u32,
-    _pad: u32,
+    col_offset: u32,
+    col_end: u32,
+    _pad: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,6 +128,8 @@ struct ShaderKey {
 pub struct Band {
     /// Rows to compute.
     pub rows: std::ops::Range<u32>,
+    /// Columns to compute; `None` for every column.
+    pub cols: Option<std::ops::Range<u32>>,
     /// Pixel position of the image's top-left corner in the whole picture.
     pub origin: [u32; 2],
 }
@@ -293,6 +304,7 @@ impl FormulaPass {
         let rows = 0..params.map.size[1];
         let band = Band {
             rows,
+            cols: None,
             origin: [0, 0],
         };
         self.encode_band(
@@ -340,7 +352,10 @@ impl FormulaPass {
         }
         let start = band.rows.start.min(h);
         let rows = band.rows.end.min(h).saturating_sub(start);
-        let uniform = params.uniform(start..start + rows, band.origin);
+        let cols = band.cols.clone().unwrap_or(0..w);
+        let col_start = cols.start.min(w);
+        let cols = col_start..cols.end.min(w).max(col_start);
+        let uniform = params.uniform(start..start + rows, cols.clone(), band.origin);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
         let generation = target.generation();
@@ -371,7 +386,7 @@ impl FormulaPass {
         });
         pass.set_pipeline(&shader.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        let (gx, gy) = workgroups_for(w, rows);
+        let (gx, gy) = workgroups_for(cols.end - cols.start, rows);
         if gx > 0 && gy > 0 {
             pass.dispatch_workgroups(gx, gy, 1);
         }
@@ -391,8 +406,8 @@ mod tests {
 
     #[test]
     fn uniform_matches_wgsl_layout() {
-        // See `struct Params` in formula_params.wgsl: 160 bytes.
-        assert_eq!(std::mem::size_of::<ParamsUniform>(), 160);
+        // See `struct Params` in formula_params.wgsl: 176 bytes.
+        assert_eq!(std::mem::size_of::<ParamsUniform>(), 176);
         use std::mem::offset_of;
         assert_eq!(offset_of!(ParamsUniform, step_x), 24);
         assert_eq!(offset_of!(ParamsUniform, step_y), 32);
@@ -406,6 +421,8 @@ mod tests {
         // vec2<u32> aligns to 8 bytes.
         assert_eq!(offset_of!(ParamsUniform, origin), 144);
         assert_eq!(offset_of!(ParamsUniform, row_end), 152);
+        assert_eq!(offset_of!(ParamsUniform, col_offset), 156);
+        assert_eq!(offset_of!(ParamsUniform, col_end), 160);
     }
 
     #[test]
@@ -422,8 +439,9 @@ mod tests {
             program,
             frame: FrameConsts::default(),
         };
-        let u = params.uniform(16..40, [64, 32]);
+        let u = params.uniform(16..40, 8..24, [64, 32]);
         assert_eq!((u.row_offset, u.row_end, u.origin), (16, 40, [64, 32]));
+        assert_eq!((u.col_offset, u.col_end), (8, 24));
         assert_eq!(u.size, [64, 48]);
         assert_eq!(u.options, OPT_INTERIOR_SHORTCUT);
         assert_eq!(u.p[4], [1.5, -2.0]);

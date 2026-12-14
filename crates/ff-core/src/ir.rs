@@ -690,6 +690,15 @@ impl Program {
         }
     }
 
+    /// Whether a pixel's result depends on where it sits in the picture
+    /// (`scrnpix`, `whitesq` or random numbers), not only on its point, so
+    /// pixels cannot be reused when the view moves.
+    pub fn uses_pixel_position(&self) -> bool {
+        self.uses_random()
+            || self.predef(Predef::ScrnPix).is_some()
+            || self.predef(Predef::WhiteSq).is_some()
+    }
+
     /// Whether the program reads `rand` or calls `srand`.
     pub fn uses_random(&self) -> bool {
         if self.predef(Predef::Rand).is_some() {

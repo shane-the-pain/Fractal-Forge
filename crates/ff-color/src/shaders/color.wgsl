@@ -26,6 +26,10 @@ struct ColorParams {
     options: u32,           // OPT_*
     row_offset: u32,        // first row this dispatch colors (gid.y counts from it)
     row_end: u32,           // end of its rows (whole workgroups overshoot)
+    col_offset: u32,        // first column this dispatch colors (gid.x counts from it)
+    col_end: u32,           // end of its columns
+    _pad0: u32,
+    _pad1: u32,
 }
 
 struct Record {
@@ -41,6 +45,7 @@ const MODE_LOG: u32 = 2u;
 const MODE_DISTANCE: u32 = 3u;
 const OPT_EDGES: u32 = 1u;
 const FLAG_ESCAPED: u32 = 1u;
+const FLAG_EMPTY: u32 = 4294967295u;  // a pixel not computed yet: left transparent
 const COUNT_SHIFT: u32 = 10u;
 const PI: f32 = 3.14159265358979;
 const COLORS: f32 = 256.0;
@@ -143,7 +148,7 @@ fn iter_at(x: i32, y: i32) -> f32 {
     let xx = u32(clamp(x, 0, i32(params.size.x) - 1));
     let yy = u32(clamp(y, 0, i32(params.size.y) - 1));
     let r = records[yy * params.size.x + xx];
-    if ((r.flags & FLAG_ESCAPED) == 0u) {
+    if ((r.flags & FLAG_ESCAPED) == 0u || r.flags == FLAG_EMPTY) {
         return -1.0;
     }
     return r.iter;
@@ -189,12 +194,17 @@ fn gradient_color(t: f32) -> vec3<f32> {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = gid.y + params.row_offset;
-    if (gid.x >= params.size.x || row >= params.size.y || row >= params.row_end) {
+    let col = gid.x + params.col_offset;
+    if (col >= params.size.x || col >= params.col_end || row >= params.size.y || row >= params.row_end) {
         return;
     }
-    let x = i32(gid.x);
+    let x = i32(col);
     let y = i32(row);
-    let rec = records[row * params.size.x + gid.x];
+    let rec = records[row * params.size.x + col];
+    if (rec.flags == FLAG_EMPTY) {
+        textureStore(output, vec2<i32>(x, y), vec4<f32>(0.0));
+        return;
+    }
     let escaped = (rec.flags & FLAG_ESCAPED) != 0u;
     let d = vec2<f32>(rec.data0, rec.data1);
     var color: vec3<f32>;

@@ -374,7 +374,11 @@ impl ForgeApp {
         let doc = Document::default();
         let mut history = History::new(&doc);
         history.limit = settings.history_len();
-        let view = CanvasState::new(settings.tool, settings.quality, settings.crosshair);
+        let mut view = CanvasState::new(settings.tool, settings.quality, settings.crosshair);
+        view.overscan = crate::canvas::Overscan {
+            margin: settings.overscan,
+            deep: settings.overscan_deep,
+        };
         Self {
             dock: default_dock(),
             doc,
@@ -1517,6 +1521,27 @@ impl ForgeApp {
                             }
                         });
                         ui.end_row();
+                        ui.label("Render ahead of a pan").on_hover_text(
+                            "A margin rendered around the canvas after the image, so \
+                                 the start of a drag shows pixels already there",
+                        );
+                        ui.horizontal(|ui| {
+                            for m in crate::canvas::OVERSCAN_CHOICES {
+                                let label = if m == 0 {
+                                    "Off".to_owned()
+                                } else {
+                                    format!("{m} px")
+                                };
+                                changed |= ui
+                                    .radio_value(&mut self.view.overscan.margin, m, label)
+                                    .changed();
+                            }
+                            changed |= ui
+                                .checkbox(&mut self.view.overscan.deep, "Deep zoom too")
+                                .on_hover_text("Adds 15 to 30% to every deep-zoom image")
+                                .changed();
+                        });
+                        ui.end_row();
                         ui.label("Left-drag on the canvas");
                         ui.horizontal(|ui| {
                             for t in [Tool::Box, Tool::Click, Tool::Pan] {
@@ -1642,6 +1667,8 @@ impl ForgeApp {
         self.show_settings = open;
         if changed {
             self.settings.quality = self.view.quality;
+            self.settings.overscan = self.view.overscan.margin;
+            self.settings.overscan_deep = self.view.overscan.deep;
             self.settings.tool = self.view.tool;
             self.settings.crosshair = self.view.crosshair;
             self.settings.julia_preview = self.julia_preview;

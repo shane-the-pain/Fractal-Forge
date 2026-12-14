@@ -27,6 +27,8 @@ pub struct RenderTarget {
     capacity: (u32, u32),
     generation: u64,
     records: wgpu::Buffer,
+    /// A second record buffer for [`crate::ShiftPass`], made on first use.
+    spare: Option<wgpu::Buffer>,
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
 }
@@ -35,15 +37,7 @@ impl RenderTarget {
     /// Allocates a target able to hold `width × height` pixels.
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let (width, height) = (width.max(1), height.max(1));
-        let records = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pixel records"),
-            size: Self::records_bytes(width, height),
-            // COPY_DST: an image rendered on another device is copied in.
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let records = Self::records_buffer(device, width, height);
         let output = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("color output"),
             size: wgpu::Extent3d {
@@ -66,9 +60,37 @@ impl RenderTarget {
             capacity: (width, height),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             records,
+            spare: None,
             output,
             output_view,
         }
+    }
+
+    fn records_buffer(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pixel records"),
+            size: Self::records_bytes(width, height),
+            // COPY_DST: an image rendered on another device is copied in.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// The second record buffer, made now if it was not yet.
+    pub(crate) fn take_spare(&mut self, device: &wgpu::Device) -> wgpu::Buffer {
+        let (w, h) = self.capacity;
+        self.spare
+            .take()
+            .unwrap_or_else(|| Self::records_buffer(device, w, h))
+    }
+
+    /// Makes `records` the record buffer, keeping the old one as the spare.
+    /// Passes see a new [`Self::generation`], so they bind the new buffer.
+    pub(crate) fn swap_records(&mut self, records: wgpu::Buffer) {
+        self.spare = Some(std::mem::replace(&mut self.records, records));
+        self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bytes needed for `width × height` records.
@@ -94,7 +116,8 @@ impl RenderTarget {
         width <= self.capacity.0 && height <= self.capacity.1
     }
 
-    /// Unique per allocation; lets passes cache bind groups.
+    /// Unique per allocation (and per [`crate::ShiftPass::shift`]); lets
+    /// passes cache bind groups.
     pub fn generation(&self) -> u64 {
         self.generation
     }
