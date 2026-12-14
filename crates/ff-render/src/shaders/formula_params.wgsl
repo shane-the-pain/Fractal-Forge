@@ -30,11 +30,22 @@ struct Params {
     row_offset: u32,          // first row of this dispatch (images render in bands)
     origin: vec2<u32>,        // this image's top-left pixel in the whole picture (tiles)
     row_end: u32,             // end of this dispatch's rows (whole workgroups overshoot)
-    _pad: u32,
+    col_offset: u32,          // first column of this dispatch (strips exposed by a pan)
+    col_end: u32,             // end of this dispatch's columns
+    _pad0: u32,
+    ring: vec2<u32>,          // where pixel (0, 0) is kept: the records wrap around
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> records: array<Record>;
+
+// The record that holds pixel (col, row): the records wrap around from the
+// ring origin (RenderTarget::ring), which a pan moves.
+fn record_index(col: u32, row: u32) -> u32 {
+    let x = (col + params.ring.x) % params.size.x;
+    let y = (row + params.ring.y) % params.size.y;
+    return y * params.size.x + x;
+}
 
 // ff_core::PixelMap::pixel_f32
 fn pixel_coord(col: u32, row: u32) -> vec2<f32> {

@@ -24,7 +24,7 @@ mod pass;
 
 pub use gradient::{Gradient, GradientError, Stop};
 pub use palette::{eight_to_six, six_to_eight, Blend, Palette, RandomStyle};
-pub use pass::{ColorFrame, ColorMode, ColorPass, ColorSettings, PALETTE_LEN};
+pub use pass::{ColorFrame, ColorMode, ColorPass, ColorSettings, ColorTarget, PALETTE_LEN};
 
 /// Converts an sRGB-encoded channel value in `0.0..=1.0` to 8 bits.
 pub fn to_u8(v: f32) -> u8 {

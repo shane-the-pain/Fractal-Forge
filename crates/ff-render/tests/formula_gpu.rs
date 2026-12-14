@@ -489,6 +489,7 @@ fn bands_and_tiles_match_the_whole_image() {
     while row < h {
         let band = Band {
             rows: row..(row + 9).min(h),
+            cols: None,
             origin: [0, 0],
         };
         let mut encoder =
@@ -525,6 +526,7 @@ fn bands_and_tiles_match_the_whole_image() {
             let target = RenderTarget::new(&device, cw, ch);
             let band = Band {
                 rows: 0..ch,
+                cols: None,
                 origin: [x0, y0],
             };
             let mut encoder =
@@ -560,4 +562,196 @@ fn bands_and_tiles_match_the_whole_image() {
         "{differ} of {} tiled pixels differ",
         whole.len()
     );
+}
+
+/// A pan reuses pixels (docs/specs/smooth-navigation.md): shifting an image
+/// by whole pixels and computing only the strips the move exposes (column
+/// bands) gives the image a fresh render of the moved view gives, except
+/// where the moved centre's rounding to `f32` changes a chaotic pixel.
+/// Clearing marks pixels as not computed.
+#[test]
+fn shifted_images_match_fresh_renders() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let t = BUILTIN_TYPES
+        .iter()
+        .find(|t| t.name == "mandel")
+        .expect("mandel");
+    let (program, params) = builtin_case(t, "mandel", [96, 70], 200);
+    let device = gpu.ctx.device.clone();
+    let queue = gpu.ctx.queue.clone();
+    let shader = gpu
+        .pass
+        .shader(&device, &program, &params.program)
+        .expect("shader");
+    let shift = ff_render::ShiftPass::new(&device);
+    let [w, h] = params.map.size;
+    let mut target = RenderTarget::new(&device, w, h);
+    let run = |gpu: &mut Gpu, target: &RenderTarget, params: &FormulaParams, band: Band| {
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        gpu.pass.encode_band(
+            &device,
+            &queue,
+            &mut encoder,
+            target,
+            &shader,
+            params,
+            &band,
+            None,
+        );
+        queue.submit([encoder.finish()]);
+    };
+    let all = Band {
+        rows: 0..h,
+        cols: None,
+        origin: [0, 0],
+    };
+    run(&mut gpu, &target, &params, all.clone());
+
+    for (dx, dy) in [(13i32, -7i32), (-30, 11), (0, 5), (4, 0)] {
+        let m = params.map;
+        let moved = FormulaParams {
+            map: PixelMap {
+                center: m.center - m.step_x.scale(f64::from(dx)) + m.step_y.scale(f64::from(dy)),
+                ..m
+            },
+            ..params.clone()
+        };
+        let fresh = gpu.records(&program, &moved);
+
+        // Shift the image already there (twice over, so the second shift
+        // starts from a ring origin that is not [0, 0]), clear the strips it
+        // exposes, then compute them: whole columns on the side it moved
+        // away from, then the rows left.
+        let mut target2 = RenderTarget::new(&device, w, h);
+        let back = [-dx / 2 - 3, dy / 3 + 2];
+        let before_params = FormulaParams {
+            map: PixelMap {
+                center: m.center + m.step_x.scale(f64::from(back[0]))
+                    - m.step_y.scale(f64::from(back[1])),
+                ..m
+            },
+            ..params.clone()
+        };
+        run(&mut gpu, &target2, &before_params, all.clone());
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let exposed = shift.shift(&device, &mut encoder, &mut target2, [w, h], back);
+        queue.submit([encoder.finish()]);
+        for rect in exposed {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            shift.clear(&device, &queue, &mut encoder, &target2, [w, h], rect);
+            queue.submit([encoder.finish()]);
+            let [x0, y0, x1, y1] = rect;
+            let band = Band {
+                rows: y0..y1,
+                cols: Some(x0..x1),
+                origin: [0, 0],
+            };
+            run(&mut gpu, &target2, &params, band);
+        }
+        assert_ne!(target2.ring(), [0, 0], "a shift moves the ring origin");
+        let original = read_records(&device, &queue, &target2, w, h);
+
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let exposed = shift.shift(&device, &mut encoder, &mut target2, [w, h], [dx, dy]);
+        queue.submit([encoder.finish()]);
+        for &rect in &exposed {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            shift.clear(&device, &queue, &mut encoder, &target2, [w, h], rect);
+            queue.submit([encoder.finish()]);
+        }
+        let shifted = read_records(&device, &queue, &target2, w, h);
+        let (cx0, cx1) = if dx >= 0 {
+            (0, dx as u32)
+        } else {
+            (w - (-dx) as u32, w)
+        };
+        let (ry0, ry1) = if dy >= 0 {
+            (0, dy as u32)
+        } else {
+            (h - (-dy) as u32, h)
+        };
+        for r in 0..h {
+            for c in 0..w {
+                let is_exposed = (cx0..cx1).contains(&c) || (ry0..ry1).contains(&r);
+                let rec = shifted[(r * w + c) as usize];
+                assert_eq!(rec.is_empty(), is_exposed, "({c}, {r}) after ({dx}, {dy})");
+                if !is_exposed {
+                    // A pixel that stays is the one `d` back, unchanged.
+                    let (oc, or) = (c as i32 - dx, r as i32 - dy);
+                    let was = original[(or as u32 * w + oc as u32) as usize];
+                    let bits =
+                        |r: PixelRecord| (r.iter.to_bits(), r.data.map(f32::to_bits), r.flags);
+                    assert_eq!(bits(rec), bits(was), "({c}, {r}) after ({dx}, {dy})");
+                }
+            }
+        }
+        if cx1 > cx0 {
+            let band = Band {
+                rows: 0..h,
+                cols: Some(cx0..cx1),
+                origin: [0, 0],
+            };
+            run(&mut gpu, &target2, &moved, band);
+        }
+        if ry1 > ry0 {
+            let band = Band {
+                rows: ry0..ry1,
+                cols: Some(0..w),
+                origin: [0, 0],
+            };
+            run(&mut gpu, &target2, &moved, band);
+        }
+        let reused = read_records(&device, &queue, &target2, w, h);
+        assert!(reused.iter().all(|r| !r.is_empty()), "pixels left out");
+        let differ = reused
+            .iter()
+            .zip(&fresh)
+            .filter(|(a, b)| a.count() != b.count())
+            .count();
+        assert!(
+            differ * 200 <= fresh.len(),
+            "({dx}, {dy}): {differ} of {} pixels differ from a fresh render",
+            fresh.len()
+        );
+    }
+
+    // Clearing a rectangle marks exactly its pixels.
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    shift.clear(
+        &device,
+        &queue,
+        &mut encoder,
+        &target,
+        [w, h],
+        [10, 20, 30, 25],
+    );
+    queue.submit([encoder.finish()]);
+    let cleared = read_records(&device, &queue, &target, w, h);
+    for r in 0..h {
+        for c in 0..w {
+            let inside = (10..30).contains(&c) && (20..25).contains(&r);
+            assert_eq!(
+                cleared[(r * w + c) as usize].is_empty(),
+                inside,
+                "({c}, {r})"
+            );
+        }
+    }
+    // A shift swaps the output texture, so the target's generation moves
+    // on, and the records stay where they are.
+    let before = target.generation();
+    let records = target.records().clone();
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    shift.shift(&device, &mut encoder, &mut target, [w, h], [1, 1]);
+    queue.submit([encoder.finish()]);
+    assert_ne!(target.generation(), before);
+    assert_eq!(target.records(), &records);
+    assert_eq!(target.ring(), [w - 1, h - 1]);
 }

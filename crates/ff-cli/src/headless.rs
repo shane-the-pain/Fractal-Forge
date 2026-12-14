@@ -1001,6 +1001,7 @@ impl HeadlessRenderer {
                     let end = (next + rows).min(h);
                     let band = Band {
                         rows: next..end,
+                        cols: None,
                         origin: [0, 0],
                     };
                     let t = Instant::now();

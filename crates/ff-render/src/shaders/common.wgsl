@@ -23,6 +23,7 @@ const FLAG_MAX_ITER: u32 = 2u;
 const FLAG_GLITCH: u32 = 4u;
 const FLAG_PERIOD: u32 = 8u;
 const FLAG_INTERIOR_SHORTCUT: u32 = 16u;
+const FLAG_EMPTY: u32 = 4294967295u;  // the whole flags word of a pixel not computed yet
 const ROOT_SHIFT: u32 = 5u;
 const ROOT_MASK: u32 = 31u;
 const COUNT_SHIFT: u32 = 10u;
