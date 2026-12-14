@@ -159,7 +159,7 @@ jobs:
             ./target/release/ff-cli bench-progressive --backend ${{ matrix.backend }} --markdown $limit \
               --center-mag=-0.74364/0.13182/800 --max-iter 20000
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Panning (M8 target the picture follows every frame, p95 under 16.7 ms at 2560x1600; the margin leaves the visible image within 5%)
+      - name: Panning (M8 target the picture follows every frame, p95 under 16.7 ms at 2560x1600; the margin leaves the visible image within 5%; deep drags keep their reference, strips within 250 ms, a preview within 100 ms of a zoom)
         run: |
           # The app's canvas renderer, dragged 1 to 40 pixels a frame for 60
           # frames, then new images timed with and without the 128 px margin,
@@ -178,6 +178,26 @@ jobs:
             echo
             ./target/release/ff-cli bench-pan --backend ${{ matrix.backend }} --markdown $args \
               --center-mag=-0.74364/0.13182/800 --max-iter 20000
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          # Deep panning (M8b): MinibrotE100, 1e-100 deep, dragged with the
+          # margin and without it, then zoomed. No drag may compute a
+          # reference orbit, on any adapter; the time limits hold on the
+          # macOS runner alone, and software adapters drag a smaller canvas.
+          # The first run also times new deep images with and without the
+          # margin, for the margin's cost per image.
+          deep="--width 960 --height 540"
+          first="--first-image-runs 1"
+          if [ "${{ matrix.backend }}" = "metal" ]; then
+            deep="--width 1920 --height 1080 --max-p95-ms 16.7 --max-gap-ms 250 --max-preview-ms 100"
+            first="--first-image-runs 3"
+          fi
+          {
+            echo
+            ./target/release/ff-cli bench-pan crates/ff-cli/tests/fixtures/m4.par MinibrotE100 \
+              --backend ${{ matrix.backend }} --markdown --no-references $deep $first
+            echo
+            ./target/release/ff-cli bench-pan crates/ff-cli/tests/fixtures/m4.par MinibrotE100 \
+              --backend ${{ matrix.backend }} --markdown --no-references $deep --margin 0
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Deep zoom (M4 targets 1e-100 at 1080p with 100k iterations under 10 s, 1e-300 without glitches)
         run: |

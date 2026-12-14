@@ -269,7 +269,8 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         frames: usize,
         /// Drags, each from a new image; the limits apply to the median over
-        /// them of the 95th-percentile frame and of the longest gap.
+        /// them of the 95th-percentile frame, the longest gap and the
+        /// preview's time.
         #[arg(long, default_value_t = 1)]
         drag_runs: usize,
         /// GPU backend: auto, vulkan, metal, dx12 or gl.
@@ -284,6 +285,11 @@ enum Command {
         /// Exit with an error if a reference orbit is computed during the drag.
         #[arg(long)]
         no_references: bool,
+        /// Exit with an error if, after the zoom that follows the drag, a
+        /// preview of the new image takes longer than this many milliseconds
+        /// to show (or never shows).
+        #[arg(long)]
+        max_preview_ms: Option<f64>,
         /// Also time new images from scratch this many times with the margin
         /// and as many without it, taking turns (0 skips this).
         #[arg(long, default_value_t = 0)]
@@ -1351,6 +1357,7 @@ fn run(cli: Cli) -> Result<()> {
             max_p95_ms,
             max_gap_ms,
             no_references,
+            max_preview_ms,
             first_image_runs,
             max_visible_slowdown,
             markdown,
@@ -1407,6 +1414,17 @@ fn run(cli: Cli) -> Result<()> {
             let references: u64 = report.drags.iter().map(|d| d.references).sum();
             if no_references && references > 0 {
                 bail!("{references} reference orbits were computed during the drags");
+            }
+            if let Some(limit) = max_preview_ms {
+                if report.drags.iter().any(|d| d.preview_ms.is_none()) {
+                    bail!("the zoomed image came in without a preview");
+                }
+                let ms = report.median(|d| d.preview_ms.unwrap_or(f64::INFINITY));
+                if ms > limit {
+                    bail!(
+                        "the preview showed {ms:.0} ms after the zoom{of_drags}, over the {limit} ms limit"
+                    );
+                }
             }
             if let (Some(limit), Some(s)) =
                 (max_visible_slowdown, pan::visible_slowdown(&report.first))

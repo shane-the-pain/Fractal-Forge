@@ -773,12 +773,7 @@ fn a_pan_after_an_error_starts_over() {
     doc.sync_precise_center();
     r.prepare(&doc, SIZE, os, &ctx);
     // The reference orbit's thread stops without a result.
-    let (tx, rx) = mpsc::channel();
-    drop(tx);
-    r.deep.as_mut().expect("a deep image").stage = DeepStage::Reference {
-        rx,
-        only_glitched: false,
-    };
+    r.deep.as_mut().expect("a deep image").lose_orbit();
     r.prepare(&doc, SIZE, os, &ctx);
     assert!(r.error.is_some(), "the image stopped on an error");
     assert!(!r.working());

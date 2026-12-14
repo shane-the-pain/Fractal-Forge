@@ -628,6 +628,12 @@ impl PerturbPass {
         self.dispatches
     }
 
+    /// Counts uploads: a caller that notes it after uploading a reference
+    /// can tell later whether the pass still holds that one.
+    pub fn upload_generation(&self) -> u64 {
+        self.upload_generation
+    }
+
     /// Dispatches every band of the image, one submission each, and waits.
     fn run_bands(
         &mut self,
