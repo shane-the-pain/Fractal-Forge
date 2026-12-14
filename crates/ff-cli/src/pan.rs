@@ -178,7 +178,8 @@ pub fn print(report: &Report, markdown: bool) {
     }
     if n > 1 {
         println!(
-            "over the {n} drags: median p95 {:.2} ms, median longest gap {:.0} ms",
+            "over the {n} drags: median frame {:.2} ms, median p95 {:.2} ms, median longest gap {:.0} ms",
+            report.median(|d| percentile(&d.frame_ms, 0.5)),
             report.median(p95),
             report.median(|d| d.longest_behind_ms)
         );
@@ -215,7 +216,8 @@ pub fn print(report: &Report, markdown: bool) {
         if n > 1 {
             println!();
             println!(
-                "Over the {n} drags: median p95 {:.2} ms, median longest gap {:.0} ms",
+                "Over the {n} drags: median frame {:.2} ms, median p95 {:.2} ms, median longest gap {:.0} ms",
+                report.median(|d| percentile(&d.frame_ms, 0.5)),
                 report.median(p95),
                 report.median(|d| d.longest_behind_ms)
             );

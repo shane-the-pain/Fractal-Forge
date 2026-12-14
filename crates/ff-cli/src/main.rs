@@ -269,13 +269,16 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         frames: usize,
         /// Drags, each from a new image; the limits apply to the median over
-        /// them of the 95th-percentile frame, the longest gap and the
-        /// preview's time.
+        /// them of the median and 95th-percentile frames, the longest gap and
+        /// the preview's time.
         #[arg(long, default_value_t = 1)]
         drag_runs: usize,
         /// GPU backend: auto, vulkan, metal, dx12 or gl.
         #[arg(long, default_value = "auto")]
         backend: BackendChoice,
+        /// Exit with an error if the median frame exceeds this many milliseconds.
+        #[arg(long)]
+        max_median_ms: Option<f64>,
         /// Exit with an error if the 95th-percentile frame exceeds this many milliseconds.
         #[arg(long)]
         max_p95_ms: Option<f64>,
@@ -1354,6 +1357,7 @@ fn run(cli: Cli) -> Result<()> {
             frames,
             drag_runs,
             backend,
+            max_median_ms,
             max_p95_ms,
             max_gap_ms,
             no_references,
@@ -1395,6 +1399,12 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 String::new()
             };
+            let median = report.median(|d| pan::percentile(&d.frame_ms, 0.5));
+            if let Some(limit) = max_median_ms {
+                if median > limit {
+                    bail!("median frame {median:.2} ms{of_drags} exceeds the {limit} ms limit");
+                }
+            }
             let p95 = report.median(pan::p95);
             if let Some(limit) = max_p95_ms {
                 if p95 > limit {
