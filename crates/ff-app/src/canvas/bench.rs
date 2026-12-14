@@ -280,6 +280,9 @@ mod tests {
 
     #[test]
     fn at_sixty_frames_a_second_batches_stay_big() {
+        // Its frame count is for a GPU of its own: on Windows' software
+        // adapter, the deep tests running beside it doubled it.
+        crate::test_gpu::alone();
         let Some(gpu) = crate::test_gpu::gpu() else {
             return;
         };
