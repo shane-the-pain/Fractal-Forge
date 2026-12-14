@@ -301,6 +301,13 @@ enum Command {
         /// percent longer with the margin (the median of the rounds' ratios).
         #[arg(long)]
         max_visible_slowdown: Option<f64>,
+        /// Report a missed time limit (the --max-*-ms limits and
+        /// --max-visible-slowdown) as a warning, and as a GitHub Actions
+        /// annotation, instead of exiting with an error. A reference orbit
+        /// computed during the drags (with --no-references), or a zoom with
+        /// no preview (with --max-preview-ms), is still an error.
+        #[arg(long)]
+        timing_warnings: bool,
         /// Also print the result as Markdown (for CI job summaries).
         #[arg(long)]
         markdown: bool,
@@ -1388,6 +1395,7 @@ fn run(cli: Cli) -> Result<()> {
             max_preview_ms,
             first_image_runs,
             max_visible_slowdown,
+            timing_warnings,
             markdown,
         } => {
             if max_visible_slowdown.is_some() && first_image_runs == 0 {
@@ -1418,54 +1426,28 @@ fn run(cli: Cli) -> Result<()> {
             )
             .map_err(anyhow::Error::msg)?;
             pan::print(&report, markdown);
-            let of_drags = if drag_runs > 1 {
-                format!(" (the median of {drag_runs} drags)")
-            } else {
-                String::new()
-            };
-            let median = report.median(|d| pan::percentile(&d.frame_ms, 0.5));
-            if let Some(limit) = max_median_ms {
-                if median > limit {
-                    bail!("median frame {median:.2} ms{of_drags} exceeds the {limit} ms limit");
-                }
-            }
-            let p95 = report.median(pan::p95);
-            if let Some(limit) = max_p95_ms {
-                if p95 > limit {
-                    bail!(
-                        "95th-percentile frame {p95:.2} ms{of_drags} exceeds the {limit} ms limit"
-                    );
-                }
-            }
-            let gap = report.median(|d| d.longest_behind_ms);
-            if let Some(limit) = max_gap_ms {
-                if gap > limit {
-                    bail!(
-                        "the canvas lacked part of the image for {gap:.0} ms{of_drags}, over the {limit} ms limit"
-                    );
-                }
-            }
             let references: u64 = report.drags.iter().map(|d| d.references).sum();
             if no_references && references > 0 {
                 bail!("{references} reference orbits were computed during the drags");
             }
-            if let Some(limit) = max_preview_ms {
-                if report.drags.iter().any(|d| d.preview_ms.is_none()) {
-                    bail!("the zoomed image came in without a preview");
-                }
-                let ms = report.median(|d| d.preview_ms.unwrap_or(f64::INFINITY));
-                if ms > limit {
-                    bail!(
-                        "the preview showed {ms:.0} ms after the zoom{of_drags}, over the {limit} ms limit"
-                    );
-                }
+            if max_preview_ms.is_some() && report.drags.iter().any(|d| d.preview_ms.is_none()) {
+                bail!("the zoomed image came in without a preview");
             }
-            if let (Some(limit), Some(s)) =
-                (max_visible_slowdown, pan::visible_slowdown(&report.first))
-            {
-                if s > limit {
-                    bail!("the visible image took {s:.1}% longer with the margin, over the {limit}% limit");
+            let limits = pan::TimeLimits {
+                median_ms: max_median_ms,
+                p95_ms: max_p95_ms,
+                gap_ms: max_gap_ms,
+                preview_ms: max_preview_ms,
+                visible_slowdown: max_visible_slowdown,
+            };
+            let missed = pan::missed_limits(&report, &limits);
+            if timing_warnings {
+                for m in &missed {
+                    println!("warning: {m} (with --timing-warnings, not an error)");
+                    eprintln!("::warning title=Panning time limit::{m}");
                 }
+            } else if !missed.is_empty() {
+                bail!("{}", missed.join("; "));
             }
         }
         Command::BenchDeep {
