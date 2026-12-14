@@ -12,25 +12,37 @@ use toml::Spanned;
 use super::{Condition, Expect, ExplainBlock, Glossary, GlossaryEntry, LearnError, Link, ALWAYS};
 use crate::demo::{line_column, parse_text, Piece};
 
-type Val<'i> = Spanned<DeValue<'i>>;
+pub(super) type Val<'i> = Spanned<DeValue<'i>>;
 
 /// A TOML key or string as `&str`.
-fn st(s: &str) -> &str {
+pub(super) fn st(s: &str) -> &str {
     s
 }
 
-struct Reader<'s> {
-    text: &'s str,
-    file: Option<String>,
-    errors: Vec<LearnError>,
+pub(super) struct Reader<'s> {
+    pub(super) text: &'s str,
+    pub(super) file: Option<String>,
+    pub(super) errors: Vec<LearnError>,
+    /// Where in `text` the spans count from: a TOML header read on its own
+    /// (a guide page's) starts part way into the file.
+    pub(super) base: usize,
 }
 
-impl Reader<'_> {
-    fn error(&mut self, span: Range<usize>, message: impl Into<String>) {
-        let (line, column) = if span.start == 0 && span.end == 0 {
+impl<'s> Reader<'s> {
+    pub(super) fn new(file: Option<&str>, text: &'s str) -> Self {
+        Self {
+            text,
+            file: file.map(str::to_string),
+            errors: Vec::new(),
+            base: 0,
+        }
+    }
+
+    pub(super) fn error(&mut self, span: Range<usize>, message: impl Into<String>) {
+        let (line, column) = if span.start == 0 && span.end == 0 && self.base == 0 {
             (0, 0)
         } else {
-            line_column(self.text, span.start)
+            line_column(self.text, self.base + span.start)
         };
         self.errors.push(LearnError {
             file: self.file.clone(),
@@ -40,7 +52,7 @@ impl Reader<'_> {
         });
     }
 
-    fn string(&mut self, v: &Val<'_>, what: &str) -> Option<String> {
+    pub(super) fn string(&mut self, v: &Val<'_>, what: &str) -> Option<String> {
         match v.get_ref() {
             DeValue::String(s) if !s.trim().is_empty() => Some(s.to_string()),
             DeValue::String(_) => {
@@ -57,7 +69,7 @@ impl Reader<'_> {
         }
     }
 
-    fn integer(&mut self, v: &Val<'_>, what: &str) -> Option<i64> {
+    pub(super) fn integer(&mut self, v: &Val<'_>, what: &str) -> Option<i64> {
         match v.get_ref() {
             DeValue::Integer(i) => {
                 let n = i64::from_str_radix(i.as_str(), i.radix()).ok();
@@ -76,7 +88,7 @@ impl Reader<'_> {
         }
     }
 
-    fn number(&mut self, v: &Val<'_>, what: &str) -> Option<f64> {
+    pub(super) fn number(&mut self, v: &Val<'_>, what: &str) -> Option<f64> {
         let n = match v.get_ref() {
             DeValue::Integer(i) => i64::from_str_radix(i.as_str(), i.radix())
                 .ok()
@@ -94,7 +106,7 @@ impl Reader<'_> {
     }
 
     /// A value a fact is compared with.
-    fn value(&mut self, v: &Val<'_>, what: &str) -> Option<Value> {
+    pub(super) fn value(&mut self, v: &Val<'_>, what: &str) -> Option<Value> {
         Some(match v.get_ref() {
             DeValue::String(s) => Value::Text(s.to_string()),
             DeValue::Boolean(b) => Value::Bool(*b),
@@ -114,7 +126,7 @@ impl Reader<'_> {
         })
     }
 
-    fn table<'t, 'i>(&mut self, v: &'t Val<'i>, what: &str) -> Option<&'t DeTable<'i>> {
+    pub(super) fn table<'t, 'i>(&mut self, v: &'t Val<'i>, what: &str) -> Option<&'t DeTable<'i>> {
         match v.get_ref() {
             DeValue::Table(t) => Some(t),
             other => {
@@ -127,7 +139,7 @@ impl Reader<'_> {
         }
     }
 
-    fn array<'t, 'i>(&mut self, v: &'t Val<'i>, what: &str) -> Option<&'t [Val<'i>]> {
+    pub(super) fn array<'t, 'i>(&mut self, v: &'t Val<'i>, what: &str) -> Option<&'t [Val<'i>]> {
         match v.get_ref() {
             DeValue::Array(a) => Some(a),
             other => {
@@ -142,7 +154,7 @@ impl Reader<'_> {
 
     /// Learning text: demo markup, glossary terms that exist, and fact
     /// placeholders from `facts` only (`None`: no placeholders at all).
-    fn rich(
+    pub(super) fn rich(
         &mut self,
         v: &Val<'_>,
         what: &str,
@@ -150,9 +162,23 @@ impl Reader<'_> {
         facts: Option<&[String]>,
     ) -> Option<String> {
         let s = self.string(v, what)?;
+        self.rich_text(&s, v.span(), what, glossary, facts)
+            .then_some(s)
+    }
+
+    /// Checks learning text `s` (see [`Self::rich`]), reporting problems at
+    /// `span`; true if it is good.
+    pub(super) fn rich_text(
+        &mut self,
+        s: &str,
+        span: Range<usize>,
+        what: &str,
+        glossary: Option<&Glossary>,
+        facts: Option<&[String]>,
+    ) -> bool {
         // Fact placeholders first: the demo text reader does not know them.
         let mut stripped = String::with_capacity(s.len());
-        let mut rest = s.as_str();
+        let mut rest = s;
         while let Some(open) = rest.find('{') {
             stripped.push_str(&rest[..open]);
             let after = &rest[open..];
@@ -172,12 +198,12 @@ impl Reader<'_> {
                     facts.is_some_and(|f| f.iter().any(|n| n == token) || ALWAYS.contains(&token));
                 if !allowed {
                     self.error(
-                        v.span(),
+                        span,
                         format!(
                             "`{what}`: `{{{token}}}` is a fact this block's `when` does not ask for"
                         ),
                     );
-                    return None;
+                    return false;
                 }
                 stripped.push('x');
             } else {
@@ -189,26 +215,28 @@ impl Reader<'_> {
         let pieces = match parse_text(&stripped) {
             Ok(p) => p,
             Err((_, message)) => {
-                self.error(v.span(), format!("`{what}`: {message}"));
-                return None;
+                self.error(span, format!("`{what}`: {message}"));
+                return false;
             }
         };
+        let mut ok = true;
         if let Some(glossary) = glossary {
             for p in &pieces {
                 if let Piece::Term { term, .. } = p {
                     if glossary.find(term).is_none() {
                         self.error(
-                            v.span(),
+                            span.clone(),
                             format!("`{what}`: `[[{term}]]` is not in the glossary"),
                         );
+                        ok = false;
                     }
                 }
             }
         }
-        Some(s)
+        ok
     }
 
-    fn links(&mut self, v: &Val<'_>) -> Vec<Link> {
+    pub(super) fn links(&mut self, v: &Val<'_>) -> Vec<Link> {
         let Some(items) = self.array(v, "links") else {
             return Vec::new();
         };
@@ -245,7 +273,7 @@ impl Reader<'_> {
         out
     }
 
-    fn root<'i>(&mut self, text: &'i str, what: &str) -> Option<Spanned<DeTable<'i>>> {
+    pub(super) fn root<'i>(&mut self, text: &'i str, what: &str) -> Option<Spanned<DeTable<'i>>> {
         match DeTable::parse(text) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -281,11 +309,7 @@ pub fn parse_explain(
     text: &str,
     glossary: &Glossary,
 ) -> (Vec<ExplainBlock>, Vec<LearnError>) {
-    let mut r = Reader {
-        text,
-        file: file.map(str::to_string),
-        errors: Vec::new(),
-    };
+    let mut r = Reader::new(file, text);
     let mut blocks = Vec::new();
     let Some(root) = r.root(text, "the file") else {
         return (blocks, r.errors);
@@ -418,11 +442,7 @@ fn read_block(
 /// Reads the glossary. Gives the entries that could be read and every
 /// problem found (including terms used in definitions that are missing).
 pub fn parse_glossary(file: Option<&str>, text: &str) -> (Vec<GlossaryEntry>, Vec<LearnError>) {
-    let mut r = Reader {
-        text,
-        file: file.map(str::to_string),
-        errors: Vec::new(),
-    };
+    let mut r = Reader::new(file, text);
     let mut entries = Vec::new();
     // Definitions link other terms; they are checked once all are read.
     let mut texts: Vec<(Range<usize>, String)> = Vec::new();

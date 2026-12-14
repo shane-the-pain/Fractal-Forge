@@ -14,10 +14,13 @@
 //!   marked; dragging the marker moves `c`.
 //! - **Labels for the parts of the set**: the main cardioid and the
 //!   period-2 disk outlined, and the bulbs labeled with their periods.
+//! - The **Field guide**: a page for each type or family of types, with
+//!   "Try it" views ([`guide`]).
 
 pub(crate) mod cmap;
 mod explain;
 mod glossary;
+pub mod guide;
 mod panel;
 pub mod parts;
 pub mod probe;
@@ -29,6 +32,7 @@ mod tests;
 pub use cmap::{map_doc, CMap};
 pub use explain::{Explain, Shown, MAX_BLOCKS};
 pub use glossary::GlossaryWindow;
+pub use guide::FieldGuide;
 pub use panel::{panel_ui, Panel, PanelOut, FACT_TERMS};
 pub use subject::subject;
 
@@ -39,6 +43,8 @@ pub struct Learn {
     pub explain: Explain,
     /// The glossary window.
     pub glossary: GlossaryWindow,
+    /// The Field guide window.
+    pub guide: FieldGuide,
     /// The "Where c lives" map's renderer, made when first needed (none
     /// without a GPU).
     pub cmap: Option<CMap>,

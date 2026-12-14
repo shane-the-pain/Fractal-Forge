@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Learning content readers (Explain blocks and the glossary): no input may
-//! panic, every text that reads must parse as demo text once its fact
-//! placeholders are filled, and every link that reads must be https.
+//! Learning content readers (Explain blocks, the glossary and Field guide
+//! pages): no input may panic, every text that reads must parse as demo text
+//! once its fact placeholders are filled, and every link that reads must be
+//! https.
 
 #![no_main]
 
 use ff_core::explain::Facts;
 use ff_formats::demo::parse_text;
-use ff_formats::learn::{fill, glossary, parse_explain, parse_glossary, Depth};
+use ff_formats::learn::{fill, glossary, parse_explain, parse_glossary, parse_page, Depth};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -32,5 +33,17 @@ fuzz_target!(|data: &[u8]| {
     for e in &entries {
         parse_text(&e.short).expect("checked when read");
         parse_text(&e.long).expect("checked when read");
+    }
+    let (page, errors) = parse_page(Some("guide/fuzz.md"), "fuzz", &text, glossary());
+    for e in &errors {
+        let _ = e.to_string();
+    }
+    if let Some(page) = page {
+        for (_, t) in page.all_texts() {
+            parse_text(t).expect("checked when read");
+        }
+        for l in &page.links {
+            assert!(l.url.starts_with("https://"));
+        }
     }
 });
