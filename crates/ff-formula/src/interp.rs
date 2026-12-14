@@ -57,6 +57,24 @@ pub struct PixelOutcome {
     pub period_found: bool,
 }
 
+/// One pixel's orbit, step by step (see [`Interpreter::walk`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Walk {
+    /// `z` after the initialization and after each run of the iteration
+    /// block.
+    pub z: Vec<[f64; 2]>,
+    /// When asked for: every variable of the program, in the order of
+    /// [`Program::vars`], at the same moments as `z`.
+    pub vars: Vec<Vec<[f64; 2]>>,
+    /// Whether the last run's value said the orbit escaped.
+    pub stopped: bool,
+    /// With `inside=epscross`, the walk stops, as the picture does, at the
+    /// first `z` within the proximity of an axis: 1 for the imaginary axis
+    /// (`|re z|` under it), 2 for the real axis (`|im z|`), as Fractint's
+    /// `hooper`; 0 otherwise.
+    pub axis: u32,
+}
+
 /// Fractint's `fmodtest()`: the bailout test's measure of `z`.
 pub fn fmod_measure<R: Real>(z: C<R>, test: BailoutTest) -> R {
     let (x2, y2) = (z.re * z.re, z.im * z.im);
@@ -327,6 +345,21 @@ impl<R: Real> Interpreter<R> {
     /// run of the iteration block, up to `max_points` values or until the
     /// orbit escapes (the escaping value is included). For the orbit overlay.
     pub fn orbit(&mut self, input: &PixelInput, max_points: usize) -> Vec<[f64; 2]> {
+        let max_iter = self.params.effective_max_iter() as usize;
+        let points = max_points.min(max_iter + 1);
+        self.walk(input, points.saturating_sub(1), false).z
+    }
+
+    /// One pixel's orbit for the point probe: `z` (and, when `with_vars` is
+    /// set, every variable) after the initialization and after each run of
+    /// the iteration block, for up to `max_steps` runs whatever the
+    /// iteration limit. It stops after the run whose value says the orbit
+    /// escaped (that value is included) and before a `z` that is not finite.
+    /// The inside modes that change the iteration change the walk as they
+    /// change [`Self::run`]: `startrail` has no escape test and holds the
+    /// first 15 values to the `f32` range, and `epscross` stops at a value
+    /// near an axis ([`Walk::axis`]). Empty for a program without `z`.
+    pub fn walk(&mut self, input: &PixelInput, max_steps: usize, with_vars: bool) -> Walk {
         for i in 0..self.program.vars.len() {
             self.vars[i] = match self.program.vars[i].kind {
                 VarKind::Predef(p) => self.predef_value(p, input),
@@ -341,7 +374,7 @@ impl<R: Real> Interpreter<R> {
             }
         }
         let Some(z_slot) = self.z_slot else {
-            return Vec::new();
+            return Walk::default();
         };
         let mut last = C::zero();
         let init = std::mem::take(&mut self.program.init);
@@ -349,9 +382,18 @@ impl<R: Real> Interpreter<R> {
         self.program.init = init;
         let body = std::mem::take(&mut self.program.body);
         let point = |z: C<R>| [z.re.to_f64(), z.im.to_f64()];
-        let mut orbit = vec![point(self.vars[z_slot])];
-        let max_iter = self.params.effective_max_iter() as usize;
-        while orbit.len() < max_points.min(max_iter + 1) {
+        let mut walk = Walk {
+            z: vec![point(self.vars[z_slot])],
+            ..Walk::default()
+        };
+        if with_vars {
+            walk.vars
+                .push(self.vars.iter().map(|&v| point(v)).collect());
+        }
+        let star = self.params.inside_track == InsideTrack::StarTrail;
+        let axis_cross = self.params.inside_track == InsideTrack::AxisCross;
+        let prox = R::from_f64(self.params.proximity);
+        for n in 1..=max_steps {
             if self.uses_random {
                 let r = self.next_rand();
                 if let Some(slot) = self.rand_slot {
@@ -360,17 +402,38 @@ impl<R: Real> Interpreter<R> {
             }
             last = C::zero();
             self.exec(&body, &mut last);
-            let z = point(self.vars[z_slot]);
+            // The same order of tests as `run`.
+            let escaped = !star && !last.truthy();
+            if star && n < 16 {
+                let z = self.vars[z_slot];
+                self.vars[z_slot] = C::new(clamp_star(z.re), clamp_star(z.im));
+            }
+            let zr = self.vars[z_slot];
+            let z = point(zr);
             if !(z[0].is_finite() && z[1].is_finite()) {
                 break;
             }
-            orbit.push(z);
-            if !last.truthy() {
+            walk.z.push(z);
+            if with_vars {
+                walk.vars
+                    .push(self.vars.iter().map(|&v| point(v)).collect());
+            }
+            if escaped {
+                walk.stopped = true;
                 break;
+            }
+            if axis_cross {
+                if zr.re.abs() < prox {
+                    walk.axis = 1;
+                    break;
+                } else if zr.im.abs() < prox {
+                    walk.axis = 2;
+                    break;
+                }
             }
         }
         self.program.body = body;
-        orbit
+        walk
     }
 
     /// Computes one pixel.
@@ -653,6 +716,79 @@ mod tests {
         assert_eq!(orbit[6], [0.0, 0.0]);
         // Never more than max_iter + 1 points.
         assert_eq!(it.orbit(&input([-1.0, 0.0]), 1000).len(), 51);
+    }
+
+    #[test]
+    fn walks_show_every_variable_and_ignore_the_limit() {
+        let prog = program("W { z = 0, w = 1: w = w * 2, z = sqr(z) + pixel, |z| <= 4 }");
+        let params = ProgramParams {
+            max_iter: 50,
+            ..ProgramParams::default()
+        };
+        let mut it = Interpreter::<f64>::new(&prog, &params, &FrameConsts::default());
+        let input = |c: [f64; 2]| PixelInput {
+            pixel: c,
+            col: 0,
+            row: 0,
+        };
+        let walk = it.walk(&input([1.0, 0.0]), 100, true);
+        assert_eq!(walk.z, vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [5.0, 0.0]]);
+        assert!(walk.stopped);
+        let w = prog.vars.iter().position(|v| v.name == "w").unwrap();
+        let ws: Vec<f64> = walk.vars.iter().map(|row| row[w][0]).collect();
+        assert_eq!(ws, vec![1.0, 2.0, 4.0, 8.0]);
+        // The same orbit as the overlay's, and past the iteration limit.
+        assert_eq!(walk.z, it.orbit(&input([1.0, 0.0]), 100));
+        let walk = it.walk(&input([-1.0, 0.0]), 200, false);
+        assert_eq!(walk.z.len(), 201);
+        assert!(!walk.stopped && walk.vars.is_empty());
+        // Zero steps: just the start.
+        assert_eq!(it.walk(&input([1.0, 0.0]), 0, false).z, vec![[0.0, 0.0]]);
+    }
+
+    /// The inside modes that change the iteration change the walk the same
+    /// way: it ends where the pixel's iteration ends.
+    #[test]
+    fn walks_follow_the_inside_modes_that_change_the_iteration() {
+        let prog = program("mandel { z = pixel: z = sqr(z) + pixel, |z| <= 4 }");
+        let input = |c: [f64; 2]| PixelInput {
+            pixel: c,
+            col: 0,
+            row: 0,
+        };
+        // epscross: c = 0.3 + 0.001i comes within 0.01 of the real axis at
+        // once, and the pixel stops there too.
+        let params = ProgramParams {
+            max_iter: 50,
+            inside_track: InsideTrack::AxisCross,
+            proximity: 0.01,
+            ..ProgramParams::default()
+        };
+        let mut it = Interpreter::<f64>::new(&prog, &params, &FrameConsts::default());
+        let c = [0.3, 0.001];
+        let walk = it.walk(&input(c), 100, false);
+        assert_eq!((walk.axis, walk.z.len(), walk.stopped), (2, 2, false));
+        let outcome = it.run(&input(c));
+        assert_eq!(outcome.data[0], 2.0);
+        assert!(!outcome.escaped);
+        // Near the imaginary axis instead: z₁ = c² + c ≈ 0.84i.
+        let walk = it.walk(&input([0.25, 0.559]), 100, false);
+        assert_eq!((walk.axis, walk.z.len()), (1, 2), "{:?}", walk.z);
+        // startrail: no escape test, and the first 15 values held to the
+        // f32 range, as in the pixel's iteration.
+        let params = ProgramParams {
+            max_iter: 50,
+            inside_track: InsideTrack::StarTrail,
+            ..ProgramParams::default()
+        };
+        let mut it = Interpreter::<f64>::new(&prog, &params, &FrameConsts::default());
+        let walk = it.walk(&input([1.0, 0.0]), 30, false);
+        assert!(!walk.stopped && walk.axis == 0);
+        let max = f64::from(f32::MAX);
+        assert!(walk.z.len() > 5, "{:?}", walk.z);
+        assert!(walk.z.iter().take(16).all(|z| z[0] <= max), "{:?}", walk.z);
+        assert!(walk.z.iter().any(|z| z[0] == max), "{:?}", walk.z);
+        assert!(!it.run(&input([1.0, 0.0])).escaped);
     }
 
     fn run<R: Real>(prog: &Program, params: &ProgramParams, c: [f64; 2]) -> PixelOutcome {

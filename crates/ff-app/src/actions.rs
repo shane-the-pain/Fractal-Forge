@@ -33,6 +33,8 @@ pub enum Action {
     ToolClick,
     /// Left-drag pans.
     ToolPan,
+    /// Left-click pins the point probe.
+    ToolProbe,
     /// Zoom in 2× at the centre.
     ZoomIn,
     /// Zoom out 2× at the centre.
@@ -55,6 +57,16 @@ pub enum Action {
     Explain,
     /// Outlines and labels for the parts of the Mandelbrot set.
     PartLabels,
+    /// The probe's stepper: one step back.
+    ProbeBack,
+    /// The probe's stepper: one step forward.
+    ProbeForward,
+    /// The probe's stepper: play or pause.
+    ProbePlay,
+    /// The Julia preview follows the probe's `c`.
+    ProbeJulia,
+    /// Takes the probe away.
+    ProbeClear,
     /// Start or stop color cycling.
     CyclePlay,
     /// Full or half resolution.
@@ -157,9 +169,19 @@ const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> {
     Some(KeyboardShortcut::new(modifiers, key))
 }
 
+/// The probe's commands, which need a pinned probe.
+pub const PROBE_KEYS: [Action; 5] = [
+    Action::ProbeBack,
+    Action::ProbeForward,
+    Action::ProbePlay,
+    Action::ProbeJulia,
+    Action::ProbeClear,
+];
+
 const NONE: Modifiers = Modifiers::NONE;
 const CMD: Modifiers = Modifiers::COMMAND;
 const CTRL: Modifiers = Modifiers::CTRL;
+const SHIFT: Modifiers = Modifiers::SHIFT;
 const CMD_SHIFT: Modifiers = Modifiers {
     alt: false,
     ctrl: false,
@@ -199,6 +221,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(ToolBox, "Zoom box tool", "Left-drag draws a box to zoom into", View, true, key(NONE, Key::Num1), None),
     action!(ToolClick, "Click zoom tool", "Click zooms in 2×, Option/Alt-click zooms out", View, true, key(NONE, Key::Num2), None),
     action!(ToolPan, "Pan tool", "Left-drag moves the image (right-drag always does)", View, true, key(NONE, Key::Num3), None),
+    action!(ToolProbe, "Probe tool", "Click a point to see its orbit step by step, why it got its color and the cycle it settles into; with no probe yet, P probes the centre", View, true, key(NONE, Key::P), None),
     action!(ZoomIn, "Zoom in", "Zoom in 2× at the centre", View, true, key(CMD, Key::Equals), None),
     action!(ZoomOut, "Zoom out", "Zoom out 2× at the centre", View, true, key(CMD, Key::Minus), None),
     action!(ZoomBoxIn, "Zoom box smaller", "Fractint's zoom box: shrink it (arrows move it, Enter zooms in, Ctrl+Enter out, Esc cancels)", View, false, None, key(NONE, Key::PageUp)),
@@ -209,6 +232,11 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(Crosshair, "Crosshair", "Lines through the centre of the canvas", View, false, None, key(NONE, Key::K)),
     action!(Explain, "Explain panel", "What am I looking at? A panel that explains the view in words, and follows you as you explore", View, true, key(CMD_SHIFT, Key::I), None),
     action!(PartLabels, "Label the set's parts", "Outline the Mandelbrot set's main cardioid and label its bulbs with the length of their cycles", View, false, key(CMD_SHIFT, Key::L), None),
+    action!(ProbeBack, "Probe: step back", "The probe's orbit, one step back", View, false, key(NONE, Key::Comma), None),
+    action!(ProbeForward, "Probe: step forward", "The probe's orbit, one step forward", View, false, key(NONE, Key::Period), None),
+    action!(ProbePlay, "Probe: play or pause", "Play the probe's orbit step by step, or pause it", View, false, key(NONE, Key::Enter), None),
+    action!(ProbeJulia, "Probe: show its Julia set", "The Julia preview follows the probe's c and draws the same orbit in the Julia set", View, false, key(SHIFT, Key::J), None),
+    action!(ProbeClear, "Probe: take it away", "Remove the probe and its orbit", View, false, key(NONE, Key::Escape), None),
     action!(RenderQuality, "Render quality", "Full resolution, or half for speed", View, true, None, key(NONE, Key::V)),
     action!(Theme, "Light or dark theme", "Switch between the dark and light themes", View, false, key(CMD_SHIFT, Key::T), None),
     action!(ChooseType, "Choose type…", "Pick a fractal type", Fractal, false, None, key(NONE, Key::T)),
