@@ -164,11 +164,13 @@ jobs:
           # The app's canvas renderer, dragged 1 to 40 pixels a frame for 60
           # frames, then new images timed with and without the 128 px margin,
           # taking turns. Only the macOS runner has a real GPU, so the limits
-          # are enforced there alone.
+          # are enforced there alone. Its GPU now and then stalls for 20 to
+          # 70 ms whatever it is given, so it drags three times, each from a
+          # new image, and the limit applies to the median (DECISIONS.md).
           # Software adapters drag a smaller canvas.
           args="--width 1280 --height 800 --first-image-runs 9"
           if [ "${{ matrix.backend }}" = "metal" ]; then
-            args="--max-p95-ms 16.7 --first-image-runs 15 --max-visible-slowdown 5"
+            args="--max-p95-ms 16.7 --drag-runs 3 --first-image-runs 15 --max-visible-slowdown 5"
           fi
           {
             echo

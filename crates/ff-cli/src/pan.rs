@@ -69,7 +69,8 @@ pub fn document(view: &PanView) -> Result<Document, String> {
 /// What `run` measured.
 #[derive(Debug)]
 pub struct Report {
-    pub pan: PanBench,
+    /// The drags (at least one), each from a new image of the same view.
+    pub drags: Vec<PanBench>,
     /// New images from scratch with the margin, then without it (empty
     /// unless asked for).
     pub first: Vec<FirstImage>,
@@ -77,22 +78,42 @@ pub struct Report {
     pub adapter: String,
 }
 
-/// Runs the drag, then, if `first_image_runs` is not 0, times new images
-/// with and without the margin.
+impl Report {
+    /// The median over the drags of `f` (of an even number, the larger of
+    /// the two in the middle). The limits apply to these medians, so that
+    /// one drag caught in a stall of the GPU's does not decide them.
+    pub fn median(&self, f: impl Fn(&PanBench) -> f64) -> f64 {
+        let values: Vec<f64> = self.drags.iter().map(f).collect();
+        percentile(&values, 0.5)
+    }
+}
+
+/// A drag's 95th-percentile frame.
+pub fn p95(drag: &PanBench) -> f64 {
+    percentile(&drag.frame_ms, 0.95)
+}
+
+/// Runs the drag `drag_runs` times (at least once), each from a new image,
+/// then, if `first_image_runs` is not 0, times new images with and without
+/// the margin.
 pub fn run(
     backend: BackendChoice,
     view: &PanView,
     size: [u32; 2],
     overscan: Overscan,
     frames: usize,
+    drag_runs: usize,
     first_image_runs: usize,
 ) -> Result<Report, String> {
     let gpu = GpuContext::new_headless(backend).map_err(|e| e.to_string())?;
     let adapter = ff_render::adapter_summary(&gpu.adapter.get_info());
-    let mut doc = document(view)?;
-    let title = doc.title();
+    let title = document(view)?.title();
     let rs = render_state_for(&gpu);
-    let pan = bench_pan(&rs, &mut doc, size, overscan, frames);
+    let mut drags = Vec::new();
+    for _ in 0..drag_runs.max(1) {
+        let mut doc = document(view)?;
+        drags.push(bench_pan(&rs, &mut doc, size, overscan, frames));
+    }
     let first = if first_image_runs > 0 {
         let mut doc = document(view)?;
         let without = Overscan {
@@ -104,7 +125,7 @@ pub fn run(
         Vec::new()
     };
     Ok(Report {
-        pan,
+        drags,
         first,
         title,
         adapter,
@@ -141,14 +162,70 @@ pub fn percentile(v: &[f64], p: f64) -> f64 {
 
 /// Prints the result, and Markdown tables with `markdown`.
 pub fn print(report: &Report, markdown: bool) {
-    let (r, title, adapter) = (&report.pan, report.title.as_str(), report.adapter.as_str());
-    let (median, p95) = (percentile(&r.frame_ms, 0.5), percentile(&r.frame_ms, 0.95));
+    let (title, adapter) = (report.title.as_str(), report.adapter.as_str());
+    let n = report.drags.len();
+    if let Some(r) = report.drags.first() {
+        println!(
+            "pan: {}×{} {title} ({}), margin {} px, on {adapter}",
+            r.size[0], r.size[1], r.precision, r.margin
+        );
+    }
+    for (k, r) in report.drags.iter().enumerate() {
+        if n > 1 {
+            println!("drag {} of {n}:", k + 1);
+        }
+        print_drag(r);
+    }
+    if n > 1 {
+        println!(
+            "over the {n} drags: median p95 {:.2} ms, median longest gap {:.0} ms",
+            report.median(p95),
+            report.median(|d| d.longest_behind_ms)
+        );
+    }
+    if markdown {
+        println!();
+        println!("| Adapter | Fractal | Size | Margin | Drag | Frames | Median (ms) | p95 (ms) | Max (ms) | Moved | References | Frames missing pixels | Longest gap (ms) | Canvases computed |");
+        println!(
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        );
+        for (k, r) in report.drags.iter().enumerate() {
+            let canvas = u64::from(r.size[0]) * u64::from(r.size[1]);
+            let max = r.frame_ms.iter().copied().fold(0.0, f64::max);
+            println!(
+                "| {adapter} | {title} ({}) | {}×{} | {} | {} of {n} | {} | {:.2} | {:.2} | {max:.2} | {} | {} | {} | {:.0} | {:.2} |",
+                r.precision,
+                r.size[0],
+                r.size[1],
+                r.margin,
+                k + 1,
+                r.frame_ms.len(),
+                percentile(&r.frame_ms, 0.5),
+                p95(r),
+                r.shifts,
+                r.references,
+                r.frames_behind,
+                r.longest_behind_ms,
+                r.pixels_iterated as f64 / canvas.max(1) as f64
+            );
+        }
+        if n > 1 {
+            println!();
+            println!(
+                "Over the {n} drags: median p95 {:.2} ms, median longest gap {:.0} ms",
+                report.median(p95),
+                report.median(|d| d.longest_behind_ms)
+            );
+        }
+    }
+    print_first(report, markdown);
+}
+
+/// Prints one drag.
+fn print_drag(r: &PanBench) {
+    let (median, p95) = (percentile(&r.frame_ms, 0.5), p95(r));
     let max = r.frame_ms.iter().copied().fold(0.0, f64::max);
     let canvas = u64::from(r.size[0]) * u64::from(r.size[1]);
-    println!(
-        "pan: {}×{} {title} ({}), margin {} px, on {adapter}",
-        r.size[0], r.size[1], r.precision, r.margin
-    );
     println!("first image with its margin: {:.0} ms", r.first_image_ms);
     println!(
         "{} drag frames: median {median:.2}  p95 {p95:.2}  max {max:.2} ms; {} moved the image, {} reference orbits",
@@ -172,25 +249,6 @@ pub fn print(report: &Report, markdown: bool) {
             r.idle_round_trip_ms.iter().copied().fold(0.0, f64::max)
         );
     }
-    if markdown {
-        println!();
-        println!("| Adapter | Fractal | Size | Margin | Frames | Median (ms) | p95 (ms) | Max (ms) | Moved | References | Frames missing pixels | Longest gap (ms) | Canvases computed |");
-        println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
-        println!(
-            "| {adapter} | {title} ({}) | {}×{} | {} | {} | {median:.2} | {p95:.2} | {max:.2} | {} | {} | {} | {:.0} | {:.2} |",
-            r.precision,
-            r.size[0],
-            r.size[1],
-            r.margin,
-            r.frame_ms.len(),
-            r.shifts,
-            r.references,
-            r.frames_behind,
-            r.longest_behind_ms,
-            r.pixels_iterated as f64 / canvas.max(1) as f64
-        );
-    }
-    print_first(report, markdown);
 }
 
 /// The `n` slowest drag frames: their number, time, the CPU's part and the
@@ -272,5 +330,35 @@ mod tests {
             slowest_frames(&pan, 2),
             "#1 30.0 ms (CPU 2.0, GPU wait 28.0; 20 px), #2 7.0 ms (CPU 1.0, GPU wait 6.0; 30 px)"
         );
+    }
+
+    #[test]
+    fn the_limits_take_the_median_over_the_drags() {
+        // 20 frames each, so the p95 is the second slowest.
+        let drag = |slow: f64, gap: f64| {
+            let mut frame_ms = vec![5.0; 20];
+            frame_ms[3] = slow;
+            frame_ms[9] = slow;
+            PanBench {
+                frame_ms,
+                longest_behind_ms: gap,
+                ..PanBench::default()
+            }
+        };
+        let report = |drags| Report {
+            drags,
+            first: Vec::new(),
+            title: String::new(),
+            adapter: String::new(),
+        };
+        // One drag caught in a stall does not decide the limits.
+        let three = report(vec![drag(7.0, 0.0), drag(34.0, 300.0), drag(8.0, 10.0)]);
+        assert_eq!(p95(&three.drags[1]), 34.0);
+        assert_eq!(three.median(p95), 8.0);
+        assert_eq!(three.median(|d| d.longest_behind_ms), 10.0);
+        // Of two, the slower counts; one is its own median.
+        let two = report(vec![drag(7.0, 0.0), drag(34.0, 300.0)]);
+        assert_eq!(two.median(p95), 34.0);
+        assert_eq!(report(vec![drag(9.0, 4.0)]).median(p95), 9.0);
     }
 }

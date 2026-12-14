@@ -268,6 +268,10 @@ enum Command {
         /// Drag frames.
         #[arg(long, default_value_t = 60)]
         frames: usize,
+        /// Drags, each from a new image; the limits apply to the median over
+        /// them of the 95th-percentile frame and of the longest gap.
+        #[arg(long, default_value_t = 1)]
+        drag_runs: usize,
         /// GPU backend: auto, vulkan, metal, dx12 or gl.
         #[arg(long, default_value = "auto")]
         backend: BackendChoice,
@@ -1342,6 +1346,7 @@ fn run(cli: Cli) -> Result<()> {
             height,
             margin,
             frames,
+            drag_runs,
             backend,
             max_p95_ms,
             max_gap_ms,
@@ -1352,6 +1357,9 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             if max_visible_slowdown.is_some() && first_image_runs == 0 {
                 bail!("--max-visible-slowdown needs --first-image-runs");
+            }
+            if drag_runs == 0 {
+                bail!("--drag-runs must be at least 1");
             }
             let par = match (file, entry) {
                 (Some(f), Some(e)) => Some((f, e)),
@@ -1370,30 +1378,35 @@ fn run(cli: Cli) -> Result<()> {
                 [width, height],
                 overscan,
                 frames,
+                drag_runs,
                 first_image_runs,
             )
             .map_err(anyhow::Error::msg)?;
             pan::print(&report, markdown);
-            let result = &report.pan;
-            let p95 = pan::percentile(&result.frame_ms, 0.95);
+            let of_drags = if drag_runs > 1 {
+                format!(" (the median of {drag_runs} drags)")
+            } else {
+                String::new()
+            };
+            let p95 = report.median(pan::p95);
             if let Some(limit) = max_p95_ms {
                 if p95 > limit {
-                    bail!("95th-percentile frame {p95:.2} ms exceeds the {limit} ms limit");
-                }
-            }
-            if let Some(limit) = max_gap_ms {
-                if result.longest_behind_ms > limit {
                     bail!(
-                        "the canvas lacked part of the image for {:.0} ms, over the {limit} ms limit",
-                        result.longest_behind_ms
+                        "95th-percentile frame {p95:.2} ms{of_drags} exceeds the {limit} ms limit"
                     );
                 }
             }
-            if no_references && result.references > 0 {
-                bail!(
-                    "{} reference orbits were computed during the drag",
-                    result.references
-                );
+            let gap = report.median(|d| d.longest_behind_ms);
+            if let Some(limit) = max_gap_ms {
+                if gap > limit {
+                    bail!(
+                        "the canvas lacked part of the image for {gap:.0} ms{of_drags}, over the {limit} ms limit"
+                    );
+                }
+            }
+            let references: u64 = report.drags.iter().map(|d| d.references).sum();
+            if no_references && references > 0 {
+                bail!("{references} reference orbits were computed during the drags");
             }
             if let (Some(limit), Some(s)) =
                 (max_visible_slowdown, pan::visible_slowdown(&report.first))
