@@ -414,6 +414,10 @@ fn a_deep_zoom_shows_a_preview_before_the_image() {
 
 #[test]
 fn deep_batches_at_sixty_frames_a_second_stay_big() {
+    // It times the GPU and its batches, so it takes the GPU to itself, as
+    // the f32 test does: on CI's M1 runner, with the other deep tests
+    // beside it, its batches shrank to the smallest.
+    crate::test_gpu::alone();
     let Some(mut r) = renderer() else { return };
     let ctx = egui::Context::default();
     let size = [640, 400];
