@@ -1306,11 +1306,18 @@ impl CanvasRenderer {
         let (Some((old, _, shown)), Some(target)) = (&self.image, self.full.target.as_ref()) else {
             return;
         };
+        // A deep image is complete once its margin and glitch correction
+        // are, but its visible part is whole before that.
+        let whole = *shown
+            || self
+                .deep
+                .as_ref()
+                .is_some_and(|j| j.key == *old && j.work.visible_done());
         // A whole image, or one part done when there is no stand-in (a zoom
         // soon after a pan): its pixels not computed yet are transparent. A
         // stand-in held from an earlier zoom stays through a chain of zooms,
         // as the images after it never finished.
-        if old.source != key.source || !(*shown || self.stand.held.is_none()) {
+        if old.source != key.source || !(whole || self.stand.held.is_none()) {
             return;
         }
         // The frame that shows an image clears its margin.

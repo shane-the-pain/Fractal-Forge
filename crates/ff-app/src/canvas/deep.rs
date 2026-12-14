@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui_wgpu::wgpu;
 use ff_color::{ColorFrame, ColorPass};
-use ff_core::deep::{self, BlaTable, DeepSettings, PerturbOptions, Reference, BLA_EPSILON};
+use ff_core::deep::{self, DeepSettings, PerturbOptions, Reference, BLA_EPSILON};
 use ff_core::{BigComplex, FeComplex, FloatExp, PixelMap, PixelRecord, RecordFlags};
 use ff_render::{
-    glitch_pick, preview_size, read_records, BatchSizer, GpuTimer, PerturbParams, PerturbPass,
-    RenderTarget, FRAME_BUDGET_MS,
+    glitch_pick, preview_size, read_records, BatchSizer, GpuOrbit, GpuTable, GpuTimer,
+    PerturbParams, PerturbPass, RenderTarget, FRAME_BUDGET_MS,
 };
 
 use super::place::Place;
@@ -34,8 +34,18 @@ use crate::document::Document;
 #[cfg(test)]
 mod pan_tests;
 
-/// Glitch-correction rounds allowed per deep image, and again after a pan.
+/// Glitch-correction rounds allowed per deep image, and again after a pan
+/// whose strips bring new glitches.
 const MAX_CORRECTIONS: u32 = 16;
+
+/// Unusable timer readings in a row after which deep batches give the GPU
+/// timer up, and are waited for and timed instead.
+const UNUSABLE_READINGS: u32 = 3;
+
+/// How far from a borrowed reference a preview may be, in preview pixels:
+/// further, its pixels' offsets from that reference would swamp the steps
+/// between them.
+const PREVIEW_REACH: f64 = 65536.0;
 
 /// Pixels in the first deep batch, before the GPU's pace is known: a
 /// perturbation pixel can cost thousands of times an `f32` one.
@@ -87,32 +97,61 @@ impl Default for Recentre {
     }
 }
 
-/// A reference orbit and its approximation table, kept on the CPU so that
-/// pans go on using them and they can go back on the GPU after a glitch
-/// correction used it for another reference.
+/// A reference orbit and its approximation table, kept so that pans go on
+/// using them and they can go back on the GPU after a glitch correction
+/// used it for another reference. The worker threads convert both to the
+/// GPU's layout, so that the frame that sends them only copies them.
 struct Kept {
     /// Tells references apart: a rebuilt table must be for this orbit.
     id: u64,
     settings: DeepSettings,
+    /// The orbit itself, which a wider table is built from.
     orbit: Arc<Reference>,
-    table: BlaTable,
+    gpu_orbit: GpuOrbit,
+    gpu_table: GpuTable,
     /// The largest `|δc|` the table holds for.
     radius: FloatExp,
     /// The pass's upload generation once the GPU holds this reference.
     uploaded: Option<u64>,
+    /// A wider table came after the GPU got the orbit: only it goes up.
+    table_changed: bool,
 }
 
 impl Kept {
+    fn new(
+        id: u64,
+        settings: DeepSettings,
+        orbit: Reference,
+        (gpu_orbit, gpu_table): (GpuOrbit, GpuTable),
+        radius: FloatExp,
+    ) -> Self {
+        Self {
+            id,
+            settings,
+            orbit: Arc::new(orbit),
+            gpu_orbit,
+            gpu_table,
+            radius,
+            uploaded: None,
+            table_changed: false,
+        }
+    }
+
     fn point(&self) -> &BigComplex {
         &self.orbit.point
     }
 
-    /// Makes sure the GPU holds this reference and its table.
+    /// Makes sure the GPU holds this reference and its newest table: the
+    /// table alone if the GPU holds the orbit already.
     fn upload(&mut self, perturb: &mut PerturbPass, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.uploaded != Some(perturb.upload_generation()) {
-            perturb.upload(device, queue, &self.orbit, &self.table);
-            self.uploaded = Some(perturb.upload_generation());
+        let holds_orbit = self.uploaded == Some(perturb.upload_generation());
+        if holds_orbit && !self.table_changed {
+            return;
         }
+        let orbit = (!holds_orbit).then_some(&self.gpu_orbit);
+        perturb.upload_gpu(device, queue, orbit, &self.gpu_table);
+        self.uploaded = Some(perturb.upload_generation());
+        self.table_changed = false;
     }
 }
 
@@ -130,6 +169,8 @@ pub struct DeepKit {
     pub(super) timer: Option<GpuTimer>,
     /// Pixels of the batch being timed.
     timed: Option<u64>,
+    /// Unusable timer readings in a row.
+    unusable: u32,
     /// When a panned image takes a new reference.
     pub(super) recentre: Recentre,
     /// The perturbation loop's refinements (tests turn rebasing off to get
@@ -147,6 +188,7 @@ impl DeepKit {
             sizer: BatchSizer::starting_at(FIRST_BATCH, FRAME_BUDGET_MS),
             timer: GpuTimer::new(device, queue),
             timed: None,
+            unusable: 0,
             recentre: Recentre::default(),
             options: PerturbOptions::default(),
             references: 0,
@@ -165,7 +207,8 @@ impl DeepKit {
     }
 
     /// The GPU time of the last timed batch once it is known, which sizes
-    /// the next batches.
+    /// the next batches. A timer whose readings keep coming out unusable is
+    /// given up.
     fn read_timer(&mut self) -> Option<f64> {
         let timer = self.timer.as_mut()?;
         if !timer.is_pending() {
@@ -176,10 +219,51 @@ impl DeepKit {
             return None;
         }
         let pixels = self.timed.take();
-        if let (Some(ms), Some(pixels)) = (ms, pixels) {
-            self.sizer.record(pixels, ms);
+        match learn_from_reading(ms, &mut self.unusable) {
+            Reading::Took(ms) => {
+                if let Some(pixels) = pixels {
+                    self.sizer.record(pixels, ms);
+                }
+                Some(ms)
+            }
+            Reading::Unusable => None,
+            Reading::GiveUp => {
+                // Each batch is waited for and timed from now on.
+                self.timer = None;
+                None
+            }
         }
-        ms
+    }
+}
+
+/// What a timer reading says about a deep batch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reading {
+    /// The batch took this many milliseconds on the GPU.
+    Took(f64),
+    /// Nothing worth having: some GPUs read zero, and a reading can be lost.
+    /// The next batch is the same size.
+    Unusable,
+    /// Too many unusable readings in a row: the timer is no use.
+    GiveUp,
+}
+
+/// Judges a timer reading `ms`, counting unusable ones in a row in
+/// `unusable`.
+fn learn_from_reading(ms: Option<f64>, unusable: &mut u32) -> Reading {
+    match ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+        Some(ms) => {
+            *unusable = 0;
+            Reading::Took(ms)
+        }
+        None => {
+            *unusable += 1;
+            if *unusable >= UNUSABLE_READINGS {
+                Reading::GiveUp
+            } else {
+                Reading::Unusable
+            }
+        }
     }
 }
 
@@ -232,14 +316,20 @@ enum Purpose {
     Correction,
 }
 
-/// A reference orbit and its table on a worker thread.
+/// A reference orbit, its table, and both in the GPU's layout.
+type Orbit = (Reference, (GpuOrbit, GpuTable));
+
+/// A reference orbit and its table on a worker thread. Dropping it stops
+/// the thread: an orbit for a view the canvas has left would hold up the
+/// one for the view it is on.
 struct OrbitWorker {
     purpose: Purpose,
     /// The image it is for (see `DeepJob::generation`).
     generation: u64,
     settings: DeepSettings,
     radius: FloatExp,
-    rx: mpsc::Receiver<(Reference, BlaTable)>,
+    rx: mpsc::Receiver<Orbit>,
+    stop: Arc<AtomicBool>,
 }
 
 impl OrbitWorker {
@@ -256,13 +346,26 @@ impl OrbitWorker {
         REFERENCES.fetch_add(1, Ordering::Relaxed);
         kit.references += 1;
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("deep-zoom reference".into())
             .spawn(move || {
-                let reference = deep::reference_orbit(&settings, &point);
+                // Once stopped, nobody is listening: the thread just ends.
+                let go_on = || !stopped.load(Ordering::Relaxed);
+                let Some(reference) = deep::reference_orbit_unless(&settings, &point, &stopped)
+                else {
+                    return;
+                };
+                if !go_on() {
+                    return;
+                }
                 let table = deep::build_bla(&reference, &settings.formula, radius, BLA_EPSILON);
-                // The canvas may have moved on and dropped the receiver.
-                let _ = tx.send((reference, table));
+                if !go_on() {
+                    return;
+                }
+                let gpu = (GpuOrbit::new(&reference), GpuTable::new(&table));
+                let _ = tx.send((reference, gpu));
             })
             .expect("cannot start the reference-orbit thread");
         Self {
@@ -271,17 +374,24 @@ impl OrbitWorker {
             settings,
             radius,
             rx,
+            stop,
         }
     }
 }
 
+impl Drop for OrbitWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A table for a wider radius, built from a reference's own orbit on a
-/// worker thread.
+/// worker thread, in the GPU's layout.
 struct TableWorker {
     /// The reference it is for.
     id: u64,
     radius: FloatExp,
-    rx: mpsc::Receiver<BlaTable>,
+    rx: mpsc::Receiver<GpuTable>,
 }
 
 impl TableWorker {
@@ -292,7 +402,8 @@ impl TableWorker {
         std::thread::Builder::new()
             .name("deep-zoom table".into())
             .spawn(move || {
-                let _ = tx.send(deep::build_bla(&orbit, &formula, radius, BLA_EPSILON));
+                let table = deep::build_bla(&orbit, &formula, radius, BLA_EPSILON);
+                let _ = tx.send(GpuTable::new(&table));
             })
             .expect("cannot start the approximation-table thread");
         Self {
@@ -393,7 +504,8 @@ pub(super) struct DeepJob {
     generation: u64,
     /// The kit's reference is this image's (once its first has arrived).
     main: Option<u64>,
-    /// One reference orbit at a time.
+    /// One reference orbit at a time; one the image no longer needs is
+    /// dropped, which stops it.
     orbit: Option<OrbitWorker>,
     table: Option<TableWorker>,
     preview: Option<Preview>,
@@ -419,10 +531,13 @@ pub(super) struct DeepJob {
     /// References this image used: its own, then one per re-centre and per
     /// correction round.
     references: u32,
-    /// Correction rounds since the image started or last moved.
+    /// Correction rounds since the image started, or since a pan's strips
+    /// brought new glitches.
     corrections: u32,
     /// Pixels still glitched when last counted.
     glitched_left: u32,
+    /// The view moved since the glitches were last counted.
+    panned: bool,
     started: Instant,
     /// Seconds the image took, once complete.
     took: Option<f64>,
@@ -460,6 +575,7 @@ impl DeepJob {
             references: 0,
             corrections: 0,
             glitched_left: 0,
+            panned: false,
             started: Instant::now(),
             took: None,
             shown: false,
@@ -480,9 +596,8 @@ impl DeepJob {
         job
     }
 
-    /// Switches to a new image. A reference orbit already being computed
-    /// finishes first, so at most one runs; one for an older image is then
-    /// dropped.
+    /// Switches to a new image. A reference orbit being computed for the
+    /// old one is stopped, so the new image's starts at once.
     pub(super) fn retarget(
         &mut self,
         key: IterateKey,
@@ -503,6 +618,7 @@ impl DeepJob {
     fn new_image(&mut self) {
         self.generation += 1;
         self.main = None;
+        self.orbit = None;
         self.table = None;
         self.preview = Some(Preview::of(&self.key));
         self.correction = None;
@@ -514,6 +630,7 @@ impl DeepJob {
         self.references = 0;
         self.corrections = 0;
         self.glitched_left = 0;
+        self.panned = false;
         self.started = Instant::now();
         self.took = None;
         self.shown = false;
@@ -544,8 +661,9 @@ impl DeepJob {
     /// The view moved by `d` whole pixels and the image with it: the work
     /// left moves too, the exposed strips are added, and the offset from the
     /// reference follows the centre. A correction round in progress is
-    /// dropped; the glitched pixels it had not reached are found again from
-    /// the records.
+    /// dropped, its reference too if still on its way, and does not count
+    /// against the rounds allowed; the glitched pixels it had not reached
+    /// are found again from the records.
     pub(super) fn shift(
         &mut self,
         d: [i32; 2],
@@ -565,8 +683,16 @@ impl DeepJob {
         self.work.shift(d);
         if self.correction.take().is_some() {
             self.unsure = true;
+            self.corrections = self.corrections.saturating_sub(1);
         }
-        self.corrections = 0;
+        if self
+            .orbit
+            .as_ref()
+            .is_some_and(|o| o.purpose == Purpose::Correction)
+        {
+            self.orbit = None;
+        }
+        self.panned = true;
         self.moved = Some(Instant::now());
         self.took = None;
         self.shown = false;
@@ -639,10 +765,10 @@ impl DeepJob {
     fn receive(&mut self, kit: &mut DeepKit) -> Result<(), String> {
         if let Some(w) = &self.orbit {
             match w.rx.try_recv() {
-                Ok((reference, table)) => {
+                Ok((reference, gpu)) => {
                     if let Some(w) = self.orbit.take() {
                         if w.generation == self.generation {
-                            self.take_orbit(w, reference, table, kit);
+                            self.take_orbit(&w, reference, gpu, kit);
                         }
                     }
                 }
@@ -658,9 +784,9 @@ impl DeepJob {
                     if let Some(w) = self.table.take() {
                         // Dropped if a new reference came in meanwhile.
                         if let Some(m) = kit.main.as_mut().filter(|m| m.id == w.id) {
-                            m.table = table;
+                            m.gpu_table = table;
                             m.radius = w.radius;
-                            m.uploaded = None;
+                            m.table_changed = true;
                         }
                     }
                 }
@@ -675,19 +801,12 @@ impl DeepJob {
 
     fn take_orbit(
         &mut self,
-        w: OrbitWorker,
+        w: &OrbitWorker,
         reference: Reference,
-        table: BlaTable,
+        gpu: (GpuOrbit, GpuTable),
         kit: &mut DeepKit,
     ) {
-        let kept = Kept {
-            id: kit.new_id(),
-            settings: w.settings,
-            orbit: Arc::new(reference),
-            table,
-            radius: w.radius,
-            uploaded: None,
-        };
+        let kept = Kept::new(kit.new_id(), w.settings, reference, gpu, w.radius);
         match w.purpose {
             Purpose::Main | Purpose::Recentre => {
                 // Pixels already computed stay as they are: against either
@@ -749,8 +868,9 @@ impl DeepJob {
     }
 
     /// The preview's parameters against the kit's reference, if that
-    /// reference can make it: the same formula, and a table wide enough. A
-    /// shorter orbit limits the preview's iterations.
+    /// reference can make it: the same formula, a table wide enough, and
+    /// near enough for the preview's pixels to stay apart. A shorter orbit
+    /// limits the preview's iterations.
     fn preview_params(&self, p: &Preview, kit: &DeepKit) -> Option<PerturbParams> {
         let m = kit.main.as_ref()?;
         let s = self.params.settings;
@@ -762,7 +882,8 @@ impl DeepJob {
             return None;
         }
         let offset = offset_from(&p.place.center, m.point());
-        if deep::max_dc(offset, &p.map) > m.radius {
+        let reach = FloatExp::from_f64(p.map.pixel_step() * PREVIEW_REACH);
+        if deep::max_dc(offset, &p.map) > m.radius || offset.norm() > reach {
             return None;
         }
         Some(PerturbParams {
@@ -798,22 +919,32 @@ impl DeepJob {
         iterated: &mut u64,
     ) -> Choice {
         let budget = self.budget(kit);
-        if let Some(p) = self.preview.as_ref().filter(|p| !p.done) {
-            let [w, h] = p.map.size;
-            if p.next < h {
-                let Some(params) = self.preview_params(p, kit) else {
-                    // Until the image's own reference comes.
-                    return Choice::Wait;
-                };
-                let rows = ((budget / u64::from(w.max(1))).max(1)).min(u64::from(h)) as u32;
-                let rect = PixRect::new(0, p.next, w, (p.next + rows).min(h));
-                if let Some(p) = self.preview.as_mut() {
-                    p.next = rect.y1;
+        let preview = self
+            .preview
+            .as_ref()
+            .filter(|p| !p.done)
+            .map(|p| (p.map.size, p.next, self.preview_params(p, kit)));
+        if let Some(([w, h], next, params)) = preview {
+            match params {
+                Some(params) if next < h => {
+                    let rows = ((budget / u64::from(w.max(1))).max(1)).min(u64::from(h)) as u32;
+                    let rect = PixRect::new(0, next, w, (next + rows).min(h));
+                    if let Some(p) = self.preview.as_mut() {
+                        p.next = rect.y1;
+                    }
+                    return Choice::Preview(params, rect);
                 }
-                return Choice::Preview(params, rect);
-            }
-            if let Some(p) = self.preview.as_mut() {
-                p.done = true;
+                _ if next >= h => {
+                    if let Some(p) = self.preview.as_mut() {
+                        p.done = true;
+                    }
+                }
+                // Until the image's own reference comes.
+                None if self.main.is_none() => return Choice::Wait,
+                // Not even the image's own reference can make it (the view
+                // moved on before that reference was started): the image
+                // comes without one.
+                _ => self.preview = None,
             }
             // The preview's glitches are not the image's.
             perturb.reset_glitch_count(queue);
@@ -848,6 +979,11 @@ impl DeepJob {
         }
         if std::mem::take(&mut self.uncounted) {
             let n = perturb.glitch_count(device, queue);
+            // A pan whose strips brought new glitches gets rounds of its
+            // own; one that brought none goes on with the rounds left.
+            if std::mem::take(&mut self.panned) && n > self.glitched_left {
+                self.corrections = 0;
+            }
             self.glitched_left = n;
             self.glitches |= n > 0;
         }
@@ -967,6 +1103,7 @@ fn send(
         .as_mut()
         .filter(|_| timed)
         .and_then(GpuTimer::frame_writes);
+    let timing = writes.is_some();
     let last = rects.len().saturating_sub(1);
     let mut area = 0;
     for (i, rect) in rects.iter().enumerate() {
@@ -978,18 +1115,23 @@ fn send(
             .as_ref()
             .filter(|_| i == last)
             .map(|w| w.last.clone());
-        perturb
-            .encode_rect(
-                device,
-                queue,
-                &mut encoder,
-                target,
-                params,
-                [rect.rows(), rect.cols()],
-                only_glitched,
-                begin,
-            )
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = perturb.encode_rect(
+            device,
+            queue,
+            &mut encoder,
+            target,
+            params,
+            [rect.rows(), rect.cols()],
+            only_glitched,
+            begin,
+        ) {
+            if timing {
+                // Its timestamps were taken and never resolved: the timer
+                // would wait for them for ever.
+                kit.timer = None;
+            }
+            return Err(e.to_string());
+        }
         let around = rect.grown(size);
         color.encode_rect(
             device,
@@ -1045,13 +1187,20 @@ impl CanvasRenderer {
         let step = match self.advance_deep(device, queue, doc, frame) {
             Ok(step) => step,
             Err(e) => {
+                let Some(job) = self.deep.take() else {
+                    return false;
+                };
+                if job.shown {
+                    // A complete image that only waited to re-centre stays
+                    // as it is, and a pan goes on from it.
+                    log::warn!("deep zoom: {e}");
+                    return false;
+                }
                 // The image stays as far as it got (it can be saved as it
                 // is), but it is not tried again, nor moved by a pan.
                 self.error = Some(e);
-                if let Some(job) = self.deep.take() {
-                    self.failed = Some(job.key.clone());
-                    self.last_iterate = Some(job.key);
-                }
+                self.failed = Some(job.key.clone());
+                self.last_iterate = Some(job.key);
                 return false;
             }
         };
@@ -1144,6 +1293,12 @@ impl CanvasRenderer {
             }
             Choice::Image(rects) => {
                 if let Some(main) = kit.main.as_mut() {
+                    debug_assert!(
+                        rects
+                            .iter()
+                            .all(|r| rect_dc(job.params.offset, &job.params.map, r) <= main.radius),
+                        "an image batch within its table's radius"
+                    );
                     main.upload(perturb, device, queue);
                 }
                 let sent = timing_from(&kit.timer, device);
@@ -1256,6 +1411,25 @@ mod tests {
         let d = diagonal(&m).to_f64();
         // Pixel centres, half a pixel in from the corners.
         assert!(d > corner && d < corner * 1.01, "{d} {corner}");
+    }
+
+    #[test]
+    fn a_timer_is_given_up_after_three_unusable_readings_in_a_row() {
+        let mut n = 0;
+        assert_eq!(learn_from_reading(Some(2.0), &mut n), Reading::Took(2.0));
+        assert_eq!(learn_from_reading(Some(0.0), &mut n), Reading::Unusable);
+        assert_eq!(learn_from_reading(None, &mut n), Reading::Unusable);
+        // A usable reading between them starts the count again.
+        assert_eq!(learn_from_reading(Some(1.5), &mut n), Reading::Took(1.5));
+        assert_eq!(
+            learn_from_reading(Some(f64::NAN), &mut n),
+            Reading::Unusable
+        );
+        assert_eq!(learn_from_reading(Some(-1.0), &mut n), Reading::Unusable);
+        assert_eq!(
+            learn_from_reading(Some(f64::INFINITY), &mut n),
+            Reading::GiveUp
+        );
     }
 
     #[test]

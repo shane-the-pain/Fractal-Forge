@@ -172,12 +172,92 @@ struct BlaEntry {
 /// What the uploaded reference looks like, for the uniform.
 #[derive(Clone, Copy, Debug)]
 struct Uploaded {
+    orbit: OrbitShape,
+    start_levels: u32,
+    zero_levels: u32,
+}
+
+/// Where an orbit's segments are, and its point.
+#[derive(Clone, Copy, Debug)]
+struct OrbitShape {
     reference: deep::Segment,
     start_m: u32,
     zero: deep::Segment,
+    point: ff_core::Complex,
+}
+
+/// A reference orbit in the GPU's layout. Making one converts every value,
+/// so a caller that must not stall makes it on another thread.
+#[derive(Clone, Debug)]
+pub struct GpuOrbit {
+    values: Vec<RefValue>,
+    shape: OrbitShape,
+}
+
+impl GpuOrbit {
+    /// `reference` in the GPU's layout.
+    pub fn new(reference: &Reference) -> Self {
+        Self {
+            values: reference
+                .values
+                .iter()
+                .map(|v| {
+                    let (m, e) = v.to_gpu();
+                    RefValue { m, e, _pad: 0 }
+                })
+                .collect(),
+            shape: OrbitShape {
+                reference: reference.start,
+                start_m: reference.start_m,
+                zero: reference.zero,
+                point: reference.point.to_complex(),
+            },
+        }
+    }
+}
+
+/// An approximation table in the GPU's layout (see [`GpuOrbit`]).
+#[derive(Clone, Debug)]
+pub struct GpuTable {
+    entries: Vec<BlaEntry>,
+    levels: Vec<[u32; 2]>,
     start_levels: u32,
     zero_levels: u32,
-    point: ff_core::Complex,
+}
+
+impl GpuTable {
+    /// `table` in the GPU's layout.
+    pub fn new(table: &BlaTable) -> Self {
+        let entries = table
+            .entries
+            .iter()
+            .map(|b| {
+                let (a, a_e) = b.a.to_gpu();
+                let (bm, b_e) = b.b.to_gpu();
+                let r = b.r.log2();
+                BlaEntry {
+                    a,
+                    a_e,
+                    r_log2: if r.is_finite() { r as f32 } else { -1e30 },
+                    b: bm,
+                    b_e,
+                    _pad: 0,
+                }
+            })
+            .collect();
+        let mut levels = vec![[0u32; 2]; 2 * MAX_LEVELS];
+        for (si, segment_levels) in table.levels.iter().enumerate() {
+            for (k, &(offset, count)) in segment_levels.iter().take(MAX_LEVELS).enumerate() {
+                levels[si * MAX_LEVELS + k] = [offset, count];
+            }
+        }
+        Self {
+            entries,
+            levels,
+            start_levels: table.levels[0].len().min(MAX_LEVELS) as u32,
+            zero_levels: table.levels[1].len().min(MAX_LEVELS) as u32,
+        }
+    }
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -356,37 +436,23 @@ impl PerturbPass {
         reference: &Reference,
         table: &BlaTable,
     ) {
-        let values: Vec<RefValue> = reference
-            .values
-            .iter()
-            .map(|v| {
-                let (m, e) = v.to_gpu();
-                RefValue { m, e, _pad: 0 }
-            })
-            .collect();
-        let entries: Vec<BlaEntry> = table
-            .entries
-            .iter()
-            .map(|b| {
-                let (a, a_e) = b.a.to_gpu();
-                let (bm, b_e) = b.b.to_gpu();
-                let r = b.r.log2();
-                BlaEntry {
-                    a,
-                    a_e,
-                    r_log2: if r.is_finite() { r as f32 } else { -1e30 },
-                    b: bm,
-                    b_e,
-                    _pad: 0,
-                }
-            })
-            .collect();
-        let mut levels = vec![[0u32; 2]; 2 * MAX_LEVELS];
-        for (si, segment_levels) in table.levels.iter().enumerate() {
-            for (k, &(offset, count)) in segment_levels.iter().take(MAX_LEVELS).enumerate() {
-                levels[si * MAX_LEVELS + k] = [offset, count];
-            }
-        }
+        let orbit = GpuOrbit::new(reference);
+        self.upload_gpu(device, queue, Some(&orbit), &GpuTable::new(table));
+    }
+
+    /// Uploads `table`, made ready on another thread, and `orbit` with it;
+    /// with `orbit` `None` the table is for the orbit the pass holds, which
+    /// stays. Writing them is all that is left to do here.
+    ///
+    /// # Panics
+    /// If `orbit` is `None` and the pass holds no orbit.
+    pub fn upload_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        orbit: Option<&GpuOrbit>,
+        table: &GpuTable,
+    ) {
         let grow = |buf: &mut wgpu::Buffer, label: &str, bytes: &[u8]| {
             if (bytes.len() as u64) > buf.size() {
                 *buf = new_storage(
@@ -400,34 +466,38 @@ impl PerturbPass {
                 false
             }
         };
-        let mut regrown = grow(
-            &mut self.refs,
-            "perturb reference",
-            bytemuck::cast_slice(&values),
-        );
+        let mut regrown = false;
+        if let Some(orbit) = orbit {
+            regrown |= grow(
+                &mut self.refs,
+                "perturb reference",
+                bytemuck::cast_slice(&orbit.values),
+            );
+        }
         regrown |= grow(
             &mut self.blas,
             "perturb approximations",
-            bytemuck::cast_slice(&entries),
+            bytemuck::cast_slice(&table.entries),
         );
         if regrown {
             self.bind_group = None;
         }
-        if !values.is_empty() {
-            queue.write_buffer(&self.refs, 0, bytemuck::cast_slice(&values));
+        if let Some(orbit) = orbit.filter(|o| !o.values.is_empty()) {
+            queue.write_buffer(&self.refs, 0, bytemuck::cast_slice(&orbit.values));
         }
-        if !entries.is_empty() {
-            queue.write_buffer(&self.blas, 0, bytemuck::cast_slice(&entries));
+        if !table.entries.is_empty() {
+            queue.write_buffer(&self.blas, 0, bytemuck::cast_slice(&table.entries));
         }
-        queue.write_buffer(&self.levels, 0, bytemuck::cast_slice(&levels));
+        queue.write_buffer(&self.levels, 0, bytemuck::cast_slice(&table.levels));
         self.upload_generation += 1;
+        let held = match orbit {
+            Some(o) => o.shape,
+            None => self.uploaded.expect("an orbit for the table").orbit,
+        };
         self.uploaded = Some(Uploaded {
-            reference: reference.start,
-            start_m: reference.start_m,
-            zero: reference.zero,
-            start_levels: table.levels[0].len().min(MAX_LEVELS) as u32,
-            zero_levels: table.levels[1].len().min(MAX_LEVELS) as u32,
-            point: reference.point.to_complex(),
+            orbit: held,
+            start_levels: table.start_levels,
+            zero_levels: table.zero_levels,
         });
     }
 
@@ -475,22 +545,22 @@ impl PerturbPass {
             smooth_degree: params.smooth_degree.unwrap_or(0.0) as f32,
             glitch_log2: GLITCH_LOG2 as f32,
             p1: [s.p1.re as f32, s.p1.im as f32],
-            ref_c: [up.point.re as f32, up.point.im as f32],
+            ref_c: [up.orbit.point.re as f32, up.orbit.point.im as f32],
             offset_m,
             offset_e,
             julia: u32::from(s.formula.julia),
             step_x_m,
             step_x_e,
-            start_m: up.start_m,
+            start_m: up.orbit.start_m,
             step_y_m,
             step_y_e,
-            start_base: up.reference.base,
-            start_len: up.reference.len,
-            start_first: up.reference.bla_first,
+            start_base: up.orbit.reference.base,
+            start_len: up.orbit.reference.len,
+            start_first: up.orbit.reference.bla_first,
             start_levels: up.start_levels,
-            zero_base: up.zero.base,
-            zero_len: up.zero.len,
-            zero_first: up.zero.bla_first,
+            zero_base: up.orbit.zero.base,
+            zero_len: up.orbit.zero.len,
+            zero_first: up.orbit.zero.bla_first,
             zero_levels: up.zero_levels,
             col_offset: 0,
             col_count: params.map.size[0],

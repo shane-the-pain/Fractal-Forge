@@ -290,12 +290,20 @@ fn a_still_view_takes_a_new_reference_after_the_wait() {
         .as_ref()
         .and_then(|j| j.moved)
         .expect("a moved deep image");
-    // The strips come in, then, only once the view has been still for the
-    // wait, a new reference at its centre, which changes nothing on screen.
+    // The strips come in (however long they take, the view is not still
+    // for long enough meanwhile)...
+    r.deep_kit.recentre.still = Duration::from_secs(3600);
     while r.busy() {
         frame(&mut r, &doc, os, &ctx);
     }
     let shown = colors(&r);
+    assert_eq!(
+        r.deep_kit.references, references,
+        "a new reference too soon"
+    );
+    // ...then, only once the view has been still for the wait, a new
+    // reference at its centre, which changes nothing on screen.
+    r.deep_kit.recentre.still = still;
     let start = Instant::now();
     while r.deep_kit.references == references {
         frame(&mut r, &doc, os, &ctx);
@@ -465,33 +473,59 @@ fn glitches_found_before_a_pan_are_corrected_after_it() {
     );
 
     // A pan once every pixel is computed and its glitches counted but not
-    // yet looked for, and one just after a correction round started (which
-    // clears the count).
-    for during_correction in [false, true] {
+    // yet looked for; one just after a correction round started (which
+    // clears the count), before its reference came; and one halfway through
+    // a round, a row a batch.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum When {
+        Counted,
+        RoundStarted,
+        RoundUnderWay,
+    }
+    for when in [When::Counted, When::RoundStarted, When::RoundUnderWay] {
         let mut r = renderer().expect("GPU");
         r.deep_kit.options = glitch_options();
         r.deep_kit.recentre.still = Duration::from_millis(100);
         let mut doc = glitchy();
+        let start = Instant::now();
         loop {
             frame(&mut r, &doc, os, &ctx);
             let job = r.deep.as_ref().expect("a deep image");
-            let ready = if during_correction {
-                job.correction.is_some()
-            } else {
-                job.work.is_done()
+            let ready = match when {
+                When::Counted => job.work.is_done(),
+                When::RoundStarted => job.correction.is_some(),
+                When::RoundUnderWay => job.correction.as_ref().is_some_and(|c| {
+                    c.reference.is_some() && c.work.visible_left() < job.visible_pixels / 2
+                }),
             };
             if ready {
                 break;
             }
+            if when == When::RoundUnderWay && job.work.is_done() {
+                // Correction batches are not learned from: a row each.
+                r.deep_kit.sizer = BatchSizer::starting_at(1, FRAME_BUDGET_MS);
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "{when:?}");
+            std::thread::sleep(Duration::from_millis(1));
         }
         let job = r.deep.as_ref().expect("a deep image");
-        assert_eq!(job.corrections, u32::from(during_correction));
+        assert_eq!(job.corrections, u32::from(when != When::Counted));
         let before = glitched(&records(&r));
         assert!(before >= 20, "{before} pixels glitched");
         pan(&mut doc, 10.0, -6.0);
         r.prepare(&doc, SIZE, os, &ctx);
+        let job = r.deep.as_ref().expect("a deep image");
+        // A round cut short does not count, and its reference is dropped.
+        assert_eq!(job.corrections, 0, "{when:?}");
+        assert!(job.correction.is_none(), "{when:?}");
+        assert!(
+            job.orbit
+                .as_ref()
+                .is_none_or(|o| o.purpose != Purpose::Correction),
+            "{when:?}"
+        );
         settle(&mut r, &doc, os, &ctx);
-        let what = format!("during correction {during_correction}");
+        let what = format!("{when:?}");
         assert_eq!(r.deep_status.map(|s| s.glitched_left), Some(0), "{what}");
         let after = records(&r);
         let empty = after.iter().filter(|p| p.is_empty()).count();
@@ -500,4 +534,131 @@ fn glitches_found_before_a_pan_are_corrected_after_it() {
         // different counts on several percent of its pixels, so it is not
         // compared with a fresh render.)
     }
+}
+
+#[test]
+fn a_preview_nothing_can_make_gives_way_to_the_image() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let doc = seahorse();
+    // No earlier reference to borrow: the preview waits for the image's own.
+    frame(&mut r, &doc, os, &ctx);
+    let job = r.deep.as_mut().expect("a deep image");
+    assert!(job.main.is_none());
+    // The preview stands 300 pixels from the image's centre, as if the view
+    // had moved on before the image's reference was started: not even that
+    // reference can make it.
+    let [w, h] = job.key.map.size;
+    let dc = deep::pixel_dc(FeComplex::ZERO, &job.key.map, w / 2 + 300, h / 2);
+    let p = job.preview.as_mut().expect("a preview");
+    p.place.center = p.place.center.offset(dc);
+    let start = Instant::now();
+    while r.visible_pixels_left() > 0 || r.deep.as_ref().is_some_and(|j| j.main.is_none()) {
+        frame(&mut r, &doc, os, &ctx);
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the image waited for its preview"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    settle(&mut r, &doc, os, &ctx);
+    assert_matches_fresh(&r, &doc, os, 1, "without a preview");
+}
+
+#[test]
+fn a_new_image_stops_the_reference_of_the_one_before() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let mut doc = minibrot();
+    // The first image's reference (100,000 iterations) is on its way...
+    frame(&mut r, &doc, os, &ctx);
+    let job = r.deep.as_ref().expect("a deep image");
+    let first = job.orbit.as_ref().expect("a reference on its way");
+    assert_eq!(first.generation, job.generation);
+    let (generation, stop) = (first.generation, Arc::clone(&first.stop));
+    // ...when a zoom starts another image: its reference starts at once, and
+    // the first one's is told to stop.
+    zoom(&mut doc, 2.0);
+    frame(&mut r, &doc, os, &ctx);
+    let job = r.deep.as_ref().expect("a deep image");
+    assert!(job.generation > generation);
+    assert_eq!(
+        job.orbit.as_ref().map(|o| o.generation),
+        Some(job.generation)
+    );
+    assert!(
+        stop.load(Ordering::Relaxed),
+        "the old reference was stopped"
+    );
+    settle(&mut r, &doc, os, &ctx);
+}
+
+#[test]
+fn an_error_once_the_image_is_complete_keeps_it() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    let mut doc = seahorse();
+    settle(&mut r, &doc, os, &ctx);
+    // A pan past half the canvas's diagonal, and a view that is not still
+    // for long enough to re-centre: the image completes and its job stays.
+    r.deep_kit.recentre.still = Duration::from_secs(3600);
+    pan(&mut doc, 100.0, 50.0);
+    let start = Instant::now();
+    while !r.deep.as_ref().is_some_and(|j| j.shown) {
+        frame(&mut r, &doc, os, &ctx);
+        assert!(start.elapsed() < Duration::from_secs(60), "never complete");
+    }
+    // Then a new reference at the view's centre, whose thread fails.
+    r.deep_kit.recentre.still = Duration::ZERO;
+    frame(&mut r, &doc, os, &ctx);
+    let job = r.deep.as_mut().expect("the job waits to re-centre");
+    assert_eq!(
+        job.orbit.as_ref().map(|o| o.purpose),
+        Some(Purpose::Recentre)
+    );
+    job.lose_orbit();
+    frame(&mut r, &doc, os, &ctx);
+    assert!(r.deep.is_none(), "the job ended");
+    assert_eq!((r.error.as_deref(), r.failed.as_ref()), (None, None));
+    assert!(r.image.as_ref().is_some_and(|(_, _, shown)| *shown));
+    // A pan goes on from it.
+    pan(&mut doc, 6.0, 0.0);
+    settle(&mut r, &doc, os, &ctx);
+    assert_eq!(r.error, None);
+    assert_matches_fresh(&r, &doc, os, 1, "after the error");
+}
+
+#[test]
+fn a_deep_image_seen_whole_stands_in_before_its_glitches_are_corrected() {
+    let Some(mut r) = renderer() else { return };
+    let ctx = egui::Context::default();
+    let os = overscan(16);
+    r.deep_kit.options = glitch_options();
+    let mut doc = glitchy();
+    settle(&mut r, &doc, os, &ctx);
+    // A zoom: the image stands in for the next one...
+    zoom(&mut doc, 1.5);
+    let start = Instant::now();
+    loop {
+        frame(&mut r, &doc, os, &ctx);
+        let job = r.deep.as_ref().expect("a deep image");
+        if job.work.visible_done() {
+            // ...which has its visible pixels, but not yet its margin and
+            // glitch correction.
+            assert!(!job.shown);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "never whole");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let seen = doc.precise_center.clone();
+    // Another zoom: the image seen whole stands in, not the one before it.
+    zoom(&mut doc, 1.5);
+    frame(&mut r, &doc, os, &ctx);
+    let held = r.stand.held.as_ref().map(|(place, _)| place.center.clone());
+    assert_eq!(held, Some(seen));
+    settle(&mut r, &doc, os, &ctx);
 }
