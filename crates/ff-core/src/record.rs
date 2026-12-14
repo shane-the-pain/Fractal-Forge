@@ -27,6 +27,11 @@ impl RecordFlags {
     pub const PERIOD: u32 = 1 << 3;
     /// Inside, proven analytically (main cardioid or period-2 bulb) without iterating.
     pub const INTERIOR_SHORTCUT: u32 = 1 << 4;
+    /// The whole flags word of a pixel not computed yet (every bit set, which
+    /// no computed pixel has: it would be both escaped and inside). The canvas
+    /// marks pixels this way while an image comes in or after a pan, and the
+    /// color pass leaves them transparent.
+    pub const EMPTY: u32 = u32::MAX;
 
     /// Whether every bit of `mask` is set.
     pub fn contains(self, mask: u32) -> bool {
@@ -53,6 +58,18 @@ pub struct PixelRecord {
 pub const RECORD_SIZE: u64 = std::mem::size_of::<PixelRecord>() as u64;
 
 impl PixelRecord {
+    /// A pixel not computed yet (see [`RecordFlags::EMPTY`]).
+    pub const EMPTY: PixelRecord = PixelRecord {
+        iter: 0.0,
+        data: [0.0; 2],
+        flags: RecordFlags::EMPTY,
+    };
+
+    /// Whether this pixel has not been computed yet.
+    pub fn is_empty(&self) -> bool {
+        self.flags == RecordFlags::EMPTY
+    }
+
     /// Builds a record.
     pub fn new(iter: f32, data: [f32; 2], flags: u32) -> Self {
         Self { iter, data, flags }

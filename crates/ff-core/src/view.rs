@@ -326,6 +326,17 @@ impl PixelMap {
         }
     }
 
+    /// The same pixels with a margin of `margin` pixels added on every side:
+    /// the same centre and steps, so pixel `(c, r)` of this map is pixel
+    /// `(c + margin, r + margin)` of the larger one, computed in `f32` to the
+    /// same value (the canvas renders ahead of a pan this way).
+    pub fn expanded(&self, margin: u32) -> PixelMap {
+        PixelMap {
+            size: [self.size[0] + 2 * margin, self.size[1] + 2 * margin],
+            ..*self
+        }
+    }
+
     /// The same view at a different image size: the same centre, scaled so the
     /// picture covers the same part of the plane (by height, as [`Viewport`]
     /// fits its frame).
@@ -411,6 +422,18 @@ impl PixelMap {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn expanded_maps_keep_every_pixel() {
+        let map =
+            PixelMap::from_center_mag([301, 200], Complex::new(-0.75, 0.1), 3.0, 1.0, 20.0, 0.0);
+        let big = map.expanded(37);
+        assert_eq!(big.size, [375, 274]);
+        for (c, r) in [(0, 0), (300, 199), (150, 17)] {
+            assert_eq!(map.pixel_f32(c, r), big.pixel_f32(c + 37, r + 37));
+        }
+    }
+
     use super::*;
 
     fn close(a: f64, b: f64, tol: f64) -> bool {

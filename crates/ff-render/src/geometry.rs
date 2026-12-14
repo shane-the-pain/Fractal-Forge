@@ -534,6 +534,11 @@ impl GeometryJob {
         self.sizer.record(units, ms);
     }
 
+    /// The last batch finished within its frame (see [`BatchSizer::grow`]).
+    pub fn grow(&mut self) {
+        self.sizer.grow();
+    }
+
     /// Encodes the next batch, then turns everything drawn so far into
     /// the target's records (color them afterwards with the color pass).
     /// `units` overrides the batch size (in points, orbits, popcorn rows or

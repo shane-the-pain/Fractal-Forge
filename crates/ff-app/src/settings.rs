@@ -55,6 +55,12 @@ pub struct Settings {
     /// Calmer demos: slower cameras and cycling, crossfades for cuts.
     /// `None` follows the system's "Reduce motion".
     pub calmer_demos: Option<bool>,
+    /// Pixels rendered beyond each edge of the canvas ahead of a pan, in
+    /// physical screen pixels (0 is off).
+    pub overscan: u32,
+    /// Whether deep-zoom images get that margin too (it adds to every
+    /// deep image's time).
+    pub overscan_deep: bool,
     /// The Explain panel ("What am I looking at?") is open when the app
     /// starts (its "Don't show this on opening" box clears this).
     pub explain_on_open: bool,
@@ -119,6 +125,8 @@ impl Default for Settings {
             attract_minutes: DEFAULT_ATTRACT_MINUTES,
             attract_explained: false,
             calmer_demos: None,
+            overscan: crate::canvas::DEFAULT_OVERSCAN,
+            overscan_deep: true,
             explain_on_open: true,
             explain_depth: ExplainDepth::Plain,
             part_labels: false,
@@ -187,13 +195,16 @@ impl Settings {
 
     /// Reads settings from `path`; a missing or unreadable file gives the defaults.
     pub fn load_from(path: &Path) -> Settings {
-        match std::fs::read_to_string(path) {
+        let mut settings = match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
                 log::warn!("{}: {e}; using default settings", path.display());
                 Settings::default()
             }),
             Err(_) => Settings::default(),
-        }
+        };
+        // A file edited by hand may ask for any margin.
+        settings.overscan = settings.overscan.min(crate::canvas::MAX_OVERSCAN);
+        settings
     }
 
     /// Writes the settings file.
@@ -242,6 +253,8 @@ mod tests {
             attract_minutes: 12,
             attract_explained: true,
             calmer_demos: Some(true),
+            overscan: 64,
+            overscan_deep: false,
             explain_on_open: false,
             explain_depth: ExplainDepth::Math,
             part_labels: true,
@@ -263,6 +276,13 @@ mod tests {
         // From before the Explain panel: it opens, in plain words.
         assert!(loaded.explain_on_open && !loaded.part_labels);
         assert_eq!(loaded.explain_depth, ExplainDepth::Plain);
+        assert_eq!(loaded.overscan, crate::canvas::DEFAULT_OVERSCAN);
+        // A margin edited by hand is kept within the largest one offered.
+        std::fs::write(&path, "overscan = 4000000000\n").unwrap();
+        assert_eq!(
+            Settings::load_from(&path).overscan,
+            crate::canvas::MAX_OVERSCAN
+        );
         // A broken file gives the defaults.
         std::fs::write(&path, "library_folders = [").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());

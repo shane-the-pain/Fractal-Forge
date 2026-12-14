@@ -312,8 +312,8 @@ impl ImageState {
     /// are not drawn until then).
     pub fn from_records(device: &wgpu::Device, queue: &wgpu::Queue, image: &ImageRecords) -> Self {
         let [w, h] = image.size;
-        let target = RenderTarget::new(device, w, h);
-        ff_render::write_records(queue, &target, &image.records);
+        let mut target = RenderTarget::new(device, w, h);
+        ff_render::write_records(queue, &mut target, &image.records);
         Self {
             target: Some((image.size, target)),
             whole: Some(image.size),
@@ -690,6 +690,7 @@ impl Renderer {
                     let end = (row + self.sizer.rows(w)).min(sh);
                     let band = Band {
                         rows: row..end,
+                        cols: None,
                         origin: [0, y0],
                     };
                     let start = Instant::now();

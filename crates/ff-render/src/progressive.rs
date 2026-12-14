@@ -67,6 +67,12 @@ impl BatchSizer {
         self.rows(width).min(cap.max(8))
     }
 
+    /// The next batch half as big again: the last one finished well within
+    /// its frame, though how quickly is not known.
+    pub fn grow(&mut self) {
+        self.pixels = (self.pixels + self.pixels / 2).min(Self::MAX_PIXELS);
+    }
+
     /// Learns from a batch of `pixels` that took `ms`: the next batch aims
     /// for the target at the rate just seen, growing at most 1.5× and
     /// shrinking at most 8× per batch (a slow band means slow rows ahead).

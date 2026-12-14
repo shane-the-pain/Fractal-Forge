@@ -25,6 +25,7 @@ mod geometry;
 mod perturb;
 mod progressive;
 mod readback;
+mod shift;
 mod target;
 mod thumb;
 mod timer;
@@ -39,7 +40,8 @@ pub use perturb::{
     glitch_pick, perturb_source, DeepOutcome, PerturbParams, PerturbPass, BAND_ROWS,
 };
 pub use progressive::{preview_size, BatchSizer, FRAME_BUDGET_MS};
-pub use readback::{read_output_rgba, read_records, write_records};
+pub use readback::{read_output_rgba, read_output_rgba_at, read_records, write_records};
+pub use shift::ShiftPass;
 pub use target::{RenderTarget, OUTPUT_FORMAT};
 pub use thumb::{thumbnail_size, Thumbnail, ThumbnailJob, Thumbnailer};
 pub use timer::{GpuTimer, TimerWrites};

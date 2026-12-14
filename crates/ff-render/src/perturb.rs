@@ -144,7 +144,10 @@ struct ParamsUniform {
     zero_len: u32,
     zero_first: u32,
     zero_levels: u32,
+    col_offset: u32,
+    col_count: u32,
     _pad: u32,
+    ring: [u32; 2],
 }
 
 #[repr(C)]
@@ -489,7 +492,10 @@ impl PerturbPass {
             zero_len: up.zero.len,
             zero_first: up.zero.bla_first,
             zero_levels: up.zero_levels,
+            col_offset: 0,
+            col_count: params.map.size[0],
             _pad: 0,
+            ring: [0, 0],
         }
     }
 
@@ -529,10 +535,42 @@ impl PerturbPass {
         only_glitched: bool,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> Result<(), CodegenError> {
+        let cols = 0..params.map.size[0];
+        self.encode_rect(
+            device,
+            queue,
+            encoder,
+            target,
+            params,
+            [rows, cols],
+            only_glitched,
+            timestamp_writes,
+        )
+    }
+
+    /// [`Self::encode`] for part of the rows: `[rows, cols]` of the image
+    /// (the strips a pan exposes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &RenderTarget,
+        params: &PerturbParams,
+        [rows, cols]: [Range<u32>; 2],
+        only_glitched: bool,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> Result<(), CodegenError> {
         let [w, h] = params.map.size;
         assert!(target.fits(w, h), "image {w}×{h} exceeds the target");
+        let col_start = cols.start.min(w);
+        let cols = col_start..cols.end.min(w).max(col_start);
         let pipeline = self.pipeline(device, params.floatexp)?;
-        let uniform = self.uniform(params, &rows, only_glitched);
+        let mut uniform = self.uniform(params, &rows, only_glitched);
+        uniform.col_offset = cols.start;
+        uniform.col_count = cols.end - cols.start;
+        uniform.ring = target.ring();
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let key = (target.generation(), self.upload_generation);
         if self.bind_group.as_ref().map(|(k, _)| *k) != Some(key) {
@@ -577,8 +615,10 @@ impl PerturbPass {
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, bind_group, &[]);
-        let (gx, gy) = workgroups_for(w, rows.end - rows.start);
-        pass.dispatch_workgroups(gx, gy, 1);
+        let (gx, gy) = workgroups_for(cols.end - cols.start, rows.end - rows.start);
+        if gx > 0 && gy > 0 {
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
         self.dispatches += 1;
         Ok(())
     }
@@ -700,7 +740,7 @@ pub fn glitch_pick(records: &[PixelRecord], width: u32) -> Option<(u32, u32)> {
     let glitched: Vec<(u32, u32)> = records
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.flags().contains(RecordFlags::GLITCH))
+        .filter(|(_, r)| !r.is_empty() && r.flags().contains(RecordFlags::GLITCH))
         .map(|(i, _)| ((i as u32) % width, (i as u32) / width))
         .collect();
     if glitched.is_empty() {
@@ -722,7 +762,7 @@ mod tests {
 
     #[test]
     fn uniform_matches_wgsl_layout() {
-        assert_eq!(std::mem::size_of::<ParamsUniform>(), 144);
+        assert_eq!(std::mem::size_of::<ParamsUniform>(), 160);
         use std::mem::offset_of;
         assert_eq!(offset_of!(ParamsUniform, bailout), 36);
         assert_eq!(offset_of!(ParamsUniform, p1), 48);
@@ -731,6 +771,9 @@ mod tests {
         assert_eq!(offset_of!(ParamsUniform, step_y_m), 96);
         assert_eq!(offset_of!(ParamsUniform, start_len), 112);
         assert_eq!(offset_of!(ParamsUniform, zero_levels), 136);
+        assert_eq!(offset_of!(ParamsUniform, col_offset), 140);
+        assert_eq!(offset_of!(ParamsUniform, col_count), 144);
+        assert_eq!(offset_of!(ParamsUniform, ring), 152);
         assert_eq!(std::mem::size_of::<RefValue>(), 16);
         assert_eq!(std::mem::size_of::<BlaEntry>(), 32);
     }
@@ -753,5 +796,7 @@ mod tests {
         let pick = glitch_pick(&records, 4).unwrap();
         assert!([(1, 1), (2, 1), (1, 2), (2, 2)].contains(&pick));
         assert!(glitch_pick(&[PixelRecord::default(); 4], 2).is_none());
+        // Pixels not computed yet have every flag bit set but are not glitches.
+        assert!(glitch_pick(&[PixelRecord::EMPTY; 4], 2).is_none());
     }
 }
