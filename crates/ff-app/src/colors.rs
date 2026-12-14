@@ -98,6 +98,9 @@ pub struct ColorTools {
     pub cycling: Cycling,
     /// The palette editor window is open.
     pub editor_open: bool,
+    /// The palette entry that colors the probe's pixel, once its stepper
+    /// is at the end, and how strongly it is lit (0 to 1).
+    pub probe_entry: Option<(usize, f32)>,
     editor: Editor,
     seed: u64,
     message: Option<String>,
@@ -108,6 +111,7 @@ impl Default for ColorTools {
         Self {
             cycling: Cycling::default(),
             editor_open: false,
+            probe_entry: None,
             editor: Editor::default(),
             seed: 0x5eed,
             message: None,
@@ -420,8 +424,19 @@ impl ColorTools {
             }
         });
         let e = &mut self.editor;
-        if let Some((lo, hi)) = palette_strip(ui, &doc.palette, Some((e.lo, e.hi))) {
+        let marker = self.probe_entry.filter(|&(i, _)| i < doc.palette.len());
+        if let Some((lo, hi)) = palette_strip(ui, &doc.palette, Some((e.lo, e.hi)), marker) {
             (e.lo, e.hi) = (lo, hi);
+        }
+        if let Some((i, _)) = marker {
+            ui.label(
+                RichText::new(format!(
+                    "📍 The probe's pixel gets entry {i} of {}",
+                    doc.palette.len()
+                ))
+                .small()
+                .weak(),
+            );
         }
 
         // Gradient stops, while the palette is still a gradient.
@@ -584,10 +599,13 @@ fn color32(c: [u8; 3]) -> Color32 {
 
 /// Draws the palette as a strip; with `selection`, dragging selects a range,
 /// which is returned when it changes.
+/// The palette as a strip, with the editor's selection, and `marker`: an
+/// entry outlined and lit with a strength from 0 to 1 (the probe's).
 fn palette_strip(
     ui: &mut egui::Ui,
     palette: &Palette,
     selection: Option<(usize, usize)>,
+    marker: Option<(usize, f32)>,
 ) -> Option<(usize, usize)> {
     let width = ui.available_width().clamp(120.0, 900.0);
     let sense = if selection.is_some() {
@@ -610,6 +628,29 @@ fn palette_strip(
     let index_at = |x: f32| -> usize {
         (((x - rect.left()) / rect.width()).clamp(0.0, 0.9999) * n as f32) as usize
     };
+    if let Some((i, lit)) = marker {
+        let x = rect.left() + rect.width() * (i as f32 + 0.5) / n as f32;
+        let half = (rect.width() / n as f32 * 0.5).max(3.0);
+        let entry = Rect::from_min_max(
+            Pos2::new(x - half, rect.top() + 1.0),
+            Pos2::new(x + half, rect.bottom() - 1.0),
+        );
+        if lit > 0.0 {
+            painter.rect_filled(entry, 1.0, Color32::from_white_alpha((lit * 170.0) as u8));
+        }
+        painter.rect_stroke(
+            entry,
+            1.0,
+            Stroke::new(3.0, Color32::from_black_alpha(200)),
+            egui::StrokeKind::Outside,
+        );
+        painter.rect_stroke(
+            entry,
+            1.0,
+            Stroke::new(1.5, Color32::WHITE),
+            egui::StrokeKind::Outside,
+        );
+    }
     let mut result = None;
     if let Some((lo, hi)) = selection {
         let x_of = |i: usize| rect.left() + rect.width() * i as f32 / n as f32;

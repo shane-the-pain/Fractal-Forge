@@ -550,6 +550,72 @@ pub fn bignum_pixel(settings: &DeepSettings, pixel: &BigComplex) -> (u32, bool) 
     }
 }
 
+/// One point's orbit at full precision (see [`point_orbit`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointOrbit {
+    /// `z` at the start and after each step.
+    pub values: Vec<FeComplex>,
+    /// Each value minus the origin asked for, at full precision, so that
+    /// values next to a deep view can be placed on it.
+    pub deltas: Vec<FeComplex>,
+    /// Whether the last value escaped.
+    pub escaped: bool,
+}
+
+/// One point's orbit at full precision, for the point probe: `z` at the start
+/// and after each step, iterated exactly as [`bignum_pixel`] iterates, up to
+/// `max_len` values whatever the iteration limit. It ends with the value that
+/// escaped, if one did, or before a value too large to hold (which a bailout
+/// test other than `mod` can allow). With an `origin` (at `point`'s
+/// precision), each value's difference from it is kept too.
+pub fn point_orbit(
+    settings: &DeepSettings,
+    point: &BigComplex,
+    max_len: usize,
+    origin: Option<&BigComplex>,
+) -> PointOrbit {
+    let frac = point.frac_limbs();
+    let f = settings.formula;
+    let d = f.degree;
+    let p1 = BigComplex::from_complex(settings.p1, frac);
+    let c = if f.julia { p1.clone() } else { point.clone() };
+    let mut z = match f.init {
+        DeepInit::PixelPlusP1 => point.add(&p1),
+        DeepInit::PixelPowerPlusP1 => point.powi(d).add(&p1),
+        DeepInit::Pixel => point.clone(),
+    };
+    let origin = origin.map(|o| o.with_frac(frac));
+    let mut out = PointOrbit {
+        values: vec![z.to_fe()],
+        deltas: Vec::new(),
+        escaped: false,
+    };
+    let delta = |z: &BigComplex, out: &mut PointOrbit| {
+        if let Some(o) = &origin {
+            out.deltas.push(z.sub(o).to_fe());
+        }
+    };
+    delta(&z, &mut out);
+    while out.values.len() < max_len {
+        z = step_big(&z, &c, d);
+        let fe = z.to_fe();
+        let zc = fe.to_complex();
+        let m = zc.norm_sqr();
+        if settings.escaped(zc) {
+            out.values.push(fe);
+            delta(&z, &mut out);
+            out.escaped = true;
+            break;
+        }
+        if !m.is_finite() || m > 1e20 {
+            break;
+        }
+        out.values.push(fe);
+        delta(&z, &mut out);
+    }
+    out
+}
+
 /// The period of the lowest-period minibrot whose atom domain holds the disc
 /// `|c - center| < radius`, up to `max_period` (`z² + c`).
 pub fn ball_period(center: &BigComplex, radius: FloatExp, max_period: u32) -> Option<u32> {
@@ -759,6 +825,66 @@ mod tests {
         }
         assert!(counts.len() > 5, "a flat image tests nothing: {counts:?}");
         assert!(differing * 100 <= total, "{differing} of {total} differ");
+    }
+
+    /// The probe's orbits end where full-precision iteration says the pixel
+    /// escapes, follow the reference orbit value for value, and place each
+    /// value against an origin at full precision, 1e30 deep and for every
+    /// deep formula.
+    #[test]
+    fn point_orbits_match_bignum_iteration() {
+        let s = mandel(2000);
+        let (map, center) = near_i(1e30, [12, 9]);
+        let mut escaped_seen = 0;
+        for (col, row) in [(0, 0), (5, 4), (11, 8), (3, 7), (9, 2)] {
+            let dc = pixel_dc(FeComplex::ZERO, &map, col, row);
+            let point = center.offset(dc);
+            let orbit = point_orbit(&s, &point, 10_000, Some(&center));
+            let (count, bignum_escaped) = bignum_pixel(&s, &point);
+            assert_eq!(orbit.escaped, bignum_escaped);
+            if orbit.escaped {
+                escaped_seen += 1;
+                assert_eq!(orbit.values.len() - 1, count as usize);
+            }
+            let r = reference_orbit(&s, &point);
+            let reference = &r.segment(r.start)[r.start_m as usize..];
+            let n = orbit.values.len().min(reference.len());
+            assert!(n > 20, "{n}");
+            assert_eq!(&orbit.values[..n], &reference[..n]);
+            // The start is the pixel itself: its offset from the centre.
+            assert_eq!(orbit.deltas.len(), orbit.values.len());
+            let start = orbit.deltas[0].sub(dc).norm().to_f64();
+            assert!(start <= 1e-12 * dc.norm().to_f64(), "{start}");
+        }
+        assert!(escaped_seen > 0);
+        for name in ["julia", "mandel4", "julia4"] {
+            let s = DeepSettings {
+                formula: DeepFormula::for_builtin(name).unwrap(),
+                p1: Complex::new(-0.4, 0.6),
+                ..mandel(500)
+            };
+            for c in [Complex::new(0.11, 0.37), Complex::new(0.6, -0.3)] {
+                let point = BigComplex::from_complex(c, 2);
+                let orbit = point_orbit(&s, &point, 10_000, None);
+                let (count, bignum_escaped) = bignum_pixel(&s, &point);
+                assert_eq!(orbit.escaped, bignum_escaped, "{name} {c:?}");
+                if orbit.escaped {
+                    assert_eq!(orbit.values.len() - 1, count as usize, "{name} {c:?}");
+                }
+                assert!(orbit.deltas.is_empty());
+            }
+        }
+        // Past the iteration limit when asked: c = i is preperiodic and
+        // never escapes; c = 1 starts at 1 and escapes at step 1 (|2|² = 4).
+        let i = BigComplex::from_complex(Complex::new(0.0, 1.0), 2);
+        let orbit = point_orbit(&mandel(10), &i, 50, None);
+        assert_eq!(orbit, point_orbit(&s, &i, 50, None));
+        assert_eq!(orbit.values.len(), 50);
+        assert!(!orbit.escaped);
+        let one = BigComplex::from_complex(Complex::new(1.0, 0.0), 2);
+        let orbit = point_orbit(&mandel(10), &one, 50, None);
+        assert!(orbit.escaped);
+        assert_eq!(orbit.values.len(), 2);
     }
 
     #[test]

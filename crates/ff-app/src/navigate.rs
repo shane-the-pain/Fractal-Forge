@@ -17,6 +17,8 @@ pub enum Tool {
     Click,
     /// Drag to move the image.
     Pan,
+    /// Click to pin the point probe: the point's orbit, step by step.
+    Probe,
 }
 
 impl Tool {
@@ -26,6 +28,7 @@ impl Tool {
             Tool::Box => "Zoom box",
             Tool::Click => "Click zoom",
             Tool::Pan => "Pan",
+            Tool::Probe => "Probe",
         }
     }
 }

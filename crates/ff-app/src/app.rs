@@ -13,7 +13,7 @@ use ff_core::ir::{BailoutTest, Func};
 use ff_core::PrecisionMode;
 use ff_formula::builtins::{Group, BUILTIN_TYPES};
 
-use crate::actions::{self, Action, Menu, ACTIONS};
+use crate::actions::{self, Action, Menu, ACTIONS, PROBE_KEYS};
 use crate::bookmarks::{BookmarkAction, Bookmarks, BOOKMARK_SIZE};
 use crate::canvas::{canvas_ui, CanvasInfo, CanvasRenderer, CanvasState};
 use crate::colors::ColorTools;
@@ -29,11 +29,11 @@ use crate::document::Document;
 use crate::evolve::Evolver;
 use crate::export::ExportDialog;
 use crate::history::{History, THUMB_SIZE};
-use crate::learn::{self, Learn, Panel, PanelOut};
+use crate::learn::{self, probe_view, Learn, Panel, PanelOut};
 use crate::library::{Library, LibraryAction, Message};
 use crate::movie::MovieDialog;
 use crate::navigate::Tool;
-use crate::preview::{julia_doc, JuliaPreview};
+use crate::preview::{julia_doc, JuliaPreview, PREVIEW_SIZE};
 use crate::saving::{encode_image, save_image_dialog, SaveDialog};
 use crate::scrub::scrub_label;
 use crate::settings::Settings;
@@ -284,6 +284,8 @@ const RECORDING_NOTE: &str = "Recording a demo: each view you settle on becomes 
 mod explain_tests;
 #[cfg(test)]
 mod harness;
+#[cfg(test)]
+mod probe_tests;
 #[cfg(test)]
 mod record_tests;
 #[cfg(test)]
@@ -1004,12 +1006,17 @@ impl ForgeApp {
             Action::ToolBox => self.set_tool(Tool::Box),
             Action::ToolClick => self.set_tool(Tool::Click),
             Action::ToolPan => self.set_tool(Tool::Pan),
+            Action::ToolProbe => self.choose_probe(),
             Action::ZoomIn => self.zoom_centre(2.0),
             Action::ZoomOut => self.zoom_centre(0.5),
             Action::ZoomBoxIn => self.view.zoom_box_smaller(),
             Action::ZoomBoxOut => self.view.zoom_box_larger(&mut self.doc),
             Action::ResetView => self.reset_view(),
-            Action::JuliaToggle => self.doc.toggle_julia(self.canvas.cursor),
+            Action::JuliaToggle => {
+                // The preview shows the probe's Julia set: Space opens that.
+                let at = self.probe_julia_point().or(self.canvas.cursor);
+                self.doc.toggle_julia(at);
+            }
             Action::JuliaPreview => {
                 self.julia_preview = !self.julia_preview;
                 self.settings.julia_preview = self.julia_preview;
@@ -1028,6 +1035,20 @@ impl ForgeApp {
                 self.save_settings();
             }
             Action::Glossary => self.learn.glossary.toggle(),
+            Action::ProbeBack => {
+                let now = self.now();
+                self.view.probe.back(now);
+            }
+            Action::ProbeForward => {
+                let now = self.now();
+                self.view.probe.forward(now);
+            }
+            Action::ProbePlay => {
+                let now = self.now();
+                self.view.probe.play_pause(now);
+            }
+            Action::ProbeJulia => self.view.probe.julia = !self.view.probe.julia,
+            Action::ProbeClear => self.view.probe.clear(),
             Action::CyclePlay => self.colors.toggle_cycling(),
             Action::RenderQuality => {
                 self.view.quality = self.view.quality.toggled();
@@ -1157,6 +1178,9 @@ impl ForgeApp {
         if let Some(term) = out.glossary {
             self.learn.glossary.show_term(term.as_deref());
         }
+        if out.probe {
+            self.run(Action::ToolProbe);
+        }
         if out.settings_changed {
             self.save_settings();
         }
@@ -1184,6 +1208,19 @@ impl ForgeApp {
         self.save_settings();
     }
 
+    /// The Probe tool. It is not saved as the mouse tool: the next start
+    /// has the usual one. With no probe yet, the probe starts at the centre
+    /// of the view, so the keyboard alone can use it.
+    fn choose_probe(&mut self) {
+        self.view.tool = Tool::Probe;
+        if !self.view.probe.pinned() && self.doc.drawn().is_none() {
+            let now = self.now();
+            let calm = self.settings.calmer(self.reduce_motion);
+            let at = self.doc.precise_center.clone();
+            self.view.probe.pin(at, calm, now);
+        }
+    }
+
     /// Whether a toggle-like command is on, for checked menu entries and
     /// highlighted buttons.
     fn is_on(&self, action: Action) -> Option<bool> {
@@ -1196,6 +1233,9 @@ impl ForgeApp {
             Action::Crosshair => self.view.crosshair,
             Action::Explain => self.explain_open(),
             Action::PartLabels => self.view.part_labels,
+            Action::ToolProbe => self.view.tool == Tool::Probe,
+            Action::ProbePlay => self.view.probe.stepper.playing,
+            Action::ProbeJulia => self.view.probe.julia,
             Action::CyclePlay => self.colors.cycling.playing,
             Action::RenderQuality => self.view.quality == crate::canvas::Quality::Half,
             Action::TabParameters => self.inspector_tab == InspectorTab::Parameters,
@@ -1218,6 +1258,11 @@ impl ForgeApp {
                 self.recorder.is_some() || (self.player.is_none() && self.record_editor.is_none())
             }
             Action::MarkStep => self.recorder.is_some(),
+            Action::ToolProbe => self.doc.drawn().is_none(),
+            Action::ProbeBack | Action::ProbeForward | Action::ProbePlay | Action::ProbeClear => {
+                self.view.probe.pinned()
+            }
+            Action::ProbeJulia => self.view.probe.pinned() && probe_view::julia_offered(&self.doc),
             _ => true,
         }
     }
@@ -1347,6 +1392,7 @@ impl ForgeApp {
                     (Action::ToolBox, "⬚"),
                     (Action::ToolClick, "🔍"),
                     (Action::ToolPan, "✋"),
+                    (Action::ToolProbe, "📍"),
                     (Action::ZoomIn, "＋"),
                     (Action::ZoomOut, "－"),
                     (Action::ResetView, "🏠"),
@@ -1749,7 +1795,9 @@ impl ForgeApp {
         self.show_settings = open;
         if changed {
             self.settings.quality = self.view.quality;
-            self.settings.tool = self.view.tool;
+            if self.view.tool != Tool::Probe {
+                self.settings.tool = self.view.tool;
+            }
             self.settings.crosshair = self.view.crosshair;
             self.settings.julia_preview = self.julia_preview;
             self.settings.part_labels = self.view.part_labels;
@@ -1857,21 +1905,35 @@ impl ForgeApp {
         }
     }
 
-    /// The floating Julia preview over the canvas's corner.
+    /// The probe's `c`, when the Julia preview follows the probe.
+    fn probe_julia_point(&self) -> Option<ff_core::Complex> {
+        let probe = &self.view.probe;
+        if !(probe.julia && probe.pinned() && probe_view::julia_offered(&self.doc)) {
+            return None;
+        }
+        probe.probe.as_ref().map(|p| p.point)
+    }
+
+    /// The floating Julia preview over the canvas's corner: for the point
+    /// under the cursor, or for the probe's point with its orbit drawn in
+    /// the Julia set (whether the preview is switched on or not).
     fn julia_preview_ui(&mut self, ctx: &egui::Context) {
-        if !self.julia_preview {
+        let pinned = self.probe_julia_point();
+        if !self.julia_preview && pinned.is_none() {
             return;
         }
         let (Some(preview), Some(rect)) = (self.preview.as_mut(), self.canvas.rect) else {
             return;
         };
-        let Some(point) = self.canvas.cursor else {
+        let Some(point) = pinned.or(self.canvas.cursor) else {
             return;
         };
         let Some(julia) = julia_doc(&self.doc, point) else {
             return;
         };
         let texture = preview.update(&julia);
+        let probe = pinned.and(self.view.probe.probe.as_ref());
+        let step = self.view.probe.stepper.step;
         let side = 180.0;
         // Anchored by its bottom-right corner, so it stays inside the canvas
         // whatever its caption's width.
@@ -1883,16 +1945,25 @@ impl ForgeApp {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(side);
-                    ui.image(egui::load::SizedTexture::new(
+                    let image = ui.image(egui::load::SizedTexture::new(
                         texture,
                         egui::vec2(side, side),
                     ));
+                    if let Some(p) = probe {
+                        let map = julia.formula_params([PREVIEW_SIZE; 2]).map;
+                        probe_view::draw_in_julia(ui.painter(), image.rect, &map, p, step);
+                    }
                     ui.label(
                         RichText::new(format!("Julia {:+.4} {:+.4}i", point.re, point.im))
                             .small()
                             .monospace(),
                     );
-                    ui.label(RichText::new("Space opens it").small().weak());
+                    let note = if probe.is_some() {
+                        "The probe's c, and its orbit in this Julia set. Space opens it"
+                    } else {
+                        "Space opens it"
+                    };
+                    ui.label(RichText::new(note).small().weak());
                 });
             });
     }
@@ -2019,11 +2090,18 @@ impl ForgeApp {
                 self.learn.glossary.open = false;
             }
             self.colors.frame(&ctx, &mut self.doc, dt);
-            let skip: Vec<Action> = if self.type_picker.is_some() {
+            let mut skip: Vec<Action> = if self.type_picker.is_some() {
                 ACTIONS.iter().map(|a| a.action).collect()
             } else {
                 Vec::new()
             };
+            // The probe's keys are plain ones that mean something else when
+            // there is no probe (Esc, Enter), or while the zoom box is up.
+            if !self.view.probe.pinned() {
+                skip.extend(PROBE_KEYS);
+            } else if self.view.zoom_box.is_some() {
+                skip.extend([Action::ProbePlay, Action::ProbeClear]);
+            }
             for action in actions::pressed(&ctx, &skip) {
                 if self.enabled(action) {
                     self.run(action);
@@ -2038,6 +2116,15 @@ impl ForgeApp {
         let stage = self.player.as_ref().is_some_and(Player::stage);
         let status_bar = self.player.as_ref().is_none_or(|p| p.ui_state().status_bar);
         self.view.locked = showcase;
+        self.view.calm = self.settings.calmer(self.reduce_motion);
+        let now = self.now();
+        self.view.now = Some(now);
+        self.colors.probe_entry = self.view.probe.palette_marker(
+            &self.doc.colors,
+            self.doc.palette.len(),
+            now,
+            self.view.calm,
+        );
         if self.library.poll() {
             // Indexing runs in the background: look again soon.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2203,6 +2290,10 @@ impl ForgeApp {
             });
         }
         if !showcase {
+            if let Some(at) = self.canvas.probe_at.take() {
+                let now = self.now();
+                self.view.probe.pin(at, self.view.calm, now);
+            }
             self.learn_action(learn_out);
             if let Some(pick) = self.canvas.dropped.take() {
                 self.library.apply(pick, &mut self.doc);
@@ -2514,6 +2605,7 @@ impl TabViewer for Viewer<'_> {
                         doc: self.doc,
                         cmap: self.learn.cmap.as_mut(),
                         part_labels: &mut self.view.part_labels,
+                        probe: &mut self.view.probe,
                         now: self.now,
                         calm: self.calm,
                     },
