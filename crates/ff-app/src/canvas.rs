@@ -2017,6 +2017,13 @@ pub struct CanvasState {
     pub crosshair: bool,
     /// Outlines and labels for the parts of the Mandelbrot set.
     pub part_labels: bool,
+    /// The point probe and its stepper.
+    pub probe: crate::learn::probe_view::ProbeState,
+    /// Less motion (the system's or the app's setting).
+    pub calm: bool,
+    /// The app's clock this frame (tests stop it); `None` reads the
+    /// system's.
+    pub now: Option<Instant>,
     /// Fractint's keyboard zoom box, while it is up.
     pub zoom_box: Option<ZoomBox>,
     /// The canvas size in render pixels, as of the last frame.
@@ -2081,6 +2088,8 @@ pub struct CanvasInfo {
     /// A zoom box (dragged, or Fractint's keyboard box) was applied this
     /// frame.
     pub box_applied: bool,
+    /// The Probe tool clicked here.
+    pub probe_at: Option<BigComplex>,
 }
 
 /// Most orbit points traced.
@@ -2126,13 +2135,16 @@ pub fn canvas_ui(
     let mut frame = LocalFrame::new(size_px, doc.view.mag, doc.frame_terms);
     let modifiers = ui.input(|i| i.modifiers);
     let mut box_applied = false;
+    let mut probe_click = None;
 
-    // Right and middle drags always pan; a left drag does what the tool says.
+    // Right and middle drags always pan; a left drag does what the tool says
+    // (the Probe tool's clicks pin the probe, and its drags pan).
     let input = !state.locked;
+    let left_pans = matches!(state.tool, Tool::Pan | Tool::Probe);
     let pan_drag = input
         && (response.dragged_by(PointerButton::Secondary)
             || response.dragged_by(PointerButton::Middle)
-            || (state.tool == Tool::Pan && response.dragged_by(PointerButton::Primary)));
+            || (left_pans && response.dragged_by(PointerButton::Primary)));
     if pan_drag {
         let d = response.drag_delta() * ppp;
         pan_whole(
@@ -2200,6 +2212,9 @@ pub fn canvas_ui(
         }
         if pinch != 1.0 {
             frame.zoom_at(px, py, f64::from(pinch));
+        }
+        if state.tool == Tool::Probe && response.clicked_by(PointerButton::Primary) {
+            probe_click = Some((px, py));
         }
         if state.tool == Tool::Click && response.clicked_by(PointerButton::Primary) {
             let out = modifiers.alt || modifiers.ctrl;
@@ -2350,6 +2365,7 @@ pub fn canvas_ui(
             draw_orbit(&painter, doc, &frame, c, [x as u32, y as u32], from_px);
         }
     }
+    let probe_at = probe_ui(ui, doc, &frame, rect, state, probe_click, from_px);
 
     // A Library entry dragged onto the canvas.
     let mut dropped = None;
@@ -2371,7 +2387,58 @@ pub fn canvas_ui(
         dropped,
         rect: Some(rect),
         box_applied,
+        probe_at,
     }
+}
+
+/// The point probe on the canvas: where the Probe tool clicked (at full
+/// precision), the probe brought up to date with the picture, its orbit
+/// drawn, and the stepper.
+fn probe_ui(
+    ui: &mut egui::Ui,
+    doc: &Document,
+    frame: &LocalFrame,
+    rect: Rect,
+    state: &mut CanvasState,
+    click: Option<(f64, f64)>,
+    from_px: impl Fn(f64, f64) -> Pos2,
+) -> Option<BigComplex> {
+    use crate::actions::{info, keys_text, Action};
+    let at = click.filter(|_| doc.drawn().is_none()).map(|(x, y)| {
+        doc.precise_center
+            .offset(FeComplex::from_complex(frame.point(x, y)))
+    });
+    let probe = &mut state.probe;
+    if !probe.pinned() || state.locked {
+        return at;
+    }
+    let now = state.now.unwrap_or_else(Instant::now);
+    let dt = ui.input(|i| i.stable_dt);
+    let working = probe.update(doc, frame);
+    let animating = probe.tick(dt, now, state.calm);
+    probe.draw(&ui.painter_at(rect), doc, frame, from_px, now, state.calm);
+    if working || animating {
+        ui.ctx().request_repaint();
+    }
+    let ctx = ui.ctx().clone();
+    let keys = [
+        Action::ProbeBack,
+        Action::ProbePlay,
+        Action::ProbeForward,
+        Action::ProbeJulia,
+        Action::ProbeClear,
+    ]
+    .map(|a| keys_text(&ctx, info(a)));
+    probe.stepper_ui(
+        &ctx,
+        rect,
+        &doc.colors,
+        doc.palette.len(),
+        crate::learn::probe_view::julia_offered(doc),
+        [&keys[0], &keys[1], &keys[2], &keys[3], &keys[4]],
+        now,
+    );
+    at
 }
 
 /// Traces the orbit of `c` (computed on the CPU in `f64`) over the canvas.

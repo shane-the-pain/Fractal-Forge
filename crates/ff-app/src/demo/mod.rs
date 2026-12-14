@@ -41,6 +41,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Key, Modifiers};
 use egui_dock::DockState;
+use ff_core::bigfix::BigComplex;
 use ff_core::Complex;
 use ff_formats::demo::{Demo, DemoError, DemoKind, Loaded, SceneLibrary, Step};
 
@@ -133,6 +134,9 @@ pub struct Snapshot {
     zoom_box: Option<ZoomBox>,
     cycling: Cycling,
     julia_preview: bool,
+    /// Where the probe was pinned, and whether the Julia preview followed
+    /// it.
+    probe: Option<(BigComplex, bool)>,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -157,6 +161,7 @@ impl Snapshot {
             zoom_box: h.view.zoom_box,
             cycling: *h.cycling,
             julia_preview: *h.julia_preview,
+            probe: h.view.probe.at.clone().map(|at| (at, h.view.probe.julia)),
         }
     }
 
@@ -174,6 +179,17 @@ impl Snapshot {
         h.view.zoom_box = self.zoom_box;
         *h.cycling = self.cycling;
         *h.julia_preview = self.julia_preview;
+        // The probe is worked out again, with its whole orbit at once.
+        let probe = &mut h.view.probe;
+        match &self.probe {
+            None => probe.clear(),
+            Some((at, julia)) => {
+                if probe.at.as_ref() != Some(at) {
+                    probe.pin(at.clone(), true, std::time::Instant::now());
+                }
+                probe.julia = *julia;
+            }
+        }
     }
 }
 

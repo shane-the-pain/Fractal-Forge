@@ -232,15 +232,26 @@ impl ColorSettings {
         f64::from(self.cycle).floor().rem_euclid(len) as u32
     }
 
+    /// The classic index shown for classic index `i` once color cycling has
+    /// moved the cycle range.
+    pub fn cycled_index(&self, i: u32) -> u32 {
+        let [lo, hi] = self.cycle_range;
+        if hi > lo && (lo..=hi).contains(&i) {
+            lo + (i - lo + self.cycle_shift()) % (hi - lo + 1)
+        } else {
+            i
+        }
+    }
+
+    /// Which of `palette_len` palette entries shows classic index `i`.
+    pub fn classic_entry_index(&self, i: u32, palette_len: usize) -> usize {
+        let n = palette_len.max(1) as u32;
+        (self.cycled_index(i) * n / CLASSIC_COLORS).min(n - 1) as usize
+    }
+
     /// The palette entry shown for classic index `i`.
     fn classic_entry(&self, palette: &[[f32; 4]], i: u32) -> [f32; 3] {
-        let [lo, hi] = self.cycle_range;
-        let mut idx = i;
-        if hi > lo && (lo..=hi).contains(&idx) {
-            idx = lo + (idx - lo + self.cycle_shift()) % (hi - lo + 1);
-        }
-        let n = palette.len() as u32;
-        let e = palette[(idx * n / CLASSIC_COLORS).min(n - 1) as usize];
+        let e = palette[self.classic_entry_index(i, palette.len())];
         [e[0], e[1], e[2]]
     }
 

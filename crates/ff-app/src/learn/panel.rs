@@ -15,6 +15,7 @@ use crate::demo::rich::{self, LiveValues, Style};
 use crate::document::Document;
 use crate::settings::{ExplainDepth, Settings};
 
+use super::probe_view::ProbeState;
 use super::{parts, CMap, Explain};
 
 /// Body text size in the panel.
@@ -59,6 +60,8 @@ pub struct Panel<'a> {
     pub cmap: Option<&'a mut CMap>,
     /// The canvas's part labels switch.
     pub part_labels: &'a mut bool,
+    /// The point probe, for the "This point" section.
+    pub probe: &'a mut ProbeState,
     /// The time, for the fade-in.
     pub now: Instant,
     /// Less motion: no fade.
@@ -80,6 +83,8 @@ pub struct PanelOut {
     pub settings_changed: bool,
     /// `c` was moved on the map.
     pub moved_c: bool,
+    /// "Probe a point": choose the Probe tool.
+    pub probe: bool,
 }
 
 /// The panel's contents.
@@ -92,6 +97,7 @@ pub fn panel_ui(ui: &mut egui::Ui, p: Panel<'_>) -> PanelOut {
         doc,
         cmap,
         part_labels,
+        probe,
         now,
         calm,
     } = p;
@@ -147,6 +153,15 @@ pub fn panel_ui(ui: &mut egui::Ui, p: Panel<'_>) -> PanelOut {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The probe first, where a click shows up at once; it does not
+            // fade with the view's text.
+            if probe.pinned() {
+                section(ui, "THIS POINT");
+                let offer = super::probe_view::julia_offered(doc);
+                probe.section_ui(ui, &doc.colors, doc.palette.len(), offer, TEXT_SIZE);
+                ui.add_space(TEXT_SIZE);
+                section(ui, "THE VIEW");
+            }
             ui.multiply_opacity(explain.opacity(now, calm));
             let style = Style::panel(ui, TEXT_SIZE);
             // The magnification the text was written for, not the one
@@ -206,6 +221,17 @@ pub fn panel_ui(ui: &mut egui::Ui, p: Panel<'_>) -> PanelOut {
                     .clicked()
                 {
                     out.glossary = Some(None);
+                }
+                if doc.drawn().is_none() && !probe.pinned() {
+                    let r = ui.button("📍 Probe a point").on_hover_text(
+                        "Follow one point's orbit step by step: where it goes, whether it \
+                         escapes, and why it got its color. Click any point with the Probe \
+                         tool (P).",
+                    );
+                    anchors::record(ui.ctx(), "explain:probe", r.rect);
+                    if r.clicked() {
+                        out.probe = true;
+                    }
                 }
             });
             // Only where there are parts to label (View > Label the set's
