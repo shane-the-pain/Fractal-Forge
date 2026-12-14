@@ -1,6 +1,6 @@
 # Fractal Forge: plan for an in-app formula editor
 
-Spec version 2026-12-14, revision 2 (reuse existing editor parts). Status: proposed, not built. This is an addendum to `SPEC.md` and would add milestone M10. The same ground rules apply (CLAUDE.md): one pull request per milestone part, evidence in `docs/PROGRESS.md`, deviations in `docs/DECISIONS.md`.
+Spec version 2026-12-14, revision 2 (reuse existing editor parts). Status: option A chosen by the owner (2026-12-14), not built. This is an addendum to `SPEC.md` and would add milestone M10. The same ground rules apply (CLAUDE.md): one pull request per milestone part, evidence in `docs/PROGRESS.md`, deviations in `docs/DECISIONS.md`.
 
 This document offers three options, with what each costs to build, and a recommendation. The owner picks one (or a mix) before any code is written.
 
@@ -150,11 +150,11 @@ Adding B's "Open in your editor" and live reload to A costs about +0.25× (the w
 - [ ] Screenshots at 1280×800 and 2560×1600, with the editor docked and undocked
 - [ ] Privacy pass: My formulas is in the user's settings folder and nothing from it is written into the repository or its tests
 
-## Owner decisions needed
+## Owner decisions (2026-12-14)
 
-1. Which option: A on `egui_code_editor` (recommended), B (your own editor, cheapest), A plus B's "Open in your editor", or any of these now and C later.
-2. Does the preview drive the main canvas (recommended: you see it full size, and it is one less renderer to build), or a small separate preview window?
-3. Name and place of the folder: "My formulas" in the settings folder (recommended), or a folder the user picks (for example inside an existing Fractint folder).
+1. **Option A**: the built-in editor on `egui_code_editor`, as one pull request (M10a). Options B and C are not planned for now.
+2. The preview drives the main canvas (the recommended default; the owner can still change this before M10a starts).
+3. "My formulas" lives in the settings folder (the recommended default; same note).
 
 ## Non-goals
 
