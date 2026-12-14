@@ -199,6 +199,17 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Write the app icon (the Mandelbrot set on a rounded tile) as a square
+    /// PNG with transparency; `packaging/macos/build-dmg.sh` makes the
+    /// `.icns` from it.
+    Icon {
+        /// Width and height in pixels.
+        #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(16..=4096))]
+        size: u32,
+        /// Output PNG path.
+        #[arg(short, long, default_value = "icon.png")]
+        output: PathBuf,
+    },
     /// Time the iterate and color passes (M0 target: 1920×1080 under 16 ms).
     Bench {
         #[command(flatten)]
@@ -1140,6 +1151,14 @@ fn is_drawn_file(path: &std::path::Path) -> bool {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Icon { size, output } => {
+            let rgba = ff_app::icon::render_rgba(size);
+            image::RgbaImage::from_raw(size, size, rgba)
+                .context("icon buffer has the wrong size")?
+                .save(&output)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!("wrote {}", output.display());
+        }
         Command::Render {
             image,
             output,
