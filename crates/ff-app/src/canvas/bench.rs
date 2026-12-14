@@ -152,10 +152,11 @@ pub fn bench_pan(
         r.prepare(doc, size, overscan, &ctx);
         let prepare_ms = ms_since(t);
         wait(&r);
-        out.frame_ms.push(ms_since(t));
+        let total = ms_since(t);
+        out.frame_ms.push(total);
         out.frames.push(DragFrame {
             prepare_ms,
-            wait_ms: ms_since(t) - prepare_ms,
+            wait_ms: total - prepare_ms,
             pixels: r.pixels_iterated - before,
         });
         out.idle_round_trip_ms.push(idle_round_trip(&r));
