@@ -18,6 +18,7 @@ use ff_formula::builtins::{BuiltinType, Group, BUILTIN_TYPES};
 use ff_formula::{FormulaError, FrmFile};
 
 use crate::document::{Document, Source};
+use crate::learn::guide::{self as field_guide, Shown};
 
 /// A file's parsed contents.
 #[derive(Debug)]
@@ -641,6 +642,7 @@ impl Library {
                     match hits.get(self.selected).map(|(_, h)| h.clone()) {
                         Some(Hit::Pick(p)) => pick = Some(p),
                         Some(Hit::Bookmark(path)) => action = LibraryAction::OpenBookmark(path),
+                        Some(Hit::Guide(page)) => action = LibraryAction::Guide(page),
                         None => {}
                     }
                 }
@@ -649,6 +651,7 @@ impl Library {
                 match hit {
                     Hit::Pick(p) => pick = Some(p),
                     Hit::Bookmark(path) => action = LibraryAction::OpenBookmark(path),
+                    Hit::Guide(page) => action = LibraryAction::Guide(page),
                 }
             }
             if let Some(pick) = pick {
@@ -665,7 +668,7 @@ impl Library {
         // they are what the user came for.
         let files_first = !self.files.is_empty() || !self.folders.is_empty();
         if !self.files.is_empty() {
-            self.files_ui(ui, &mut pick);
+            self.files_ui(ui, &mut pick, &mut action);
         }
         if !self.folders.is_empty() {
             self.folders_ui(ui, &mut pick, &mut action);
@@ -679,18 +682,23 @@ impl Library {
                 .default_open(group == Group::Classic && !files_first)
                 .show(ui, |ui| {
                     for t in BUILTIN_TYPES.iter().filter(|t| t.group == group) {
-                        if ui
-                            .selectable_label(current == Some(t.name), t.name)
-                            .on_hover_text(t.title)
-                            .clicked()
-                        {
-                            pick = Some(Pick::Builtin(t));
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(current == Some(t.name), t.name)
+                                .on_hover_text(type_hover(t.title, t.name))
+                                .clicked()
+                            {
+                                pick = Some(Pick::Builtin(t));
+                            }
+                            if let Some(page) = about_button(ui, field_guide::page_id(t.name)) {
+                                action = LibraryAction::Guide(page);
+                            }
+                        });
                     }
                 });
         }
         if self.files.is_empty() {
-            self.files_ui(ui, &mut pick);
+            self.files_ui(ui, &mut pick, &mut action);
         }
         if self.folders.is_empty() {
             self.folders_ui(ui, &mut pick, &mut action);
@@ -699,13 +707,18 @@ impl Library {
             .default_open(false)
             .show(ui, |ui| {
                 for t in ATTRACTOR_TYPES {
-                    let r = ui
-                        .selectable_label(current == Some(t.name), t.title)
-                        .interact(egui::Sense::drag());
-                    r.dnd_set_drag_payload(Pick::Attractor(t));
-                    if r.on_hover_text(t.name).clicked() {
-                        pick = Some(Pick::Attractor(t));
-                    }
+                    ui.horizontal(|ui| {
+                        let r = ui
+                            .selectable_label(current == Some(t.name), t.title)
+                            .interact(egui::Sense::drag());
+                        r.dnd_set_drag_payload(Pick::Attractor(t));
+                        if r.on_hover_text(type_hover(t.name, t.name)).clicked() {
+                            pick = Some(Pick::Attractor(t));
+                        }
+                        if let Some(page) = about_button(ui, field_guide::page_id(t.name)) {
+                            action = LibraryAction::Guide(page);
+                        }
+                    });
                 }
                 ui.label(
                     RichText::new(
@@ -806,6 +819,12 @@ impl Library {
                     Hit::Pick(Pick::Attractor(t)),
                 ));
             }
+        }
+        for page in ff_formats::learn::field_guide().search(&needle) {
+            hits.push((
+                format!("🧭 {}  ·  Field guide", page.title),
+                Hit::Guide(Shown::Page(page.id.clone())),
+            ));
         }
         for (i, file) in self.files.iter().enumerate() {
             let names: Vec<(String, Pick)> = match &file.content {
@@ -908,7 +927,7 @@ impl Library {
     }
 
     /// The opened files and their entries.
-    fn files_ui(&self, ui: &mut egui::Ui, pick: &mut Option<Pick>) {
+    fn files_ui(&self, ui: &mut egui::Ui, pick: &mut Option<Pick>, action: &mut LibraryAction) {
         egui::CollapsingHeader::new("Opened files")
             .default_open(true)
             .show(ui, |ui| {
@@ -928,30 +947,49 @@ impl Library {
                         .show(ui, |ui| match &file.content {
                             FileContent::Frm(f) => {
                                 for (j, e) in f.entries.iter().enumerate() {
-                                    let r = ui
-                                        .selectable_label(false, &e.name)
-                                        .interact(egui::Sense::drag());
-                                    r.dnd_set_drag_payload(Pick::Formula(i, j));
-                                    if r.clicked() {
-                                        *pick = Some(Pick::Formula(i, j));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        let r = ui
+                                            .selectable_label(false, &e.name)
+                                            .interact(egui::Sense::drag());
+                                        r.dnd_set_drag_payload(Pick::Formula(i, j));
+                                        if r.clicked() {
+                                            *pick = Some(Pick::Formula(i, j));
+                                        }
+                                        // Its own page needs it on screen; until
+                                        // then, how formulas work.
+                                        if let Some(page) =
+                                            about_button(ui, field_guide::page_id("formula"))
+                                        {
+                                            *action = LibraryAction::Guide(page);
+                                        }
+                                    });
                                 }
                             }
                             FileContent::Par(p) => {
                                 for (j, e) in p.entries.iter().enumerate() {
                                     let hover = e.comments.first().cloned().unwrap_or_default();
-                                    let r = ui
-                                        .selectable_label(false, &e.name)
-                                        .interact(egui::Sense::drag());
-                                    r.dnd_set_drag_payload(Pick::ParEntry(i, j));
-                                    let r = if hover.is_empty() {
-                                        r
-                                    } else {
-                                        r.on_hover_text(hover)
-                                    };
-                                    if r.clicked() {
-                                        *pick = Some(Pick::ParEntry(i, j));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        let r = ui
+                                            .selectable_label(false, &e.name)
+                                            .interact(egui::Sense::drag());
+                                        r.dnd_set_drag_payload(Pick::ParEntry(i, j));
+                                        let r = if hover.is_empty() {
+                                            r
+                                        } else {
+                                            r.on_hover_text(hover)
+                                        };
+                                        if r.clicked() {
+                                            *pick = Some(Pick::ParEntry(i, j));
+                                        }
+                                        let page = e
+                                            .view()
+                                            .fractal_type
+                                            .as_deref()
+                                            .and_then(field_guide::page_id);
+                                        if let Some(page) = about_button(ui, page) {
+                                            *action = LibraryAction::Guide(page);
+                                        }
+                                    });
                                 }
                                 for (j, e) in p.formulas.entries.iter().enumerate() {
                                     if ui
@@ -977,14 +1015,26 @@ impl Library {
                                 }
                             }
                             FileContent::Drawn(names) => {
+                                let kind = if file.name.to_ascii_lowercase().ends_with(".l") {
+                                    "lsystem"
+                                } else {
+                                    "ifs"
+                                };
                                 for (j, name) in names.iter().enumerate() {
-                                    let r = ui
-                                        .selectable_label(false, name)
-                                        .interact(egui::Sense::drag());
-                                    r.dnd_set_drag_payload(Pick::Drawn(i, j));
-                                    if r.clicked() {
-                                        *pick = Some(Pick::Drawn(i, j));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        let r = ui
+                                            .selectable_label(false, name)
+                                            .interact(egui::Sense::drag());
+                                        r.dnd_set_drag_payload(Pick::Drawn(i, j));
+                                        if r.clicked() {
+                                            *pick = Some(Pick::Drawn(i, j));
+                                        }
+                                        if let Some(page) =
+                                            about_button(ui, field_guide::page_id(kind))
+                                        {
+                                            *action = LibraryAction::Guide(page);
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -1056,6 +1106,9 @@ pub enum LibraryAction {
     RemoveFolder(PathBuf),
     /// Open a bookmark (a PNG with parameters).
     OpenBookmark(PathBuf),
+    /// Open the Field guide at a page ("About this type", or a search
+    /// result).
+    Guide(Shown),
 }
 
 /// A search result.
@@ -1065,6 +1118,33 @@ enum Hit {
     Pick(Pick),
     /// A bookmark's PNG.
     Bookmark(PathBuf),
+    /// A Field guide page.
+    Guide(Shown),
+}
+
+/// The "About this type" button at the right of a Library row: the page
+/// to open when it was clicked.
+fn about_button(ui: &mut egui::Ui, page: Option<Shown>) -> Option<Shown> {
+    let page = page?;
+    let mut clicked = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui
+            .small_button(RichText::new("🧭").weak())
+            .on_hover_text("About this type: its Field guide page")
+            .clicked()
+        {
+            clicked = Some(page);
+        }
+    });
+    clicked
+}
+
+/// A type's tooltip: its title and its Field guide line.
+fn type_hover(title: &str, name: &str) -> String {
+    match field_guide::line_for_type(name) {
+        Some(line) => format!("{title}\n\n{line}"),
+        None => title.to_string(),
+    }
 }
 
 /// One indexed file: a header with its entries, or a palette.
@@ -1119,6 +1199,38 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn search_finds_field_guide_pages() {
+        let mut lib = Library {
+            search: "julia".into(),
+            ..Library::default()
+        };
+        let pages = |lib: &Library| -> Vec<String> {
+            lib.search_hits(&[])
+                .into_iter()
+                .filter_map(|(_, hit)| match hit {
+                    Hit::Guide(Shown::Page(id)) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Types and pages together: the julia types first, then the pages.
+        let hits = lib.search_hits(&[]);
+        assert!(hits
+            .iter()
+            .any(|(_, h)| matches!(h, Hit::Pick(Pick::Builtin(t)) if t.name == "julia")));
+        let found = pages(&lib);
+        assert!(found.contains(&"julia".to_string()), "{found:?}");
+        assert!(found.contains(&"mandelbrot-julia".to_string()), "{found:?}");
+        // By a page's keywords and its types, whatever the case.
+        lib.search = "Fern".into();
+        assert!(pages(&lib).contains(&"ifs".to_string()));
+        lib.search = "kamtorus".into();
+        assert_eq!(pages(&lib), ["orbit-maps"]);
+        lib.search = "no such thing".into();
+        assert!(lib.search_hits(&[]).is_empty());
     }
 
     #[test]

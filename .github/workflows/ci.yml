@@ -411,7 +411,7 @@ jobs:
           mkdir -p fuzz/corpus/demo
           cp crates/ff-formats/demos/*.ffdemo crates/ff-cli/tests/fixtures/*.ffdemo fuzz/corpus/demo/
           mkdir -p fuzz/corpus/learn
-          cp crates/ff-formats/learn/*.toml fuzz/corpus/learn/
+          cp crates/ff-formats/learn/*.toml crates/ff-formats/learn/guide/*.md fuzz/corpus/learn/
       - name: Fuzz the .frm reader, compiler and interpreter
         run: cargo fuzz run frm -- -max_total_time=60
       - name: Fuzz the .par reader
@@ -426,5 +426,5 @@ jobs:
         run: cargo fuzz run ifs -- -max_total_time=60
       - name: Fuzz the .ffdemo reader and writer
         run: cargo fuzz run demo -- -max_total_time=60
-      - name: Fuzz the learning content readers (Explain blocks, glossary)
+      - name: Fuzz the learning content readers (Explain blocks, glossary, Field guide pages)
         run: cargo fuzz run learn -- -max_total_time=60

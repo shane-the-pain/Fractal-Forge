@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Learning content: the Explain panel's text blocks and the glossary.
+//! Learning content: the Explain panel's text blocks, the glossary and the
+//! Field guide.
 //!
-//! Both are TOML files compiled into the app (`learn/explain.toml`,
+//! The first two are TOML files compiled into the app (`learn/explain.toml`,
 //! `learn/glossary.toml` in this crate), read and checked like demo files:
 //! an unknown field, fact, glossary term or placeholder is an error with its
-//! line and column.
+//! line and column. The Field guide's pages are Markdown files with a TOML
+//! header (`learn/guide/*.md`), checked the same way (see [`guide`]).
 //!
 //! **Explain blocks.** Each block has a `when` table of conditions on the
 //! facts that [`ff_core::explain`] computes for the view, and text at up to
@@ -27,6 +29,7 @@
 //! more" links that open in the browser. Only `https` links to sources
 //! listed in `docs/learn-sources.md` are allowed (a test checks).
 
+pub mod guide;
 mod read;
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,7 @@ use std::sync::OnceLock;
 use ff_core::explain::{Certainty, Facts, Value};
 
 pub use crate::demo::DemoError as LearnError;
+pub use guide::{parse_page, Guide, GuidePage, GuideTry, Layers, PageKind};
 pub use read::{parse_explain, parse_glossary};
 
 /// The bundled Explain blocks.
@@ -286,8 +290,20 @@ pub struct Content {
     pub blocks: Vec<ExplainBlock>,
     /// The glossary.
     pub glossary: Glossary,
+    /// The Field guide.
+    pub guide: Guide,
     /// Problems found reading them (none for a good build; a test checks).
     pub errors: Vec<LearnError>,
+}
+
+/// Whether `name` is a fractal type a Field guide page can cover: a
+/// built-in type, an attractor, or one of [`guide::OTHER_TYPES`].
+pub fn is_type_name(name: &str) -> bool {
+    ff_formula::builtins::find(name).is_some()
+        || ff_core::attractor::find(name).is_some()
+        || guide::OTHER_TYPES
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(name))
 }
 
 /// The bundled content, read once.
@@ -298,9 +314,18 @@ pub fn bundled() -> &'static Content {
         let glossary = Glossary { entries: glossary };
         let (blocks, e) = parse_explain(Some("explain.toml"), EXPLAIN_TOML, &glossary);
         errors.extend(e);
+        let (guide, e) = Guide::parse(
+            guide::GUIDE_PAGES,
+            Some("guide.par"),
+            guide::GUIDE_PAR,
+            &glossary,
+            &is_type_name,
+        );
+        errors.extend(e);
         Content {
             blocks,
             glossary,
+            guide,
             errors,
         }
     })
@@ -311,6 +336,11 @@ pub fn glossary() -> &'static Glossary {
     &bundled().glossary
 }
 
+/// The bundled Field guide.
+pub fn field_guide() -> &'static Guide {
+    &bundled().guide
+}
+
 /// Every link in the bundled content, for checks.
 pub fn all_links() -> Vec<&'static Link> {
     let c = bundled();
@@ -318,5 +348,6 @@ pub fn all_links() -> Vec<&'static Link> {
         .iter()
         .flat_map(|b| &b.links)
         .chain(c.glossary.entries.iter().flat_map(|e| &e.links))
+        .chain(c.guide.pages.iter().flat_map(|p| &p.links))
         .collect()
 }

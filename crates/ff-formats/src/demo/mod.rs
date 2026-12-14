@@ -82,6 +82,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "Settings",
     "Keyboard",
     "Glossary",
+    "FieldGuide",
     "Demos",
     "RecordDemo",
     "MarkStep",

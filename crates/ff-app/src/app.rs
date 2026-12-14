@@ -854,6 +854,7 @@ impl ForgeApp {
             LibraryAction::OpenBookmark(path) => {
                 self.library.open_image_entry(&path, &mut self.doc);
             }
+            LibraryAction::Guide(page) => self.learn.guide.show(Some(page)),
         }
     }
 
@@ -1035,6 +1036,16 @@ impl ForgeApp {
                 self.save_settings();
             }
             Action::Glossary => self.learn.glossary.toggle(),
+            Action::FieldGuide => {
+                if self.learn.guide.open {
+                    self.learn.guide.open = false;
+                } else {
+                    self.learn.guide.show(
+                        learn::guide::page_for_doc(&self.doc)
+                            .filter(|_| self.learn.guide.shown.is_none()),
+                    );
+                }
+            }
             Action::ProbeBack => {
                 let now = self.now();
                 self.view.probe.back(now);
@@ -1180,6 +1191,27 @@ impl ForgeApp {
         }
         if out.probe {
             self.run(Action::ToolProbe);
+        }
+        if out.guide {
+            self.learn.guide.show(learn::guide::page_for_doc(&self.doc));
+        }
+        if out.settings_changed {
+            self.save_settings();
+        }
+    }
+
+    /// What was done in the Field guide.
+    fn guide_action(&mut self, out: learn::guide::GuideOut) {
+        if let Some(term) = out.term {
+            self.learn.glossary.show_term(Some(&term));
+        }
+        if let Some(doc) = out.load {
+            // History keeps the view it replaces: Undo goes back.
+            self.doc = doc;
+            self.view.probe = Default::default();
+        }
+        if let Some(e) = out.error {
+            self.library.message = Some(Message::Error(e));
         }
         if out.settings_changed {
             self.save_settings();
@@ -2082,12 +2114,16 @@ impl ForgeApp {
         } else {
             // Esc closes the keyboard sheet or the settings window before
             // it does anything else.
-            if (self.show_keyboard || self.show_settings || self.learn.glossary.open)
+            if (self.show_keyboard
+                || self.show_settings
+                || self.learn.glossary.open
+                || self.learn.guide.open)
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 self.show_keyboard = false;
                 self.show_settings = false;
                 self.learn.glossary.open = false;
+                self.learn.guide.open = false;
             }
             self.colors.frame(&ctx, &mut self.doc, dt);
             let mut skip: Vec<Action> = if self.type_picker.is_some() {
@@ -2196,6 +2232,8 @@ impl ForgeApp {
             self.keyboard_window(&ctx);
             self.settings_window(&ctx);
             self.learn.glossary.ui(&ctx);
+            let guide_out = self.learn.guide.ui(&ctx, &mut self.doc, &mut self.settings);
+            self.guide_action(guide_out);
             self.type_window(&ctx);
             let notes = self.settings.demo_notes;
             let gpu = self.renderer.as_ref().map(CanvasRenderer::render_state);
@@ -2589,13 +2627,18 @@ impl TabViewer for Viewer<'_> {
                 });
                 ui.separator();
                 match self.tab {
-                    InspectorTab::Parameters => parameters_ui(ui, self.doc),
+                    InspectorTab::Parameters => {
+                        if parameters_ui(ui, self.doc) {
+                            self.learn_out.guide = true;
+                        }
+                    }
                     InspectorTab::Location => location_ui(ui, self.doc),
                     InspectorTab::Coloring => self.colors.coloring_ui(ui, self.doc),
                     InspectorTab::Palette => self.colors.palette_ui(ui, self.doc),
                 }
             }
             Tab::Explain => {
+                let about = self.learn_out.guide;
                 *self.learn_out = learn::panel_ui(
                     ui,
                     Panel {
@@ -2610,6 +2653,7 @@ impl TabViewer for Viewer<'_> {
                         calm: self.calm,
                     },
                 );
+                self.learn_out.guide |= about;
             }
         }
     }
@@ -2742,7 +2786,7 @@ fn location_ui(ui: &mut egui::Ui, doc: &mut Document) {
 }
 
 /// The Parameters tab for an L-system, IFS or attractor.
-fn drawn_parameters_ui(ui: &mut egui::Ui, doc: &mut Document, drawn: &Drawn) {
+fn drawn_parameters_ui(ui: &mut egui::Ui, doc: &mut Document, drawn: &Drawn, about: &mut bool) {
     let mut p = doc.drawn_params();
     let before = p;
     egui::Grid::new("drawn-params")
@@ -2750,7 +2794,10 @@ fn drawn_parameters_ui(ui: &mut egui::Ui, doc: &mut Document, drawn: &Drawn) {
         .spacing([8.0, 6.0])
         .show(ui, |ui| {
             ui.label("Type");
-            ui.label(RichText::new(doc.title()).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(doc.title()).strong());
+                *about = about_type_link(ui, doc);
+            });
             ui.end_row();
             match drawn {
                 Drawn::LSystem { system, .. } => {
@@ -2835,11 +2882,24 @@ fn drawn_parameters_ui(ui: &mut egui::Ui, doc: &mut Document, drawn: &Drawn) {
     });
 }
 
-/// The inspector's Parameters tab.
-fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
+/// The "About this type" link beside the type's name: true when clicked.
+fn about_type_link(ui: &mut egui::Ui, doc: &Document) -> bool {
+    if learn::guide::page_for_doc(doc).is_none() {
+        return false;
+    }
+    let r = ui
+        .small_button("🧭")
+        .on_hover_text("About this type: its Field guide page");
+    anchors::record(ui.ctx(), "inspector:about-type", r.rect);
+    r.clicked()
+}
+
+/// The inspector's Parameters tab. True when "About this type" was clicked.
+fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) -> bool {
+    let mut about = false;
     if let Some(drawn) = doc.drawn().cloned() {
-        drawn_parameters_ui(ui, doc, &drawn);
-        return;
+        drawn_parameters_ui(ui, doc, &drawn, &mut about);
+        return about;
     }
     let builtin = doc.builtin();
     egui::Grid::new("params")
@@ -2847,8 +2907,11 @@ fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
         .spacing([8.0, 6.0])
         .show(ui, |ui| {
             ui.label("Type");
-            ui.label(RichText::new(doc.title()).strong())
-                .on_hover_text("Press T to choose another type");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(doc.title()).strong())
+                    .on_hover_text("Press T to choose another type");
+                about = about_type_link(ui, doc);
+            });
             ui.end_row();
 
             // p1..p3 for built-in types (only those the type uses), p1..p5 for formulas.
@@ -2945,6 +3008,7 @@ fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) {
             doc.params.fns = fns;
         }
     }
+    about
 }
 
 /// The arithmetic of the image on screen, as the status bar and demos
