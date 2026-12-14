@@ -215,7 +215,7 @@ No new dependencies are needed.
 | --- | --- | --- |
 | Wrong statements about the image | Teaches errors, loses trust | Honesty rule, facts with certainty levels, tested facts, sourced content review |
 | Writing volume (about 30 guide pages, 6 lessons, 100+ explain blocks) | Slow to finish | Fixed page outline; ship M9a with the Mandelbrot family complete and others at "Plain" depth first |
-| Panel clutter on small screens | Canvas squeezed | Explain is a dock tab the user can close for good (\"Don't show this on opening\"); overlays like the Notes panel at narrow widths |
+| Panel clutter on small screens | Canvas squeezed | Explain is a dock tab the user can close for good ("Don't show this on opening"); overlays like the Notes panel at narrow widths |
 | Facts too slow at deep zoom | Panel lags | 50 ms budget per update, worker thread, facts left out rather than late |
 
 ## Owner decisions (2026-12-14)
