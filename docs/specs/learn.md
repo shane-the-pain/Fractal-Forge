@@ -49,7 +49,7 @@ Recommendation: build 1 to 4 as M9a to M9d, in that order. Idea 1 creates the "f
 
 ## M9a: the Explain panel ("What am I looking at?")
 
-A new dockable panel, **Explain**, in the right dock next to the Inspector (toggle: View > Explain, Cmd/Ctrl+Shift+E, toolbar "?" button with the lightbulb icon; classic Fractint had no equivalent key, so none is added). It has three parts, top to bottom:
+A new dockable panel, **Explain**, in the right dock next to the Inspector (toggle: View > Explain, Cmd/Ctrl+Shift+I for "info" (Cmd+Shift+E is already Export), and a toolbar lightbulb button; Fractint had no equivalent, so no classic key is added). It has three parts, top to bottom:
 
 1. **This view**: two to five short paragraphs about what is on screen now, at the chosen depth.
 2. **Facts**: a compact list of computed values with one-line meanings (see table below), each with a glossary link.
