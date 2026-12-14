@@ -7,12 +7,14 @@
 //! [`HeadlessRenderer`] drives the same iterate and color passes as the GUI on a
 //! device without a window. [`compare`] scores two images for golden-image tests,
 //! [`cpu`] renders the same images on the CPU as an oracle, and [`movie`]
-//! renders zoom and color cycling movies.
+//! renders zoom and color cycling movies. [`learn`] checks the learning content
+//! and renders the Field guide's "Try it" views.
 
 pub mod compare;
 pub mod cpu;
 pub mod demo;
 mod headless;
+pub mod learn;
 pub mod movie;
 
 pub use headless::{

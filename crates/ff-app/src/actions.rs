@@ -97,6 +97,8 @@ pub enum Action {
     Keyboard,
     /// The glossary window.
     Glossary,
+    /// The Field guide window.
+    FieldGuide,
     /// The Demo picker: the Tour, the Showcase and demo files.
     Demos,
     /// Start recording a demo, or stop and edit the steps.
@@ -250,6 +252,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(CyclePlay, "Color cycling", "Start or stop cycling; while it runs: +/- direction, arrows speed, Enter random palette, Esc stop", Color, true, None, key(NONE, Key::C)),
     action!(Keyboard, "Keyboard", "This list of keys", Help, false, key(NONE, Key::F1), key(NONE, Key::Questionmark)),
     action!(Glossary, "Glossary", "Words used in the app and about fractals, explained, with links to read more", Help, false, key(CMD_SHIFT, Key::G), None),
+    action!(FieldGuide, "Field guide", "A page for each fractal type: the rule in plain words, what the parameters do, where it came from, real-world uses and views to try", Help, false, key(CMD_SHIFT, Key::F), None),
     action!(Demos, "Demos…", "The interactive Tour, the hands-free Showcase, and demo files", Help, false, key(CMD_SHIFT, Key::D), None),
 ];
 

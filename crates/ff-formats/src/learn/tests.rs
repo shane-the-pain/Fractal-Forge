@@ -58,8 +58,11 @@ fn every_link_is_https_and_listed_in_the_sources() {
     assert!(links.len() >= 20, "{} links", links.len());
     for l in links {
         read::check_url(&l.url).unwrap();
+        // A whole Link cell, so a listed URL that merely starts with this one
+        // (`.../Iterated_function_system` for `.../Iterated_function`) does
+        // not count.
         assert!(
-            sources.contains(&l.url),
+            sources.contains(&format!("| {} |", l.url)),
             "{} is not in docs/learn-sources.md",
             l.url
         );
@@ -356,4 +359,224 @@ fn urls_are_checked() {
     assert!(read::check_url("https://user@example.com/").is_err());
     assert!(read::check_url("https://example.com:8080/").is_err());
     assert!(read::check_url("https://example.com/a b").is_err());
+}
+
+// ---- The Field guide ------------------------------------------------------
+
+#[test]
+fn every_type_has_a_field_guide_page() {
+    let g = field_guide();
+    let mut names: Vec<&str> = ff_formula::BUILTIN_TYPES.iter().map(|t| t.name).collect();
+    names.extend(ff_core::attractor::ATTRACTOR_TYPES.iter().map(|t| t.name));
+    names.extend(guide::OTHER_TYPES);
+    for name in names {
+        let page = g
+            .page_for_type(name)
+            .unwrap_or_else(|| panic!("type `{name}` has no Field guide page"));
+        assert_eq!(page.kind, PageKind::Type, "{name}");
+    }
+}
+
+#[test]
+fn every_page_has_the_outline_and_its_sources() {
+    let sources = include_str!("../../../../docs/learn-sources.md");
+    let g = field_guide();
+    assert_eq!(g.pages.len(), guide::GUIDE_PAGES.len(), "every page reads");
+    for p in &g.pages {
+        assert!(!p.title.is_empty() && !p.line.is_empty(), "{}", p.id);
+        assert!(!p.rule.plain.is_empty(), "{}", p.id);
+        assert!(!p.history.is_empty() && !p.world.is_empty(), "{}", p.id);
+        assert_eq!(p.params.is_some(), p.kind == PageKind::Type, "{}", p.id);
+        assert!(
+            (2..=4).contains(&p.tries.len()),
+            "{}: two to four tries",
+            p.id
+        );
+        assert!(!p.links.is_empty(), "{}: a page links its sources", p.id);
+        assert!(
+            sources.contains(&format!("`guide/{}.md`", p.id)),
+            "page `{}` has no entry in docs/learn-sources.md",
+            p.id
+        );
+        for (field, text) in p.all_texts() {
+            parse_text(text).unwrap_or_else(|e| panic!("{} {field}: {e:?}", p.id));
+        }
+    }
+}
+
+#[test]
+fn every_page_file_is_bundled_and_every_scene_is_tried() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("learn/guide");
+    let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+        .expect("the guide folder")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    on_disk.sort();
+    let mut bundled: Vec<String> = guide::GUIDE_PAGES
+        .iter()
+        .map(|(id, _)| format!("{id}.md"))
+        .collect();
+    bundled.sort();
+    assert_eq!(on_disk, bundled);
+    let g = field_guide();
+    for entry in &g.scenes.par.entries {
+        assert!(
+            g.pages
+                .iter()
+                .any(|p| p.tries.iter().any(|t| t.scene == entry.name)),
+            "scene `{}` is not tried by any page",
+            entry.name
+        );
+    }
+}
+
+#[test]
+fn field_guide_search_finds_titles_types_and_keywords() {
+    let g = field_guide();
+    let ids = |text: &str| -> Vec<String> { g.search(text).iter().map(|p| p.id.clone()).collect() };
+    assert!(ids("mandelbrot set").contains(&"mandelbrot".to_string()));
+    assert!(ids("MANDEL").contains(&"mandelbrot".to_string()));
+    assert!(ids("z^2").contains(&"mandelbrot".to_string()));
+    assert!(ids("   ").is_empty());
+    assert!(ids("nothing at all like this").is_empty());
+    assert_eq!(g.page_for_type("*MANDEL").unwrap().id, "mandelbrot");
+}
+
+#[test]
+fn broken_pages_give_located_errors() {
+    let glossary = glossary();
+    let page = |text: &str| {
+        let (p, e) = parse_page(Some("bad.md"), "bad", text, glossary);
+        (
+            p,
+            e.iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    let (p, e) = page("no header");
+    assert!(p.is_none() && e.contains("starts with a `+++` line"), "{e}");
+    let (p, e) = page("+++\ntitle = \"x\"\n");
+    assert!(p.is_none() && e.contains("no closing `+++`"), "{e}");
+
+    let text = "+++
+title = \"Bad\"
+line = \"A [[nothing here]] line.\"
+kind = \"type\"
+types = [\"mandel\"]
+colour = 3
+tries = [{ title = \"T\", scene = \"S\", look = { palette = \"Plaid\", density = -1 } }]
+links = [{ title = \"x\", url = \"http://example.com\" }]
++++
+
+Stray text.
+
+## The idea
+
+Not for a type page.
+
+## The rule
+
+Fine **text**.
+
+### Math
+
+Math first.
+
+### More
+
+More after math.
+
+## Where it came from
+
+An {unclosed brace.
+
+## The rule
+
+Twice.
+
+# A big heading
+";
+    let (p, e) = page(text);
+    assert!(p.is_none(), "a page without a good `line` does not read");
+    for want in [
+        "bad.md:3:8: `line`: `[[nothing here]]` is not in the glossary",
+        "bad.md:6:1: unknown field `colour` in the header",
+        "bad.md:7:57: `palette`: `Plaid` is not one of",
+        "bad.md:7:76: `density` must be above 0",
+        "bad.md:8:31: `url`: links must start with https://",
+        "bad.md:11:1: text before the first `## ` section",
+        "bad.md:13:1: a type page has no `## The idea` section",
+        "bad.md:25:1: `### More` is out of order or twice",
+        "bad.md:31:1: `## Where it came from`: `{` is not closed",
+        "bad.md:33:1: `## The rule` is out of order or twice",
+        "bad.md:37:1: only `## ` and `### ` headings",
+        "bad.md: the page has no `## What the parameters do` section",
+        "bad.md: the page has no `## In the real world` section",
+    ] {
+        assert!(e.contains(want), "missing `{want}` in:\n{e}");
+    }
+    assert!(!e.contains("needs a `line`"), "one error for the line: {e}");
+
+    let topic = "+++
+title = \"T\"
+line = \"L\"
+kind = \"topic\"
+types = [\"julia\"]
++++
+## The idea
+I.
+## What the parameters do
+P.
+## Where it came from
+H.
+## In the real world
+W.
+";
+    let (_, e) = page(topic);
+    assert!(e.contains("a topic page covers no `types`"), "{e}");
+    assert!(
+        e.contains("a topic page has no `## What the parameters do` section"),
+        "{e}"
+    );
+
+    // Across pages: related pages, types and scenes are checked.
+    let good = "+++
+title = \"A\"
+line = \"L\"
+kind = \"type\"
+types = [\"julia\", \"nosuchtype\"]
+related = [\"b\", \"missing\"]
+tries = [{ title = \"T\", scene = \"Nowhere\" }]
++++
+## The rule
+R.
+## What the parameters do
+P.
+## Where it came from
+H.
+## In the real world
+W.
+";
+    let other = good
+        .replace("\"nosuchtype\"", "\"mandel\"")
+        .replace("[\"b\", \"missing\"]", "[\"a\"]");
+    let (guide, errors) = Guide::parse(
+        &[("a", good), ("b", &other)],
+        Some("x.par"),
+        "Here {\n reset type=mandel\n}\n",
+        glossary,
+        &is_type_name,
+    );
+    let e: String = errors.iter().map(|e| e.to_string() + "\n").collect();
+    assert_eq!(guide.pages.len(), 2);
+    for want in [
+        "guide/a.md: `related`: no page called `missing`",
+        "`types`: no fractal type called `nosuchtype`",
+        "guide/b.md: type `julia` is on two pages (also `a`)",
+        "try `T`: the scene library has no entry `Nowhere`",
+    ] {
+        assert!(e.contains(want), "missing `{want}` in:\n{e}");
+    }
 }

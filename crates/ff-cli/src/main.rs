@@ -366,6 +366,30 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
+    /// Check the learning content, or render the Field guide's "Try it"
+    /// views. `--check` reads the bundled Explain blocks, glossary and
+    /// Field guide and prints every problem with file, line and column
+    /// (the command fails if there is one); `--stills DIR` renders each
+    /// "Try it" view into DIR as `<page>-<n>-<title>.png`, the view the
+    /// button loads. Examples: `ff-cli learn --check`,
+    /// `ff-cli learn --stills stills/ --page julia --size 640x400`
+    Learn {
+        /// Only check the content.
+        #[arg(long)]
+        check: bool,
+        /// A folder for the "Try it" stills.
+        #[arg(long, value_name = "DIR")]
+        stills: Option<PathBuf>,
+        /// Only this page's stills (its id, such as `julia`).
+        #[arg(long)]
+        page: Option<String>,
+        /// Still size in pixels, as WIDTHxHEIGHT.
+        #[arg(long, default_value = "640x400")]
+        size: String,
+        /// GPU backend: auto, vulkan, metal, dx12 or gl.
+        #[arg(long, default_value = "auto")]
+        backend: BackendChoice,
+    },
     /// List the built-in fractal types.
     Types,
     /// Print the WGSL shader generated for a type or a .par entry.
@@ -1572,6 +1596,13 @@ fn run(cli: Cli) -> Result<()> {
             print!("{text}");
         }
         Command::CheckPar { files } => check_par(&files)?,
+        Command::Learn {
+            check,
+            stills,
+            page,
+            size,
+            backend,
+        } => learn(check, stills, page.as_deref(), &size, backend)?,
         Command::Types => {
             for t in BUILTIN_TYPES {
                 let fns = if t.fns > 0 {
@@ -1611,6 +1642,67 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("SSIM {:.5} is below {min_ssim}", c.ssim);
             }
         }
+    }
+    Ok(())
+}
+
+/// `ff-cli learn`: checks the learning content, renders "Try it" stills.
+fn learn(
+    check: bool,
+    stills: Option<PathBuf>,
+    page: Option<&str>,
+    size: &str,
+    backend: BackendChoice,
+) -> Result<()> {
+    use ff_cli::learn::{still_name, try_views, TryStills};
+
+    if !check && stills.is_none() {
+        bail!("give --check, --stills DIR or both");
+    }
+    let problems = ff_cli::learn::check();
+    for p in &problems {
+        eprintln!("{p}");
+    }
+    if check && !problems.is_empty() {
+        bail!("{} problem(s) in the learning content", problems.len());
+    }
+    let guide = ff_formats::learn::field_guide();
+    let views = try_views(page).map_err(anyhow::Error::msg)?;
+    if check {
+        let c = ff_formats::learn::bundled();
+        println!(
+            "learning content OK: {} Explain blocks, {} glossary terms, {} Field guide pages, {} \"Try it\" views",
+            c.blocks.len(),
+            c.glossary.entries.len(),
+            guide.pages.len(),
+            views.len()
+        );
+    }
+    let Some(dir) = stills else {
+        return Ok(());
+    };
+    let size = parse_size(size)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let gpu = ff_render::GpuContext::new_headless(backend)
+        .with_context(|| format!("GPU setup failed (backend {backend})"))?;
+    let mut renderer = TryStills::new(gpu);
+    eprintln!("GPU: {}", renderer.adapter());
+    for v in &views {
+        let started = std::time::Instant::now();
+        let rgba = renderer
+            .render(&v.view, size)
+            .map_err(|e| anyhow::anyhow!("{} try {} ({}): {e}", v.page, v.number, v.view.title))?;
+        let image = image::RgbaImage::from_raw(size[0], size[1], rgba)
+            .context("a still of the wrong size")?;
+        let path = dir.join(still_name(v));
+        image
+            .save(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        println!(
+            "wrote {} ({:.0} ms)",
+            path.display(),
+            started.elapsed().as_secs_f64() * 1e3
+        );
     }
     Ok(())
 }

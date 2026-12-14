@@ -85,6 +85,8 @@ pub struct PanelOut {
     pub moved_c: bool,
     /// "Probe a point": choose the Probe tool.
     pub probe: bool,
+    /// "About this type": the type's Field guide page.
+    pub guide: bool,
 }
 
 /// The panel's contents.
@@ -221,6 +223,16 @@ pub fn panel_ui(ui: &mut egui::Ui, p: Panel<'_>) -> PanelOut {
                     .clicked()
                 {
                     out.glossary = Some(None);
+                }
+                if super::guide::page_for_doc(doc).is_some() {
+                    let r = ui.button("🧭 About this type").on_hover_text(
+                        "This type's Field guide page: the rule, what the parameters do, \
+                         where it came from and views to try",
+                    );
+                    anchors::record(ui.ctx(), "explain:guide", r.rect);
+                    if r.clicked() {
+                        out.guide = true;
+                    }
                 }
                 if doc.drawn().is_none() && !probe.pinned() {
                     let r = ui.button("📍 Probe a point").on_hover_text(
