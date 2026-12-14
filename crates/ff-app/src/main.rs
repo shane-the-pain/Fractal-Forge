@@ -79,7 +79,9 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Fractal Forge")
             .with_inner_size(args.window.unwrap_or([1440.0, 900.0]))
-            .with_min_inner_size([720.0, 480.0]),
+            .with_min_inner_size([720.0, 480.0])
+            // The Dock and app switcher icon on macOS, the window icon elsewhere.
+            .with_icon(ff_app::icon::icon_data(512)),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: WgpuConfiguration {
             wgpu_setup: WgpuSetup::CreateNew(setup),
