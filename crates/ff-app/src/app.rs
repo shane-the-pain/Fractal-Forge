@@ -38,6 +38,7 @@ use crate::preview::{julia_doc, JuliaPreview, PREVIEW_SIZE};
 use crate::saving::{encode_image, save_image_dialog, SaveDialog};
 use crate::scrub::scrub_label;
 use crate::settings::Settings;
+use crate::step;
 use crate::system;
 use crate::theme;
 
@@ -319,6 +320,8 @@ mod probe_tests;
 mod record_tests;
 #[cfg(test)]
 mod showcase_tests;
+#[cfg(test)]
+mod step_tests;
 #[cfg(test)]
 mod tour_tests;
 
@@ -959,13 +962,19 @@ impl ForgeApp {
 
     /// Opens or closes the formula editor's tab. Its file stays open.
     fn toggle_formula_editor(&mut self) {
-        match self.dock.find_tab(&Tab::Formula) {
-            Some(path) => {
-                self.dock.remove_tab(path);
-                self.formula.focused = false;
-            }
-            None => add_formula(&mut self.dock),
+        if self.dock.find_tab(&Tab::Formula).is_some() {
+            self.hide_formula_editor();
+        } else {
+            add_formula(&mut self.dock);
         }
+    }
+
+    /// Closes the formula editor's tab (its file stays open).
+    fn hide_formula_editor(&mut self) {
+        if let Some(path) = self.dock.find_tab(&Tab::Formula) {
+            self.dock.remove_tab(path);
+        }
+        self.formula.focused = false;
     }
 
     /// Asks about unsaved formula changes before a switch or quitting.
@@ -1003,6 +1012,9 @@ impl ForgeApp {
         }
         if out.saved {
             self.library.reload_mine();
+        }
+        if out.close {
+            self.hide_formula_editor();
         }
     }
 
@@ -1217,6 +1229,7 @@ impl ForgeApp {
             }
             Action::ProbeJulia => self.view.probe.julia = !self.view.probe.julia,
             Action::ProbeClear => self.view.probe.clear(),
+            Action::StepMode => self.toggle_step(),
             Action::CyclePlay => self.colors.toggle_cycling(),
             Action::RenderQuality => {
                 self.view.quality = self.view.quality.toggled();
@@ -1410,6 +1423,55 @@ impl ForgeApp {
         }
     }
 
+    /// Opens Step mode on the picture (the probe goes: they share keys), or
+    /// leaves it.
+    fn toggle_step(&mut self) {
+        if self.view.step.is_open() {
+            self.view.step.close(&mut self.doc);
+        } else {
+            self.view.probe.clear();
+            let now = self.now();
+            let calm = self.settings.calmer(self.reduce_motion);
+            self.view.step.open(&mut self.doc, calm, now);
+        }
+    }
+
+    /// Step mode's keys while it is open: `,` `.` step, Enter plays,
+    /// Home and End go to the first and last step, Esc leaves. Returns the
+    /// commands whose keys it took.
+    fn step_keys(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        if !self.view.step.is_open() || ctx.egui_wants_keyboard_input() {
+            return Vec::new();
+        }
+        use crate::stepper::Pressed;
+        let now = self.now();
+        let pressed = ctx.input_mut(|i| {
+            let none = egui::Modifiers::NONE;
+            [
+                (egui::Key::Comma, Some(Pressed::Back)),
+                (egui::Key::Period, Some(Pressed::Forward)),
+                (egui::Key::Enter, Some(Pressed::Play)),
+                (egui::Key::Home, Some(Pressed::Start)),
+                (egui::Key::End, Some(Pressed::End)),
+                (egui::Key::Escape, None),
+            ]
+            .into_iter()
+            .filter(|(k, _)| i.consume_key(none, *k))
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>()
+        });
+        for p in pressed {
+            match p {
+                Some(p) => self.view.step.press(&mut self.doc, p, now),
+                None => self.view.step.close(&mut self.doc),
+            }
+        }
+        // Home is Reset view, and Esc and Enter the zoom box's, otherwise.
+        let mut taken = PROBE_KEYS.to_vec();
+        taken.push(Action::ResetView);
+        taken
+    }
+
     /// Whether a toggle-like command is on, for checked menu entries and
     /// highlighted buttons.
     fn is_on(&self, action: Action) -> Option<bool> {
@@ -1425,6 +1487,7 @@ impl ForgeApp {
             Action::PartLabels => self.view.part_labels,
             Action::ToolProbe => self.view.tool == Tool::Probe,
             Action::ProbePlay => self.view.probe.stepper.playing,
+            Action::StepMode => self.view.step.is_open(),
             Action::ProbeJulia => self.view.probe.julia,
             Action::CyclePlay => self.colors.cycling.playing,
             Action::RenderQuality => self.view.quality == crate::canvas::Quality::Half,
@@ -1440,8 +1503,10 @@ impl ForgeApp {
     /// Whether a command can run now.
     fn enabled(&self, action: Action) -> bool {
         match action {
-            Action::Undo => self.history.can_undo(&self.doc),
-            Action::Redo => self.history.can_redo(),
+            // Step mode makes one Undo step when it is left.
+            Action::Undo => !self.view.step.is_open() && self.history.can_undo(&self.doc),
+            Action::Redo => !self.view.step.is_open() && self.history.can_redo(),
+            Action::StepMode => self.view.step.is_open() || step::offered(&self.doc),
             Action::JuliaToggle => self.doc.counterpart().is_some(),
             Action::Export | Action::SaveImage | Action::Bookmark => self.has_gpu(),
             Action::RecordDemo => {
@@ -1593,7 +1658,7 @@ impl ForgeApp {
                     (Action::Orbits, "〰"),
                 ],
                 &[(Action::CyclePlay, "🎨"), (Action::RenderQuality, "½")],
-                &[(Action::Explain, "💡")],
+                &[(Action::Explain, "💡"), (Action::StepMode, "⏵ Step")],
             ];
             for group in groups {
                 ui.separator();
@@ -2205,7 +2270,11 @@ impl ForgeApp {
         let records = self.player.as_ref().is_none_or(Player::records_history);
         if records {
             let now = self.now();
-            self.history.observe(&self.doc, now);
+            // Step mode changes the picture at every step: the change it
+            // leaves behind becomes one entry when it closes.
+            if !self.view.step.is_open() {
+                self.history.observe(&self.doc, now);
+            }
             if self.history.unsettled() {
                 ctx.request_repaint_after(crate::history::SETTLE);
             }
@@ -2314,7 +2383,10 @@ impl ForgeApp {
             };
             // The probe's keys are plain ones that mean something else when
             // there is no probe (Esc, Enter), or while the zoom box is up.
-            if !self.view.probe.pinned() {
+            let step_taken = self.step_keys(&ctx);
+            if !step_taken.is_empty() {
+                skip.extend(step_taken);
+            } else if !self.view.probe.pinned() {
                 skip.extend(PROBE_KEYS);
             } else if self.view.zoom_box.is_some() {
                 skip.extend([Action::ProbePlay, Action::ProbeClear]);
@@ -2512,11 +2584,14 @@ impl ForgeApp {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 DockArea::new(&mut self.dock)
                     .style(style)
-                    .show_close_buttons(false)
+                    .show_close_buttons(true)
                     .show_leaf_close_all_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_inside(ui, &mut viewer);
             });
+        }
+        if std::mem::take(&mut self.view.step.request) {
+            self.toggle_step();
         }
         if !showcase {
             if let Some(at) = self.canvas.probe_at.take() {
@@ -2830,6 +2905,24 @@ impl TabViewer for Viewer<'_> {
                         if parameters_ui(ui, self.doc) {
                             self.learn_out.guide = true;
                         }
+                        if step::offered(self.doc) {
+                            ui.separator();
+                            let keys =
+                                actions::keys_text(ui.ctx(), actions::info(Action::StepMode));
+                            let label = if self.view.step.is_open() {
+                                "⏹ Leave Step mode"
+                            } else {
+                                "⏵ Step through iterations"
+                            };
+                            let r = ui.button(label).on_hover_text(format!(
+                                "{} ({keys})",
+                                actions::info(Action::StepMode).help
+                            ));
+                            anchors::record(ui.ctx(), "inspector:step", r.rect);
+                            if r.clicked() {
+                                self.view.step.request = true;
+                            }
+                        }
                     }
                     InspectorTab::Location => location_ui(ui, self.doc),
                     InspectorTab::Coloring => self.colors.coloring_ui(ui, self.doc),
@@ -2844,6 +2937,7 @@ impl TabViewer for Viewer<'_> {
                 };
                 let out = self.formula.ui(ui, env);
                 self.formula_out.saved |= out.saved;
+                self.formula_out.close |= out.close;
                 if out.preview.is_some() {
                     self.formula_out.preview = out.preview;
                 }
@@ -2869,8 +2963,17 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
-    fn is_closeable(&self, _tab: &Tab) -> bool {
-        false
+    /// Only the formula editor has a ×: closing it is the same as
+    /// Cmd+Shift+U, and its file stays open.
+    fn is_closeable(&self, tab: &Tab) -> bool {
+        *tab == Tab::Formula
+    }
+
+    fn on_close(&mut self, tab: &mut Tab) -> egui_dock::tab_viewer::OnCloseResponse {
+        if *tab == Tab::Formula {
+            self.formula.focused = false;
+        }
+        egui_dock::tab_viewer::OnCloseResponse::Close
     }
 
     fn clear_background(&self, tab: &Tab) -> bool {
@@ -3189,12 +3292,13 @@ fn parameters_ui(ui: &mut egui::Ui, doc: &mut Document) -> bool {
                 "Max iterations",
                 &mut doc.base_max_iter,
                 5.0,
-                2..=10_000_000,
+                1..=10_000_000,
             );
+            // From 1, where Step mode starts.
             let field = ui.add(
                 egui::DragValue::new(&mut doc.base_max_iter)
                     .speed(5.0)
-                    .range(2..=10_000_000),
+                    .range(1..=10_000_000),
             );
             anchors::record(ui.ctx(), "field:max_iter", label.rect.union(field.rect));
             ui.end_row();

@@ -26,6 +26,8 @@ pub mod preview;
 pub mod saving;
 pub mod scrub;
 pub mod settings;
+pub mod step;
+pub mod stepper;
 pub mod system;
 #[cfg(test)]
 mod test_gpu;

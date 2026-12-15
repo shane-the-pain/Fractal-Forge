@@ -66,8 +66,10 @@ pub struct Segment {
     pub to: [f32; 2],
     /// Palette color.
     pub color: u32,
-    /// Padding for the GPU layout.
-    pub _pad: u32,
+    /// Generations since the wood this line belongs to sprouted: 0 for a
+    /// line new in the last rewrite (see [`LSystem::draw`]). The GPU
+    /// ignores it; Step mode colors lines by it.
+    pub age: u32,
 }
 
 /// What a drawing came to.
@@ -226,19 +228,28 @@ impl LSystem {
 
     /// Draws the system expanded `order` times, stopping after
     /// `max_segments` lines.
+    ///
+    /// Each line gets an age: how many rewrites ago its wood sprouted. A
+    /// symbol written by a rule is new wood, unless the symbol it came from
+    /// was a line whose rule only makes more line (like `F=FF`, a stem
+    /// growing longer): then it is the same wood, one rewrite older. So
+    /// lines grown from a bud (`X`) are new and stems age, while a rule that
+    /// reshapes every line (`F=F+F--F+F`) makes everything new each time.
     pub fn draw(&self, order: u32, max_segments: usize) -> Drawing {
         let mut table: [Option<usize>; 256] = [None; 256];
         for (k, (s, _)) in self.rules.iter().enumerate() {
             table[usize::from(*s)].get_or_insert(k);
         }
+        let stretches: Vec<bool> = self.rules.iter().map(|(_, b)| stretches(b)).collect();
         let mut turtle = Turtle::new(self.angle);
         let mut out = Drawing::default();
         // Depth-first expansion without building the expanded string:
-        // each frame walks one rule's commands.
-        let mut frames: Vec<(&[Command], usize, u32)> = vec![(&self.axiom, 0, order)];
+        // each frame walks one rule's commands, with the generation its
+        // commands' wood sprouted in.
+        let mut frames: Vec<(&[Command], usize, u32, u32)> = vec![(&self.axiom, 0, order, 0)];
         let mut steps: u64 = 0;
         while let Some(frame) = frames.last_mut() {
-            let (cmds, idx, depth) = *frame;
+            let (cmds, idx, depth, born) = *frame;
             if idx >= cmds.len() {
                 frames.pop();
                 continue;
@@ -252,21 +263,119 @@ impl LSystem {
             let cmd = cmds[idx];
             if depth > 0 {
                 if let Some(k) = table[usize::from(cmd.symbol)] {
-                    frames.push((&self.rules[k].1, 0, depth - 1));
+                    // The body is the string one rewrite on.
+                    let level = order - depth + 1;
+                    let child = if is_move(cmd.symbol) && stretches[k] {
+                        born
+                    } else {
+                        level
+                    };
+                    frames.push((&self.rules[k].1, 0, depth - 1, child));
                     continue;
                 }
             }
-            if let Some(seg) = turtle.run(cmd) {
+            if let Some(mut seg) = turtle.run(cmd) {
                 if out.segments.len() >= max_segments {
                     out.truncated = true;
                     break;
                 }
+                seg.age = order.saturating_sub(born);
                 out.segments.push(seg);
             }
         }
         out.bounds = turtle.bounds;
         out
     }
+
+    /// Lines drawn and turtle commands carried out at each order from 0 to
+    /// `max_order`, without drawing (both saturate at `u64::MAX`).
+    pub fn sizes(&self, max_order: u32) -> Vec<Size> {
+        let mut table: [Option<usize>; 256] = [None; 256];
+        for (k, (s, _)) in self.rules.iter().enumerate() {
+            table[usize::from(*s)].get_or_insert(k);
+        }
+        // Per symbol, at the current depth: lines and steps of expanding it.
+        let leaf = |c: &Command| Size {
+            lines: u64::from(matches!(c.symbol, b'f' | b'd')),
+            steps: 1,
+        };
+        let mut per: Vec<Size> = (0..256u32)
+            .map(|s| {
+                leaf(&Command {
+                    symbol: s as u8,
+                    number: 0.0,
+                })
+            })
+            .collect();
+        let total = |cmds: &[Command], per: &[Size]| {
+            cmds.iter().fold(Size::default(), |acc, c| {
+                let s = per[usize::from(c.symbol)];
+                Size {
+                    lines: acc.lines.saturating_add(s.lines),
+                    steps: acc.steps.saturating_add(s.steps),
+                }
+            })
+        };
+        let mut out = vec![total(&self.axiom, &per)];
+        for _ in 0..max_order {
+            // One more level: a symbol with a rule is one step plus its body
+            // at the level below.
+            let next: Vec<Size> = (0..256usize)
+                .map(|s| match table[s] {
+                    Some(k) => {
+                        let b = total(&self.rules[k].1, &per);
+                        Size {
+                            lines: b.lines,
+                            steps: b.steps.saturating_add(1),
+                        }
+                    }
+                    None => per[s],
+                })
+                .collect();
+            per = next;
+            out.push(total(&self.axiom, &per));
+        }
+        out
+    }
+
+    /// The highest order worth stepping to: the last before the drawing
+    /// would pass `max_segments` lines or [`MAX_STEPS`] commands, or stops
+    /// changing (no symbol left to rewrite); at most 30.
+    pub fn last_order(&self, max_segments: usize) -> u32 {
+        let sizes = self.sizes(30);
+        let mut last = 0;
+        for (o, s) in sizes.iter().enumerate().skip(1) {
+            let fits = s.lines <= max_segments as u64 && s.steps <= MAX_STEPS;
+            if !fits || *s == sizes[o - 1] {
+                break;
+            }
+            last = o as u32;
+        }
+        last
+    }
+}
+
+/// How big a drawing is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    /// Lines drawn.
+    pub lines: u64,
+    /// Turtle commands carried out, rewritten symbols included.
+    pub steps: u64,
+}
+
+/// Whether a symbol moves the turtle along a line (`F`, `G`, `D`, `M`).
+fn is_move(symbol: u8) -> bool {
+    matches!(symbol, b'f' | b'g' | b'd' | b'm')
+}
+
+/// Whether a rule only makes more line: moves, steps and colors, no turns
+/// or branches (`F=FF`, `F=C2F@2F`).
+fn stretches(body: &[Command]) -> bool {
+    !body.is_empty()
+        && body
+            .iter()
+            .all(|c| is_move(c.symbol) || matches!(c.symbol, b'@' | b'c' | b'<' | b'>'))
 }
 
 /// The turtle's state.
@@ -372,7 +481,7 @@ impl Turtle {
             from,
             to: [s.x as f32, s.y as f32],
             color: s.color,
-            _pad: 0,
+            age: 0,
         })
     }
 
@@ -448,6 +557,7 @@ pub fn fit(bounds: [f64; 4], aspect: f64) -> ([f64; 2], f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drawn::MAX_SEGMENTS;
 
     fn koch() -> LSystem {
         LSystem::new("Koch", 6, "F--F--F", &[('F', "F+F--F+F".to_string())])
@@ -535,5 +645,93 @@ mod tests {
         assert!(h >= 4.0);
         let (_, h) = fit([0.0, 4.0, -1.0, 1.0], 4.0);
         assert!((2.0..2.1).contains(&h));
+    }
+
+    /// An original plant (the Field guide's Sapling): a bud grows a stem
+    /// with three side buds and a new one; stems double in length.
+    fn sapling() -> LSystem {
+        LSystem::new(
+            "Sapling",
+            18,
+            "++++C190X",
+            &[
+                ('X', "F[+>16X]F[-->16X][+++>16X]F>16X".to_string()),
+                ('F', "FF".to_string()),
+            ],
+        )
+    }
+
+    fn ages(d: &Drawing) -> Vec<u32> {
+        d.segments.iter().map(|s| s.age).collect()
+    }
+
+    #[test]
+    fn new_wood_is_age_zero_and_stems_age() {
+        let s = sapling();
+        // Generation 1: the first bud's three stems, all new.
+        assert_eq!(ages(&s.draw(1, MAX_SEGMENTS)), vec![0; 3]);
+        // Generation 2: those stems doubled (6 lines, a generation old)
+        // and four new buds' stems (12 lines).
+        let d = s.draw(2, MAX_SEGMENTS);
+        let mut a = ages(&d);
+        a.sort_unstable();
+        assert_eq!(a, [vec![0; 12], vec![1; 6]].concat());
+        // The first stem is the oldest wood; a bud's stem is the newest.
+        assert_eq!(d.segments[0].age, 1);
+        let g3 = s.draw(3, MAX_SEGMENTS);
+        assert_eq!(g3.segments[0].age, 2);
+        assert_eq!(g3.segments.iter().map(|s| s.age).max(), Some(2));
+        // A rule that reshapes every line makes everything new.
+        for order in 0..4 {
+            assert!(koch()
+                .draw(order, MAX_SEGMENTS)
+                .segments
+                .iter()
+                .all(|s| s.age == 0));
+        }
+        // Lines with no rule at all keep aging from the axiom.
+        let still = LSystem::new("Still", 4, "FX", &[('X', "+F".to_string())]);
+        assert_eq!(ages(&still.draw(2, MAX_SEGMENTS)), vec![2, 1]);
+    }
+
+    #[test]
+    fn sizes_count_without_drawing() {
+        let dragon = LSystem::new(
+            "Dragon",
+            4,
+            "FX",
+            &[('X', "X+YF+".to_string()), ('Y', "-FX-Y".to_string())],
+        );
+        for system in [koch(), sapling(), dragon] {
+            let sizes = system.sizes(7);
+            assert_eq!(sizes.len(), 8);
+            for (order, size) in sizes.iter().enumerate() {
+                let d = system.draw(order as u32, MAX_SEGMENTS);
+                assert_eq!(
+                    size.lines,
+                    d.segments.len() as u64,
+                    "{} {order}",
+                    system.name
+                );
+            }
+        }
+        assert_eq!(koch().sizes(2)[2].lines, 3 * 16);
+    }
+
+    #[test]
+    fn the_last_order_fits_the_line_limit() {
+        // 3 × 4ⁿ lines: 786,432 at order 9, over a million at 10.
+        assert_eq!(koch().last_order(MAX_SEGMENTS), 9);
+        assert!(!koch().draw(9, MAX_SEGMENTS).truncated);
+        assert_eq!(koch().last_order(1000), 4);
+        // Nothing to rewrite: every order looks the same.
+        assert_eq!(
+            LSystem::new("Sq", 4, "F+F+F+F", &[]).last_order(MAX_SEGMENTS),
+            0
+        );
+        // A rule that only turns stops changing the line count, but still
+        // changes the drawing.
+        let turn = LSystem::new("Turn", 8, "X", &[('X', "+FX".to_string())]);
+        assert_eq!(turn.last_order(MAX_SEGMENTS), 30);
     }
 }
