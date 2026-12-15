@@ -697,9 +697,9 @@ mod tests {
                 0 => -2.0 * map.m[1][col],
                 _ => 2.0 * map.m[0][col],
             };
-            for r in 0..2 {
-                for col in 0..2 {
-                    assert!((m.m[r][col] - want(r, col)).abs() < 1e-12);
+            for (r, row) in m.m.iter().take(2).enumerate() {
+                for (col, x) in row.iter().take(2).enumerate() {
+                    assert!((x - want(r, col)).abs() < 1e-12);
                 }
             }
             let moved = m.apply_box(&start);
