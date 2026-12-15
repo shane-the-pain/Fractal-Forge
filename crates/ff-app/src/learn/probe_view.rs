@@ -17,6 +17,7 @@ use ff_core::{BigComplex, Complex, FeComplex, PixelMap};
 use super::probe::{self, fe_complex, fe_number, subscript, Probe, ProbeJob};
 use crate::document::Document;
 use crate::navigate::LocalFrame;
+use crate::stepper::{buttons, Labels, Pressed};
 
 /// Steps a second when the stepper plays.
 pub const DEFAULT_SPEED: f32 = 8.0;
@@ -51,30 +52,13 @@ struct Task {
     rx: Receiver<Probe>,
 }
 
-/// The stepper under the orbit: which step is shown, and playing.
-#[derive(Clone, Debug)]
-pub struct Stepper {
-    /// The step shown: the orbit's values up to this one are drawn.
-    pub step: usize,
-    /// Playing forward.
-    pub playing: bool,
-    /// Steps a second.
-    pub speed: f32,
-    /// Part of a step played but not shown yet.
-    carry: f32,
-    /// When `step` last changed (the newest arrow grows from then).
-    changed: Option<Instant>,
-}
+/// The stepper under the orbit (shared with Step mode): the orbit's values
+/// up to its step are drawn.
+pub use crate::stepper::Stepper;
 
 impl Default for Stepper {
     fn default() -> Self {
-        Self {
-            step: 0,
-            playing: false,
-            speed: DEFAULT_SPEED,
-            carry: 0.0,
-            changed: None,
-        }
+        Stepper::new(DEFAULT_SPEED)
     }
 }
 
@@ -113,10 +97,8 @@ impl ProbeState {
         self.job = None;
         // A run for the old point is not wanted any more.
         self.task = None;
-        self.stepper.step = if calm { usize::MAX } else { 0 };
+        self.stepper.reset(if calm { usize::MAX } else { 0 }, now);
         self.stepper.playing = !calm;
-        self.stepper.carry = 0.0;
-        self.stepper.changed = Some(now);
         self.flash_at = None;
         self.off_canvas = false;
     }
@@ -221,14 +203,12 @@ impl ProbeState {
 
     fn set_step(&mut self, step: usize, now: Instant) {
         let last = self.last();
-        let step = step.min(last);
-        if step != self.stepper.step {
-            self.stepper.changed = Some(now);
-            if step == last && self.probe.as_ref().is_some_and(|p| p.fate.escaped()) {
-                self.flash_at = Some(now);
-            }
+        if self.stepper.set(step, last, now)
+            && self.stepper.step == last
+            && self.probe.as_ref().is_some_and(|p| p.fate.escaped())
+        {
+            self.flash_at = Some(now);
         }
-        self.stepper.step = step;
     }
 
     /// One step back.
@@ -264,28 +244,27 @@ impl ProbeState {
         if self.stepper.step >= self.last() {
             self.set_step(0, now);
         }
-        self.stepper.carry = 0.0;
-        self.stepper.playing = true;
+        let last = self.last();
+        self.stepper.play(last, now);
     }
 
     /// Plays `dt` seconds on. Returns whether it is animating.
     pub fn tick(&mut self, dt: f32, now: Instant, calm: bool) -> bool {
         if self.stepper.playing && self.probe.is_some() {
-            self.stepper.carry += dt.max(0.0) * self.stepper.speed;
-            let n = self.stepper.carry.floor();
-            if n >= 1.0 {
-                self.stepper.carry -= n;
-                let next = self.stepper.step.saturating_add(n as usize);
-                self.set_step(next, now);
-                if self.stepper.step >= self.last() {
-                    self.stepper.playing = false;
-                }
+            let last = self.last();
+            let before = self.stepper.step;
+            if self.stepper.advance(dt, last, usize::MAX, now)
+                && self.stepper.step == last
+                && before < last
+                && self.probe.as_ref().is_some_and(|p| p.fate.escaped())
+            {
+                self.flash_at = Some(now);
             }
         }
         let arrow = !calm
             && self
                 .stepper
-                .changed
+                .changed()
                 .is_some_and(|t| now.duration_since(t).as_secs_f32() < ARROW_SECONDS);
         self.stepper.playing || arrow || self.flash(now, calm) > 0.0
     }
@@ -383,7 +362,7 @@ impl ProbeState {
             let grow = if calm {
                 1.0
             } else {
-                self.stepper.changed.map_or(1.0, |t| {
+                self.stepper.changed().map_or(1.0, |t| {
                     (now.duration_since(t).as_secs_f32() / ARROW_SECONDS).clamp(0.0, 1.0)
                 })
             };
@@ -473,43 +452,19 @@ impl ProbeState {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(width);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if ui.button("⏮").on_hover_text("Back to the start").clicked() {
-                            self.to_start(now);
+                        let labels = Labels {
+                            keys: [back, play, forward],
+                            anchor: "probe:play",
+                            speeds: 1.0..=120.0,
+                        };
+                        match buttons(ui, &mut self.stepper, &labels) {
+                            Some(Pressed::Start) => self.to_start(now),
+                            Some(Pressed::Back) => self.back(now),
+                            Some(Pressed::Play) => self.play_pause(now),
+                            Some(Pressed::Forward) => self.forward(now),
+                            Some(Pressed::End) => self.to_end(now),
+                            None => {}
                         }
-                        if ui
-                            .button("⏴")
-                            .on_hover_text(format!("One step back ({back})"))
-                            .clicked()
-                        {
-                            self.back(now);
-                        }
-                        let label = if self.stepper.playing { "⏸" } else { "▶" };
-                        let r = ui
-                            .button(label)
-                            .on_hover_text(format!("Play or pause ({play})"));
-                        crate::demo::anchors::record(ui.ctx(), "probe:play", r.rect);
-                        if r.clicked() {
-                            self.play_pause(now);
-                        }
-                        if ui
-                            .button("⏵")
-                            .on_hover_text(format!("One step forward ({forward})"))
-                            .clicked()
-                        {
-                            self.forward(now);
-                        }
-                        if ui.button("⏭").on_hover_text("To the last step").clicked() {
-                            self.to_end(now);
-                        }
-                        ui.spacing_mut().slider_width = 70.0;
-                        ui.add(
-                            egui::Slider::new(&mut self.stepper.speed, 1.0..=120.0)
-                                .logarithmic(true)
-                                .max_decimals(0)
-                                .suffix("/s"),
-                        )
-                        .on_hover_text("Steps a second while playing");
                         if julia_offer
                             && ui
                                 .selectable_label(self.julia, "Julia")

@@ -67,6 +67,8 @@ pub enum Action {
     ProbeJulia,
     /// Takes the probe away.
     ProbeClear,
+    /// Step mode: the rule one iteration at a time.
+    StepMode,
     /// Start or stop color cycling.
     CyclePlay,
     /// Full or half resolution.
@@ -240,11 +242,12 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(Explain, "Explain panel", "What am I looking at? A panel that explains the view in words, and follows you as you explore", View, true, key(CMD_SHIFT, Key::I), None),
     action!(FormulaEditor, "Formula editor", "Write and edit .frm formulas with a live preview, error underlines, autocomplete and help on every word", View, false, key(CMD_SHIFT, Key::U), None),
     action!(PartLabels, "Label the set's parts", "Outline the Mandelbrot set's main cardioid and label its bulbs with the length of their cycles", View, false, key(CMD_SHIFT, Key::L), None),
-    action!(ProbeBack, "Probe: step back", "The probe's orbit, one step back", View, false, key(NONE, Key::Comma), None),
-    action!(ProbeForward, "Probe: step forward", "The probe's orbit, one step forward", View, false, key(NONE, Key::Period), None),
-    action!(ProbePlay, "Probe: play or pause", "Play the probe's orbit step by step, or pause it", View, false, key(NONE, Key::Enter), None),
+    action!(ProbeBack, "Probe: step back", "The probe's orbit (or Step mode), one step back", View, false, key(NONE, Key::Comma), None),
+    action!(ProbeForward, "Probe: step forward", "The probe's orbit (or Step mode), one step forward", View, false, key(NONE, Key::Period), None),
+    action!(ProbePlay, "Probe: play or pause", "Play the probe's orbit (or Step mode) step by step, or pause it", View, false, key(NONE, Key::Enter), None),
     action!(ProbeJulia, "Probe: show its Julia set", "The Julia preview follows the probe's c and draws the same orbit in the Julia set", View, false, key(SHIFT, Key::J), None),
     action!(ProbeClear, "Probe: take it away", "Remove the probe and its orbit", View, false, key(NONE, Key::Escape), None),
+    action!(StepMode, "Step mode", "Watch the rule work one iteration at a time: an L-system grows a generation per step, a formula gets one more iteration per step; , and . step, Enter plays, Esc leaves", View, true, key(NONE, Key::G), None),
     action!(RenderQuality, "Render quality", "Full resolution, or half for speed", View, true, None, key(NONE, Key::V)),
     action!(Theme, "Light or dark theme", "Switch between the dark and light themes", View, false, key(CMD_SHIFT, Key::T), None),
     action!(ChooseType, "Choose type…", "Pick a fractal type", Fractal, false, None, key(NONE, Key::T)),

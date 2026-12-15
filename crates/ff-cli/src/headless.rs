@@ -599,13 +599,6 @@ impl HeadlessRenderer {
 
     /// Draws an L-system, IFS or attractor into `target` and colors it.
     fn draw(&mut self, target: &RenderTarget, req: &RenderRequest, d: &DrawnFractal) {
-        self.use_palette(&req.palette);
-        let units = self.drawn_batch_units.max(1);
-        let device = &self.ctx.device;
-        let queue = &self.ctx.queue;
-        let geometry = self
-            .geometry
-            .get_or_insert_with(|| GeometryPass::new(device));
         let (scene, truncated) = Scene::for_drawn(&d.drawn, d.params, req.max_iter());
         if truncated {
             log::warn!(
@@ -614,8 +607,20 @@ impl HeadlessRenderer {
                 ff_core::drawn::MAX_SEGMENTS
             );
         }
+        self.draw_scene(target, req, &scene);
+    }
+
+    /// Draws `scene` (lines, points) where `req` looks, and colors it.
+    fn draw_scene(&mut self, target: &RenderTarget, req: &RenderRequest, scene: &Scene) {
+        self.use_palette(&req.palette);
+        let units = self.drawn_batch_units.max(1);
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+        let geometry = self
+            .geometry
+            .get_or_insert_with(|| GeometryPass::new(device));
         let map = req.location.pixel_map([req.width, req.height]);
-        let mut job = geometry.start(device, queue, target, &map, &scene);
+        let mut job = geometry.start(device, queue, target, &map, scene);
         loop {
             let mut encoder = device.create_command_encoder(&wgpu_encoder_desc());
             job.encode_batch(geometry, queue, &mut encoder, Some(units));
@@ -715,6 +720,15 @@ impl HeadlessRenderer {
             timer.after_submit();
         }
         Ok(())
+    }
+
+    /// Renders Step mode's `scene` (an L-system generation with its ghost
+    /// and age colors) where `req` looks, with its colors, and returns the
+    /// image.
+    pub fn render_scene(&mut self, req: &RenderRequest, scene: &Scene) -> RgbaImage {
+        let target = RenderTarget::new(&self.ctx.device, req.width, req.height);
+        self.draw_scene(&target, req, scene);
+        self.read_image(&target, req)
     }
 
     /// Renders `req` and returns the image.

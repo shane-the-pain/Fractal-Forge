@@ -49,6 +49,17 @@ pub struct EditorOut {
     pub preview: Option<Preview>,
     /// A file in My formulas was written: list it again.
     pub saved: bool,
+    /// The Close button was pressed: hide the editor (its file stays open).
+    pub close: bool,
+}
+
+/// The editor's Close button, which hides it as Cmd/Ctrl+Shift+U does.
+fn close_button(ui: &mut egui::Ui) -> bool {
+    let r = ui
+        .button("✕ Close")
+        .on_hover_text("Hide the formula editor; your formula stays open (Cmd/Ctrl+Shift+U)");
+    crate::demo::anchors::record(ui.ctx(), "formula:close", r.rect);
+    r.clicked()
 }
 
 /// What the editor needs to know about the app.
@@ -420,6 +431,11 @@ impl FormulaEditor {
     pub fn ui(&mut self, ui: &mut egui::Ui, env: EditorEnv<'_>) -> EditorOut {
         let mut out = EditorOut::default();
         if self.buffer.is_none() {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    out.close = close_button(ui);
+                });
+            });
             self.start_ui(ui, env.dir);
             return out;
         }
@@ -433,7 +449,9 @@ impl FormulaEditor {
         {
             out.saved |= self.save(env.dir);
         }
-        out.saved |= self.toolbar_ui(ui, env.dir);
+        let (saved, close) = self.toolbar_ui(ui, env.dir);
+        out.saved |= saved;
+        out.close |= close;
         egui::Panel::bottom("formula-status")
             .resizable(false)
             .show(ui, |ui| self.status_ui(ui, env));
@@ -483,9 +501,10 @@ impl FormulaEditor {
         });
     }
 
-    /// Returns whether a file was saved.
-    fn toolbar_ui(&mut self, ui: &mut egui::Ui, dir: Option<&std::path::Path>) -> bool {
+    /// Returns whether a file was saved, and whether Close was pressed.
+    fn toolbar_ui(&mut self, ui: &mut egui::Ui, dir: Option<&std::path::Path>) -> (bool, bool) {
         let mut saved = false;
+        let mut close = false;
         ui.horizontal(|ui| {
             let dirty = self.dirty();
             let title = self.buffer.as_ref().map(Buffer::title).unwrap_or_default();
@@ -516,6 +535,7 @@ impl FormulaEditor {
                 .on_hover_text("Stop redrawing the canvas while you type (for slow, deep views)");
             ui.toggle_value(&mut self.show_reference, "📖 Reference")
                 .on_hover_text("The formula language at a glance; click a word to insert it");
+            close = close_button(ui);
         });
         if let Some(a) = &self.analysis {
             if a.file.entries.len() > 1 {
@@ -530,7 +550,7 @@ impl FormulaEditor {
                 }
             }
         }
-        saved
+        (saved, close)
     }
 
     fn status_ui(&mut self, ui: &mut egui::Ui, env: EditorEnv<'_>) {

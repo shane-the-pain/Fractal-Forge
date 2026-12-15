@@ -121,11 +121,6 @@ impl Drawn {
     /// windows.
     pub fn frame(&self, params: [f64; 4]) -> [f64; 4] {
         let fallback = [-2.0, 2.0, -1.5, 1.5];
-        let pad = |b: [f64; 4]| {
-            let mx = (b[1] - b[0]).max(1e-9) * 0.03;
-            let my = (b[3] - b[2]).max(1e-9) * 0.03;
-            [b[0] - mx, b[1] + mx, b[2] - my, b[3] + my]
-        };
         match self {
             Drawn::LSystem { system, .. } => {
                 // Every position the turtle reaches, drawn or not.
@@ -140,6 +135,14 @@ impl Drawn {
             },
         }
     }
+}
+
+/// `bounds` (x min, x max, y min, y max) with a 3% margin on each side,
+/// as drawn fractals are framed.
+pub fn pad(b: [f64; 4]) -> [f64; 4] {
+    let mx = (b[1] - b[0]).max(1e-9) * 0.03;
+    let my = (b[3] - b[2]).max(1e-9) * 0.03;
+    [b[0] - mx, b[1] + mx, b[2] - my, b[3] + my]
 }
 
 /// A location showing `frame` (x min, x max, y min, y max) whole with

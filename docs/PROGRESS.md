@@ -478,3 +478,37 @@ Scope (`docs/specs/formula-editor.md`, Option A, chosen by the owner): write and
   - Evidence: `docs/screenshots/m10a-editor-error.png`, `m10a-editor-docked.png`, `m10a-editor-undocked.png` (1280×800) and `m10a-editor-2560x1600.png` (2560×1600 at 2× scale), from the app on Linux (Xvfb, lavapipe) with a scratch settings folder.
 - [x] Privacy pass: My formulas is in the user's settings folder and nothing from it is written into the repository or its tests
   - Evidence: `formula::mine::dir()` is the settings folder's `formulas/`; tests write only to temporary folders they remove; the screenshots show only the bundled types and formulas written for them. The diff was read for secrets, personal data and private paths, and `gitleaks` passes.
+
+## M11a Step mode: the Step bar, L-systems and formulas
+
+Scope (`docs/specs/step.md`, Option B, chosen by the owner): see what a simple rule draws at each step. Step mode (View > Step mode, key `G`, the toolbar's "⏵ Step" or the Inspector's Parameters tab) puts a bar under the canvas with ⏮ ⏴ ⏯ ⏵ ⏭, a speed and a counter; `,` `.` `Enter` `Home` `End` step it, `Esc` or `G` leaves. The bar is the probe's stepper, now one shared control (`ff-app` `stepper.rs`). Also in this part: a × on the formula editor's tab and a ✕ Close button in its toolbar (the owner's request, 2026-12-15).
+
+| Scope item | Evidence |
+| --- | --- |
+| L-systems | One step is one more rewrite, "Generation 4 of 9 · 1,365 lines". New growth is bright and older stems darker ("Color by age"), the previous generation lies faintly underneath ("Ghost"), and the frame stays put ("Fit each generation" re-frames every step). Trace redraws the generation line by line in drawing order in about 5 s. `ff-app` `step.rs`; ages in `ff-core` `lsystem.rs` (`Segment::age`), sizes counted without drawing (`LSystem::sizes`, `last_order`) |
+| Formulas | One step is one more iteration from 1 (the Mandelbrot set as a disk, an egg, a pear, ...), then about 8% more per step up to the Iterations limit; leaving at the last step puts the settings back as they were |
+| Leaving | Keeps the generation as Order or the count as Iterations; one Undo goes back. Another picture closes Step mode |
+| Formula editor close | × on the Formula tab, ✕ Close in its toolbar and start screen, same as Cmd+Shift+U; the text is kept |
+| In the app | Screenshot `docs/screenshots/m11a-step-sapling.png` (Linux, lavapipe, 1280×800): Sapling opened at order 6 and stepping, generation 4 of 9, new growth bright over the older stems and the ghost of generation 3. The frame leaves room at the bottom for the bar |
+
+- [x] Stepping Sapling from generation 0 to 5 matches `LSystem::draw` at each order (test), and back steps match forward steps
+  - Evidence: `ff-app` `step::tests::each_generation_is_the_rules_drawing_at_that_order` (every line of every generation, forward and back).
+- [x] Line ages: in Sapling every line from a new bud has age 0 and stems keep aging (unit test on a hand-worked generation 2); in the Koch snowflake every line has age 0
+  - Evidence: `ff-core` `lsystem::tests::new_wood_is_age_zero_and_stems_age`; `ff-app` `step::tests::the_ghost_lies_under_the_generation_colored_by_age`, `shades_darken_with_age`.
+- [x] With the default framing the frame does not change between generations (test)
+  - Evidence: `ff-app` `step::tests::the_frame_stays_put_unless_each_generation_is_fitted`. The frame fits the generation Step mode opened on and widens past it (DECISIONS.md, 2026-12-15).
+- [x] The last generation stops at `MAX_SEGMENTS`, with ⏵ disabled and its tooltip (test with a fast-growing rule)
+  - Evidence: `ff-core` `lsystem::tests::the_last_order_fits_the_line_limit`; `ff-app` `step::tests::the_last_generation_fits_the_line_limit` (Bush, `F=F[+F]F[-F]F`: generation 8, and ⏵ there gives the reason shown in its tooltip).
+- [x] Golden images via `ff-cli`: Sapling at generation 3 with age colors and ghost; Dragon at generation 6; Mandelbrot at iterations 1, 2, 3 and 10
+  - Evidence: `ff-cli` `tests/step.rs` against `tests/golden/step_sapling_g3_240x180.png`, `step_dragon_g6_240x180.png`, `step_mandel_i{1,2,3,10}_240x180.png` (the inside area shrinks with each iteration).
+- [x] Trace draws the first k lines in drawing order (GPU test, 64×64)
+  - Evidence: `ff-app` `step::tests::trace_draws_the_first_lines_in_order` (one paced batch gives the same pixels as the ghost and the first 1, 7 and 40 lines alone); `trace_paces_the_drawing`.
+- [x] Leaving Step mode keeps the generation as Order and the iteration count as Iterations, and one Undo restores the old value
+  - Evidence: `ff-app` `step::tests::leaving_keeps_the_generation`, `formulas_step_the_iteration_limit`; `app::step_tests::step_mode_works_from_the_keyboard_and_undoes_in_one_step` (the whole app: `G`, `.`, `Esc`, then Undo).
+- [x] The probe still passes all its tests with the shared stepper
+  - Evidence: `ff-app` `learn::probe_view` and `learn::probe` tests, `stepper::tests`.
+- [x] Calmer motion: play jumps a whole step and pinning shows the last step (test)
+  - Evidence: `ff-app` `step::tests::with_less_motion_play_jumps_whole_steps`, `the_last_generation_fits_the_line_limit` (with Calmer motion Step mode opens on the last step, not playing).
+- [x] Formula editor: the tab's × and the Close button close it like Cmd+Shift+U
+  - Evidence: `ff-app` `app::step_tests::the_formula_editor_closes_from_its_toolbar_and_keys`.
+- [x] Privacy pass: the diff was read for secrets, personal data and private paths; `gitleaks` passes.

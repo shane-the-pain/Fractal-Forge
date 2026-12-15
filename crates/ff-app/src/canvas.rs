@@ -20,6 +20,7 @@ use ff_render::{
 use crate::document::{scroll_action, Document, ScrollAction, ScrollSource, ScrollUnit, Source};
 use crate::library::Pick;
 use crate::navigate::{to_pixel, LocalFrame, Tool, ZoomBox};
+use crate::step::{StepScene, StepState};
 
 pub mod bench;
 mod deep;
@@ -57,6 +58,8 @@ struct IterateKey {
     precision: Option<PrecisionMode>,
     /// Pixels rendered beyond each edge of the canvas, ahead of a pan.
     margin: u32,
+    /// Step mode's scene, by its id (0 for none).
+    scene: u64,
 }
 
 impl IterateKey {
@@ -247,6 +250,9 @@ struct DrawnJob {
     /// frame that sent it.
     batch: Option<(Instant, u64, u64)>,
     started: Instant,
+    /// Step mode's Trace: lines a frame, and lines to add to the first
+    /// batch (the ghost).
+    pace: Option<(u64, u64)>,
 }
 
 /// A render target with its egui texture.
@@ -509,6 +515,8 @@ pub struct CanvasRenderer {
     f32_job: Option<F32Job>,
     geometry: Option<GeometryPass>,
     drawn_job: Option<DrawnJob>,
+    /// Step mode's scene for an L-system, drawn instead of the document's.
+    step_scene: Option<StepScene>,
     sizer: BatchSizer,
     /// Frames prepared so far (to tell whether a batch kept up).
     frame_no: u64,
@@ -615,6 +623,7 @@ impl CanvasRenderer {
             f32_job: None,
             geometry: None,
             drawn_job: None,
+            step_scene: None,
             sizer: BatchSizer::default(),
             frame_no: 0,
             timed_batch: None,
@@ -730,6 +739,19 @@ impl CanvasRenderer {
         overscan: Overscan,
         ctx: &egui::Context,
     ) -> Frame {
+        self.prepare_with(doc, size, overscan, ctx, None)
+    }
+
+    /// [`Self::prepare`], drawing Step mode's scene for an L-system.
+    fn prepare_with(
+        &mut self,
+        doc: &Document,
+        size: [u32; 2],
+        overscan: Overscan,
+        ctx: &egui::Context,
+        step: Option<&StepScene>,
+    ) -> Frame {
+        self.step_scene = step.filter(|_| doc.drawn().is_some()).cloned();
         self.frame_no += 1;
         let render_size = self.fit_size(size);
         let params = doc.formula_params(render_size);
@@ -746,6 +768,7 @@ impl CanvasRenderer {
             params: params.program.clone(),
             precision: doc.precision,
             margin,
+            scene: self.step_scene.as_ref().map_or(0, |s| s.id),
         };
         let target_size = key.target_map().size;
         if self.full.ensure(
@@ -1381,20 +1404,33 @@ impl CanvasRenderer {
         let geometry = self
             .geometry
             .get_or_insert_with(|| GeometryPass::new(device));
-        let (scene, truncated) = Scene::for_drawn(drawn, doc.drawn_params(), doc.max_iter());
-        self.notice = truncated.then(|| {
-            format!(
-                "The drawing stops at {} lines; lower the order to see all of it",
-                ff_core::drawn::MAX_SEGMENTS
-            )
-        });
-        let job = geometry.start(device, queue, target, &params.map, &scene);
+        let mut pace = None;
+        let job = match &self.step_scene {
+            // Step mode draws its own lines (its notes are on its bar).
+            Some(step) => {
+                self.notice = None;
+                pace = step.pace.map(|p| (p, step.ghost_lines));
+                geometry.start(device, queue, target, &params.map, &step.scene)
+            }
+            None => {
+                let (scene, truncated) =
+                    Scene::for_drawn(drawn, doc.drawn_params(), doc.max_iter());
+                self.notice = truncated.then(|| {
+                    format!(
+                        "The drawing stops at {} lines; lower the order to see all of it",
+                        ff_core::drawn::MAX_SEGMENTS
+                    )
+                });
+                geometry.start(device, queue, target, &params.map, &scene)
+            }
+        };
         self.drawn_job = Some(DrawnJob {
             key: key.clone(),
             job,
             idle: Arc::new(AtomicBool::new(true)),
             batch: None,
             started: Instant::now(),
+            pace,
         });
         self.progress = Some(0.0);
     }
@@ -1430,7 +1466,15 @@ impl CanvasRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("canvas drawn batch"),
         });
-        let units = dj.job.encode_batch(geometry, queue, &mut encoder, None);
+        // A trace draws a few lines a frame (the ghost all in the first).
+        let pace = dj.pace.map(|(per, ghost)| {
+            if dj.job.batches() == 0 {
+                per + ghost
+            } else {
+                per
+            }
+        });
+        let units = dj.job.encode_batch(geometry, queue, &mut encoder, pace);
         self.color.encode_rows(
             device,
             queue,
@@ -1823,6 +1867,8 @@ pub struct CanvasState {
     pub part_labels: bool,
     /// The point probe and its stepper.
     pub probe: crate::learn::probe_view::ProbeState,
+    /// Step mode: a rule shown one iteration at a time.
+    pub step: StepState,
     /// Less motion (the system's or the app's setting).
     pub calm: bool,
     /// The app's clock this frame (tests stop it); `None` reads the
@@ -2089,7 +2135,7 @@ pub fn canvas_ui(
                 margin: (state.overscan.margin as f32 * state.quality.scale()).round() as u32,
                 ..state.overscan
             };
-            let shown = renderer.prepare(doc, size_px, overscan, ui.ctx());
+            let shown = step_prepare(ui, doc, renderer, size_px, overscan, state);
             for (texture, uv, [x0, y0, x1, y1]) in shown.layers {
                 let r = Rect::from_min_max(from_px(x0, y0), from_px(x1, y1));
                 painter.image(texture, r, uv, Color32::WHITE);
@@ -2170,6 +2216,7 @@ pub fn canvas_ui(
         }
     }
     let probe_at = probe_ui(ui, doc, &frame, rect, state, probe_click, from_px);
+    step_bar(ui, doc, rect, state);
 
     // A Library entry dragged onto the canvas.
     let mut dropped = None;
@@ -2192,6 +2239,57 @@ pub fn canvas_ui(
         rect: Some(rect),
         box_applied,
         probe_at,
+    }
+}
+
+/// Step mode's part of a frame: it plays on once the step shown is drawn,
+/// puts its step into `doc` and its scene into the renderer, and hears
+/// when a trace has finished.
+fn step_prepare(
+    ui: &egui::Ui,
+    doc: &mut Document,
+    renderer: &mut CanvasRenderer,
+    size_px: [u32; 2],
+    overscan: Overscan,
+    state: &mut CanvasState,
+) -> Frame {
+    let now = state.now.unwrap_or_else(Instant::now);
+    let dt = ui.input(|i| i.stable_dt);
+    let step = &mut state.step;
+    let animating = !state.locked && step.update(doc, dt, !renderer.busy(), now);
+    let shown = renderer.prepare_with(doc, size_px, overscan, ui.ctx(), step.scene());
+    if step.tracing() && !renderer.busy() {
+        step.drawn();
+    }
+    if animating {
+        ui.ctx().request_repaint();
+    }
+    shown
+}
+
+/// The Step bar over the canvas, while Step mode is open.
+fn step_bar(ui: &egui::Ui, doc: &mut Document, rect: Rect, state: &mut CanvasState) {
+    use crate::actions::{info, keys_text, Action};
+    if !state.step.is_open() || state.locked {
+        return;
+    }
+    let now = state.now.unwrap_or_else(Instant::now);
+    let ctx = ui.ctx().clone();
+    let keys = [
+        Action::ProbeBack,
+        Action::ProbePlay,
+        Action::ProbeForward,
+        Action::StepMode,
+    ]
+    .map(|a| keys_text(&ctx, info(a)));
+    if state.step.bar_ui(
+        &ctx,
+        rect,
+        doc,
+        [&keys[0], &keys[1], &keys[2], &keys[3]],
+        now,
+    ) {
+        state.step.close(doc);
     }
 }
 

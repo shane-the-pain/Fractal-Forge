@@ -48,9 +48,9 @@ Option A (step any iteration, rules edited outside the app, about 0.9× of M9b) 
 
 - **One step** = one more rewrite. The counter reads "Generation 4 of 9 · 1,365 lines".
 - **Last generation**: the highest order that stays within `MAX_SEGMENTS` (1,048,576 lines), at most 30. When the next one would pass the limit, ⏵ is disabled and its tooltip says why.
-- **Framing.** By default the frame is fitted to the last generation and stays put, so a plant grows in place from small to full size. A "Fit each generation" checkbox on the bar re-frames every step instead (better for curves like the Koch snowflake that stay the same size).
+- **Framing.** By default the frame is fitted to the generation the picture showed when Step mode opened and stays put, so a plant grows in place up to the size you were looking at; stepping past that generation widens the frame to fit. A "Fit each generation" checkbox on the bar re-frames every step instead (better for curves like the Koch snowflake that stay the same size). (Built in M11a: fitting the last generation left Sapling's early generations a few pixels tall; see DECISIONS.md.)
 - **Newest growth.** Each line carries an age: 0 if it was drawn from a symbol that was not a drawing command one generation ago (a bud), otherwise its parent's age + 1. Age 0 lines are drawn bright, older lines darker, in steps, like tree rings. A checkbox "Color by age" turns this off and uses the rule's own colors (`C`, `<`, `>`).
-- **Ghost.** The previous generation is drawn faintly under the current one (alpha about 25%), in the same frame. A checkbox turns it off. For rules that rewrite every line (Koch, the dragon), everything has age 0, and the ghost is what shows the change.
+- **Ghost.** The previous generation is drawn faintly under the current one (in a dark shade of the palette), in the same frame. A checkbox turns it off. For rules that rewrite every line (Koch, the dragon), everything has age 0, and the ghost is what shows the change.
 - **Turtle playback.** A second play button, "Trace", draws the current generation line by line in drawing order, at a speed in lines a second that scales so a trace takes about 5 s at most. The first k lines of the existing GPU line pass are drawn; nothing new is computed.
 
 ### IFS: copies view (default)
@@ -74,7 +74,7 @@ A toggle on the bar switches between Copies and Points.
 
 - **One step** = the iteration limit goes up by one, from 1. The view, coloring and precision mode stay as they are. The counter reads "Iteration 3 of 250"; the last step is the document's own Iterations.
 - Points still inside after k iterations get the inside color, so the Mandelbrot set is a disk at 1, an egg at 2, a pear at 3, closing in on the set.
-- Past 50, ⏵ moves by about 5% of the remaining count per press (shown in the counter) so the end is reachable; `.` with Shift moves by one.
+- Past 50, each ⏵ moves about 8% further (54, 59, 64, ...), shown in the counter, so the end is a few dozen presses away; to land on an exact count, type it in Iterations. (Built in M11a in place of "5% of the remaining count" and Shift+`.`; see DECISIONS.md.)
 - Each step is a normal render. At deep zooms a step can take as long as a render takes, and the bar shows the usual progress.
 
 ## The Rules panel
