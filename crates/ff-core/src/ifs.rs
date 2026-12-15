@@ -52,6 +52,20 @@ impl IfsMap {
         })
     }
 
+    /// The image of the direction `v` (the linear part only).
+    pub fn linear(&self, v: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|i| self.m[i][0] * v[0] + self.m[i][1] * v[1] + self.m[i][2] * v[2])
+    }
+
+    /// The image of a parallelogram, which is a parallelogram.
+    pub fn apply_box(&self, b: &Parallelogram) -> Parallelogram {
+        Parallelogram {
+            corner: self.apply(b.corner),
+            u: self.linear(b.u),
+            v: self.linear(b.v),
+        }
+    }
+
     /// The most the map stretches a distance: the largest singular value
     /// of its linear part. Below 1 the map is a contraction, which is what
     /// makes the picture a union of smaller copies of itself.
@@ -75,6 +89,68 @@ impl IfsMap {
             + b(0, 2) * (b(1, 0) * b(2, 1) - b(1, 1) * b(2, 0));
         let phi = (det / 2.0).clamp(-1.0, 1.0).acos() / 3.0;
         (q + 2.0 * p * phi.cos()).max(0.0).sqrt()
+    }
+}
+
+/// Most copies a generation of [`Ifs::copies`] may have in Step mode.
+pub const MAX_COPIES: usize = 1 << 18;
+
+/// Most generations of copies.
+pub const MAX_COPY_GENERATIONS: u32 = 30;
+
+/// A parallelogram: a corner and its two sides. The maps of an IFS turn
+/// one into another, which is how Step mode draws an IFS's copies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parallelogram {
+    /// One corner.
+    pub corner: [f64; 3],
+    /// The side from it along x, at first.
+    pub u: [f64; 3],
+    /// The side from it along y, at first.
+    pub v: [f64; 3],
+}
+
+impl Parallelogram {
+    /// The rectangle `bounds` (x min, x max, y min, y max), at z = 0.
+    pub fn from_bounds(b: [f64; 4]) -> Self {
+        Self {
+            corner: [b[0], b[2], 0.0],
+            u: [b[1] - b[0], 0.0, 0.0],
+            v: [0.0, b[3] - b[2], 0.0],
+        }
+    }
+
+    /// The corners in order around it, seen from the front.
+    pub fn corners(&self) -> [[f64; 2]; 4] {
+        let c = self.corner;
+        let (u, v) = (self.u, self.v);
+        [
+            [c[0], c[1]],
+            [c[0] + u[0], c[1] + u[1]],
+            [c[0] + u[0] + v[0], c[1] + u[1] + v[1]],
+            [c[0] + v[0], c[1] + v[1]],
+        ]
+    }
+
+    /// Its size seen from the front: the longer diagonal.
+    pub fn size(&self) -> f64 {
+        let (u, v) = (self.u, self.v);
+        let a = (u[0] + v[0]).hypot(u[1] + v[1]);
+        let b = (u[0] - v[0]).hypot(u[1] - v[1]);
+        a.max(b)
+    }
+
+    /// Whether `p` (seen from the front) lies inside, within `slack`.
+    pub fn contains(&self, p: [f64; 2], slack: f64) -> bool {
+        let (u, v) = (self.u, self.v);
+        let det = u[0] * v[1] - u[1] * v[0];
+        if det.abs() < 1e-300 {
+            return false;
+        }
+        let d = [p[0] - self.corner[0], p[1] - self.corner[1]];
+        let a = (d[0] * v[1] - d[1] * v[0]) / det;
+        let b = (u[0] * d[1] - u[1] * d[0]) / det;
+        (-slack..=1.0 + slack).contains(&a) && (-slack..=1.0 + slack).contains(&b)
     }
 }
 
@@ -179,6 +255,67 @@ impl Ifs {
             }
         }
         out
+    }
+
+    /// The chaos game from `start`, one move at a time: where each of `n`
+    /// moves lands and which map it used. With the same seed the moves are
+    /// those of [`Self::orbit`] (whose first 64 are its warm-up); a point
+    /// that runs off to infinity starts again at the origin.
+    pub fn walk(&self, start: [f64; 3], n: usize, seed: u32) -> Vec<([f64; 3], usize)> {
+        let cum = self.cumulative();
+        if cum.is_empty() {
+            return Vec::new();
+        }
+        let mut state = pcg_hash(seed ^ 0x9e37_79b9);
+        let mut v = start;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let r = (next_u32(&mut state) >> 8) as f32 / 16_777_216.0;
+            let k = cum.iter().position(|&c| r < c).unwrap_or(cum.len() - 1);
+            v = self.maps[k].apply(v);
+            if !v.iter().all(|c| c.is_finite()) {
+                v = [0.0; 3];
+            }
+            out.push((v, k));
+        }
+        out
+    }
+
+    /// Generation `k` of copies of `start`: every box of generation k - 1
+    /// replaced by its image under each map, with the map that made it
+    /// (the last one applied, which places the copy in the picture).
+    /// Generation 0 is `start` itself, with map 0.
+    pub fn copies(&self, start: &Parallelogram, k: u32) -> Vec<(Parallelogram, usize)> {
+        let mut boxes = vec![(*start, 0)];
+        for _ in 0..k {
+            let mut next = Vec::with_capacity(boxes.len() * self.maps.len());
+            for (i, map) in self.maps.iter().enumerate() {
+                next.extend(boxes.iter().map(|(b, _)| (map.apply_box(b), i)));
+            }
+            boxes = next;
+        }
+        boxes
+    }
+
+    /// The last generation of copies worth drawing: the largest with at
+    /// most `max_boxes` boxes, or the first whose boxes are all smaller
+    /// than `pixel` (going by the most any map stretches, so it may be a
+    /// generation later than needed), and at most
+    /// [`MAX_COPY_GENERATIONS`].
+    pub fn last_copies(&self, start: &Parallelogram, max_boxes: usize, pixel: f64) -> u32 {
+        let n = self.maps.len() as f64;
+        if n == 0.0 {
+            return 0;
+        }
+        let s = self.maps.iter().map(IfsMap::stretch).fold(0.0, f64::max);
+        let mut k = 0;
+        while k < MAX_COPY_GENERATIONS
+            && start.size() * s.powi(k as i32) >= pixel
+            && n.powi(k as i32 + 1) <= max_boxes as f64
+        {
+            k += 1;
+        }
+        k
     }
 
     /// `n` points of the attractor seen from the front (see [`Self::orbit`]).
@@ -319,6 +456,90 @@ mod tests {
             .sample(5000, 7)
             .iter()
             .all(|p| p[1] >= p[0] - 1e-9));
+    }
+
+    fn fern() -> Ifs {
+        let rows = [
+            [0.0, 0.0, 0.0, 0.16, 0.0, 0.0, 0.01],
+            [0.85, 0.04, -0.04, 0.85, 0.0, 1.6, 0.85],
+            [0.2, -0.26, 0.23, 0.22, 0.0, 1.6, 0.07],
+            [-0.15, 0.28, 0.26, 0.24, 0.0, 0.44, 0.07],
+        ];
+        Ifs {
+            name: "fern".into(),
+            three_d: false,
+            maps: rows.iter().map(|r| IfsMap::from_2d(*r)).collect(),
+        }
+    }
+
+    /// M11b: a walk from the origin makes the chaos game's own moves.
+    #[test]
+    fn the_walk_is_the_chaos_game() {
+        let f = fern();
+        let walk = f.walk([0.0; 3], 64 + 500, 3);
+        let orbit = f.orbit(500, 3);
+        let after: Vec<[f64; 3]> = walk[64..].iter().map(|(p, _)| *p).collect();
+        assert_eq!(after, orbit);
+        // Each move is its map applied to the point before.
+        let mut at = [5.0, -7.0, 0.0];
+        for (p, k) in f.walk(at, 30, 9) {
+            assert_eq!(p, f.maps[k].apply(at));
+            at = p;
+        }
+    }
+
+    /// M11b: "Copies generation k of the Sierpinski triangle has 3ᵏ
+    /// boxes, each inside the starting box".
+    #[test]
+    fn copies_multiply_and_stay_inside() {
+        let s = sierpinski();
+        let start = Parallelogram::from_bounds(s.bounds().expect("bounded"));
+        for k in 0..=6 {
+            let boxes = s.copies(&start, k);
+            assert_eq!(boxes.len(), 3usize.pow(k));
+            for (b, _) in &boxes {
+                assert!(b.corners().iter().all(|c| start.contains(*c, 0.02)));
+            }
+        }
+        // Each copy is colored by the map that put it in place.
+        let g1 = s.copies(&start, 1);
+        assert_eq!(g1.iter().map(|(_, m)| *m).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!((g1[1].0.size() - start.size() / 2.0).abs() < 1e-9);
+    }
+
+    /// M11b: "The box cap holds for 2, 3 and 4 maps".
+    #[test]
+    fn the_last_generation_keeps_to_the_box_cap() {
+        let slow = |n: usize| Ifs {
+            name: "slow".into(),
+            three_d: false,
+            maps: (0..n)
+                .map(|i| IfsMap::from_2d([0.9, 0.0, 0.0, 0.9, i as f64, 0.0, 1.0]))
+                .collect(),
+        };
+        let start = Parallelogram::from_bounds([0.0, 10.0, 0.0, 10.0]);
+        for (n, want) in [(2, 18), (3, 11), (4, 9)] {
+            let k = slow(n).last_copies(&start, MAX_COPIES, 1e-3);
+            assert_eq!(k, want, "{n} maps");
+            assert!(n.pow(k) <= MAX_COPIES && n.pow(k + 1) > MAX_COPIES);
+        }
+        // Copies below a pixel end it sooner.
+        let s = sierpinski();
+        let tri = Parallelogram::from_bounds([0.0, 2.0, 0.0, 2.0]);
+        let k = s.last_copies(&tri, MAX_COPIES, 2.0 / 64.0);
+        assert!(k < 11, "{k}");
+        let last = s.copies(&tri, k);
+        assert!(last.iter().all(|(b, _)| b.size() < 2.0 / 64.0));
+        assert!(s
+            .copies(&tri, k - 1)
+            .iter()
+            .any(|(b, _)| b.size() >= 2.0 / 64.0));
+        // One map never multiplies, so the generation limit holds.
+        let one = slow(1);
+        assert_eq!(
+            one.last_copies(&start, MAX_COPIES, 1e-9),
+            MAX_COPY_GENERATIONS
+        );
     }
 
     #[test]
