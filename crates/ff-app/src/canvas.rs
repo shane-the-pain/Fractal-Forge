@@ -1986,6 +1986,7 @@ pub fn canvas_ui(
     let modifiers = ui.input(|i| i.modifiers);
     let mut box_applied = false;
     let mut probe_click = None;
+    let mut step_click = None;
 
     // Right and middle drags always pan; a left drag does what the tool says
     // (the Probe tool's clicks pin the probe, and its drags pan).
@@ -2063,13 +2064,18 @@ pub fn canvas_ui(
         if pinch != 1.0 {
             frame.zoom_at(px, py, f64::from(pinch));
         }
-        if state.tool == Tool::Probe && response.clicked_by(PointerButton::Primary) {
+        if state.step.takes_clicks() && response.clicked_by(PointerButton::Primary) {
+            // Step mode's points view: a new start point for the chaos game.
+            step_click = Some((px, py));
+        } else if state.tool == Tool::Probe && response.clicked_by(PointerButton::Primary) {
             probe_click = Some((px, py));
         }
-        if state.tool == Tool::Click && response.clicked_by(PointerButton::Primary) {
+        // Step mode's clicks are its own: no zoom on a click or double click.
+        let own = state.step.takes_clicks();
+        if state.tool == Tool::Click && !own && response.clicked_by(PointerButton::Primary) {
             let out = modifiers.alt || modifiers.ctrl;
             frame.zoom_at(px, py, if out { 1.0 / STEP_ZOOM } else { STEP_ZOOM });
-        } else if response.double_clicked_by(PointerButton::Primary) {
+        } else if !own && response.double_clicked_by(PointerButton::Primary) {
             frame.zoom_at(px, py, STEP_ZOOM);
         } else if response.double_clicked_by(PointerButton::Secondary) {
             frame.zoom_at(px, py, 1.0 / STEP_ZOOM);
@@ -2216,6 +2222,7 @@ pub fn canvas_ui(
         }
     }
     let probe_at = probe_ui(ui, doc, &frame, rect, state, probe_click, from_px);
+    step_points(&painter, doc, &frame, state, step_click, &from_px);
     step_bar(ui, doc, rect, state);
 
     // A Library entry dragged onto the canvas.
@@ -2265,6 +2272,47 @@ fn step_prepare(
         ui.ctx().request_repaint();
     }
     shown
+}
+
+/// Step mode's points view on the canvas: a click drops a new start
+/// point, and the newest move is marked with an arrow from where it was
+/// (the points themselves are in the step's scene).
+fn step_points(
+    painter: &egui::Painter,
+    doc: &Document,
+    frame: &LocalFrame,
+    state: &mut CanvasState,
+    click: Option<(f64, f64)>,
+    from_px: &impl Fn(f64, f64) -> Pos2,
+) {
+    if let Some((x, y)) = click {
+        let at = doc.view.center + frame.point(x, y);
+        let now = state.now.unwrap_or_else(Instant::now);
+        state.step.set_start([at.re, at.im], now);
+    }
+    let Some(crate::step::Move { before, at, start }) = state.step.newest_move() else {
+        return;
+    };
+    let map = frame.map();
+    let screen = |p: [f64; 2]| {
+        crate::navigate::to_pixel(&map, Complex::new(p[0], p[1]) - doc.view.center)
+            .map(|(x, y)| from_px(x, y))
+    };
+    let white = Color32::from_white_alpha(220);
+    if let Some(s) = screen(start) {
+        painter.circle_stroke(s, 5.0, Stroke::new(1.5, white));
+    }
+    if let (Some(a), Some(b)) = (before.and_then(screen), screen(at)) {
+        let d = b - a;
+        if d.length() > 6.0 {
+            // Stop short of the point so it stays visible.
+            let tip = b - d.normalized() * 4.0;
+            painter.arrow(a, tip - a, Stroke::new(1.5, white));
+        }
+    }
+    if let Some(b) = screen(at) {
+        painter.circle_stroke(b, 3.0, Stroke::new(1.0, white));
+    }
 }
 
 /// The Step bar over the canvas, while Step mode is open.

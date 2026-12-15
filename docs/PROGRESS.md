@@ -26,6 +26,7 @@ Each milestone is one squash commit on `main`, so any of them can be checked out
 | M9b Learn: the point probe | `669073f` | [#20](https://github.com/shane-the-pain/Fractal-Forge/pull/20) |
 | M9c Learn: the Field guide | `1e3841b` | [#22](https://github.com/shane-the-pain/Fractal-Forge/pull/22) |
 | M10a The formula editor | `64126b0` | [#26](https://github.com/shane-the-pain/Fractal-Forge/pull/26) |
+| M11a Step mode: the Step bar, L-systems and formulas | `d340fe3` | [#28](https://github.com/shane-the-pain/Fractal-Forge/pull/28) |
 
 To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`, then `m7a` and so on) can be added by the owner; this repository's automation cannot push tags.
 
@@ -511,4 +512,26 @@ Scope (`docs/specs/step.md`, Option B, chosen by the owner): see what a simple r
   - Evidence: `ff-app` `step::tests::with_less_motion_play_jumps_whole_steps`, `the_last_generation_fits_the_line_limit` (with Calmer motion Step mode opens on the last step, not playing).
 - [x] Formula editor: the tab's × and the Close button close it like Cmd+Shift+U
   - Evidence: `ff-app` `app::step_tests::the_formula_editor_closes_from_its_toolbar_and_keys`.
+- [x] Privacy pass: the diff was read for secrets, personal data and private paths; `gitleaks` passes.
+
+## M11b Step mode: IFS copies and points
+
+Scope (`docs/specs/step.md`): Step mode for iterated function systems. **Copies** (the default) starts from the shape's outline box (the owner's choice) and replaces every box by one smaller copy per map at each step, each colored by its map, over the generation before; **Points** plays the chaos game a move at a time, with an arrow from where the point was, the map that was picked and how often it is picked, and that map's copy lit up. A click on the canvas drops a new start point; after 20 single moves the steps grow (10, 100, then 1,000 moves), and after 10,000 points the full picture takes over.
+
+| Scope item | Evidence |
+| --- | --- |
+| Copies | "Generation 3 of 9 · 64 copies", Ghost, Refit box (`ff-app` `step.rs`; `ff-core` `Ifs::copies`, `Ifs::last_copies`, `Parallelogram`). Screenshot `docs/screenshots/m11b-fern-copies.png` |
+| Points | "Point 11 · map 4 of 4, picked 7% of the time", then "4,680 points", then "10,000 points, then the full picture" (`ff-core` `Ifs::walk`). Screenshot `docs/screenshots/m11b-fern-points.png` (a start point clicked far up and left of the fern, 4,680 moves later) |
+| In the app | Linux, lavapipe, 1280×800: `G` on Barnsley's fern opens the copies; Points, a click outside the fern, and play to the full picture |
+
+- [x] Copies generation k of the Sierpinski triangle has 3ᵏ boxes, each inside the starting box (test), and generation 8 of the fern covers the same pixels as the chaos-game density within a small tolerance at 256×256 (test)
+  - Evidence: `ff-core` `ifs::tests::copies_multiply_and_stay_inside` (generations 0 to 6); `ff-app` `step::tests::fern_copies_cover_the_chaos_game` (1,000,000 chaos-game points reach 25,236 pixels, 25,221 of them inside a box of generation 8; the boxes cover 33,318 pixels, 1.32× the density), `ifs_copies_multiply_each_step`.
+- [x] The box cap holds for 2, 3 and 4 maps (test)
+  - Evidence: `ff-core` `ifs::tests::the_last_generation_keeps_to_the_box_cap` (generations 18, 11 and 9; copies below a pixel stop it sooner; one map stops at generation 30).
+- [x] Points view: steps 1 to 20 match `Ifs::orbit` with the same seed, back steps are exact, a start point clicked far outside lands within one pixel of the shape in under 30 steps for the fern (test)
+  - Evidence: `ff-core` `ifs::tests::the_walk_is_the_chaos_game` (the walk from the origin is `Ifs::orbit`'s moves); `ff-app` `step::tests::points_are_the_chaos_game_and_step_back_exactly` (moves 1 to 20 and back), `a_far_start_point_is_pulled_onto_the_fern` (a point two fern-widths away, within a pixel of an 800-pixel picture), `the_points_schedule_speeds_up_to_the_full_picture`.
+- [x] Hand-over to the GPU fill gives the same picture as opening the IFS normally (golden comparison)
+  - Evidence: `ff-cli` `tests/step.rs` `points_hand_over_to_the_full_picture` (at the last step Step mode has no drawing of its own, and the document renders as the fern opened afresh in the same view, SSIM above 0.99).
+- [x] Golden images: fern copies at generations 2, 4 and 8; Triangle copies at generation 5; fern points at 20 steps
+  - Evidence: `ff-cli` `tests/step.rs` `ifs_copies`, `fern_points_after_20_moves` against `tests/golden/step_fern_copies_g{2,4,8}_240x180.png`, `step_triangle_copies_g5_240x180.png`, `step_fern_points_20_240x180.png`.
 - [x] Privacy pass: the diff was read for secrets, personal data and private paths; `gitleaks` passes.
