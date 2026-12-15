@@ -25,6 +25,7 @@ Each milestone is one squash commit on `main`, so any of them can be checked out
 | M9a Learn: the Explain panel | `88cf384` | [#19](https://github.com/shane-the-pain/Fractal-Forge/pull/19) |
 | M9b Learn: the point probe | `669073f` | [#20](https://github.com/shane-the-pain/Fractal-Forge/pull/20) |
 | M9c Learn: the Field guide | `1e3841b` | [#22](https://github.com/shane-the-pain/Fractal-Forge/pull/22) |
+| M10a The formula editor | `64126b0` | [#26](https://github.com/shane-the-pain/Fractal-Forge/pull/26) |
 
 To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`, then `m7a` and so on) can be added by the owner; this repository's automation cannot push tags.
 
