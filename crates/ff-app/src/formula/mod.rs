@@ -8,7 +8,7 @@
 
 pub mod mine;
 pub mod model;
-mod syntax;
+pub(crate) mod syntax;
 #[cfg(test)]
 mod tests;
 
@@ -832,7 +832,7 @@ fn taken_names(dir: Option<&std::path::Path>) -> Vec<String> {
 }
 
 /// A wavy underline from `start` to x = `end_x`.
-fn squiggle(painter: &egui::Painter, start: egui::Pos2, end_x: f32, color: Color32) {
+pub(crate) fn squiggle(painter: &egui::Painter, start: egui::Pos2, end_x: f32, color: Color32) {
     let step = 3.0;
     let mut points = Vec::new();
     let mut x = start.x;

@@ -69,6 +69,8 @@ pub enum Action {
     ProbeClear,
     /// Step mode: the rule one iteration at a time.
     StepMode,
+    /// Open or close the Rules panel.
+    RulesPanel,
     /// Start or stop color cycling.
     CyclePlay,
     /// Full or half resolution.
@@ -247,6 +249,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(ProbePlay, "Probe: play or pause", "Play the probe's orbit (or Step mode) step by step, or pause it", View, false, key(NONE, Key::Enter), None),
     action!(ProbeJulia, "Probe: show its Julia set", "The Julia preview follows the probe's c and draws the same orbit in the Julia set", View, false, key(SHIFT, Key::J), None),
     action!(ProbeClear, "Probe: take it away", "Remove the probe and its orbit", View, false, key(NONE, Key::Escape), None),
+    action!(RulesPanel, "Rules panel", "Change an L-system's rules or an IFS's maps and watch the picture change; in Step mode, drag an IFS copy's handles on the canvas", View, false, key(CMD_SHIFT, Key::Y), None),
     action!(StepMode, "Step mode", "Watch the rule work one iteration at a time: an L-system grows a generation per step, a formula gets one more iteration per step; , and . step, Enter plays, Esc leaves", View, true, key(NONE, Key::G), None),
     action!(RenderQuality, "Render quality", "Full resolution, or half for speed", View, true, None, key(NONE, Key::V)),
     action!(Theme, "Light or dark theme", "Switch between the dark and light themes", View, false, key(CMD_SHIFT, Key::T), None),

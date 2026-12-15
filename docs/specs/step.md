@@ -1,6 +1,6 @@
 # Fractal Forge: Step mode and the rule playground
 
-Spec version 2026-12-15. Status: option B chosen by the owner (2026-12-15), not built. This is an addendum to `SPEC.md` and adds milestone M11. The same ground rules apply (CLAUDE.md): one pull request per milestone part, evidence in `docs/PROGRESS.md`, deviations in `docs/DECISIONS.md`.
+Spec version 2026-12-15. Status: option B chosen by the owner (2026-12-15); built as M11a, M11b and M11c (see `docs/PROGRESS.md`). This is an addendum to `SPEC.md` and adds milestone M11. The same ground rules apply (CLAUDE.md): one pull request per milestone part, evidence in `docs/PROGRESS.md`, deviations in `docs/DECISIONS.md`.
 
 ## Why
 
@@ -89,13 +89,13 @@ A dock tab "Rules" (View > Rules, Cmd+Shift+Y), opened beside the canvas when St
 
 ### L-system editing
 
-- Fields: name, Angle (number field), Axiom (one line) and the rules (one per line, `X=...`), in `egui_code_editor` with a small syntax table for the turtle commands (`F G D M + - | \ / ! @ [ ] C < >`) and hover help for each.
+- The whole `.l` entry (name, `Angle`, `Axiom` and the rules, one per line, `X=...`) in one `egui_code_editor` (built in M11c as one text rather than separate fields; see DECISIONS.md), with a small syntax table for the turtle commands (`F G D M + - | \ / ! @ [ ] C < >`) and hover help for each.
 - Every change re-parses and redraws the generation on screen about 300 ms after the last keystroke, keeping the frame (unless "Fit each generation" is on). A parse problem underlines the place in red and keeps the last good drawing, as the formula editor does.
 
 ### IFS editing
 
 - **Map table**: one row per map with `a b c d e f` and the weight, plus add, delete and duplicate. A map whose largest stretch (`IfsMap::stretch`) is 1 or more is marked: "Map 2 does not shrink: the picture will spread out instead of settling".
-- **Handles on the canvas** (copies view, generation 1 shown while dragging): each map's copy of the starting box gets handles.
+- **Handles on the canvas** (copies view, generation 1 shown while dragging): each map's copy of the starting box gets handles (built in M11c on the selected map's copy; a click selects).
   - Drag inside the box: move it (changes `e`, `f`).
   - Drag a corner: turn and resize it around its centre, keeping its shape.
   - Drag an edge's middle: stretch or squash it along that edge.

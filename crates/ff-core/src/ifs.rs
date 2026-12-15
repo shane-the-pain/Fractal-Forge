@@ -66,6 +66,99 @@ impl IfsMap {
         }
     }
 
+    /// Moved by `d` (seen from the front): only `e` and `f` change.
+    pub fn moved(&self, d: [f64; 2]) -> Self {
+        let mut m = *self;
+        m.t[0] += d[0];
+        m.t[1] += d[1];
+        m
+    }
+
+    /// The copy of `start` turned and resized about its centre, keeping
+    /// its shape, so that the point at `from` goes to `to` (a corner
+    /// handle). The linear part is multiplied on the left by a rotation
+    /// and a uniform scale; seen from the front, so z is left alone.
+    pub fn turned(&self, start: &Parallelogram, from: [f64; 2], to: [f64; 2]) -> Self {
+        let c = self.apply(start.centre());
+        let (a, b) = (
+            [from[0] - c[0], from[1] - c[1]],
+            [to[0] - c[0], to[1] - c[1]],
+        );
+        let n = a[0] * a[0] + a[1] * a[1];
+        if n < 1e-300 || !(b[0].is_finite() && b[1].is_finite()) {
+            return *self;
+        }
+        // The complex number b / a: a rotation and a scale.
+        let r = [
+            (b[0] * a[0] + b[1] * a[1]) / n,
+            (b[1] * a[0] - b[0] * a[1]) / n,
+        ];
+        let turn = |v: [f64; 2]| [r[0] * v[0] - r[1] * v[1], r[1] * v[0] + r[0] * v[1]];
+        let mut m = *self;
+        for col in 0..2 {
+            let v = turn([self.m[0][col], self.m[1][col]]);
+            m.m[0][col] = v[0];
+            m.m[1][col] = v[1];
+        }
+        let t = turn([self.t[0] - c[0], self.t[1] - c[1]]);
+        m.t[0] = c[0] + t[0];
+        m.t[1] = c[1] + t[1];
+        m
+    }
+
+    /// The copy of `start` stretched or squashed across `side` so that
+    /// side's middle goes as far as `to` (an edge handle); the opposite
+    /// side stays put. Only the column of the linear part for that
+    /// direction changes, with `e` and `f`.
+    pub fn stretched(&self, start: &Parallelogram, side: Side, to: [f64; 2]) -> Self {
+        let (axis, moving, fixed) = match side {
+            Side::Left => (0, 0.0, 1.0),
+            Side::Right => (0, 1.0, 0.0),
+            Side::Bottom => (1, 0.0, 1.0),
+            Side::Top => (1, 1.0, 0.0),
+        };
+        // Start-box coordinates: corner + x u + y v, with u along x and v
+        // along y as `Parallelogram::from_bounds` makes them.
+        let size = [start.u[0], start.v[1]];
+        let at = |k: f64| {
+            let mut p = start.centre();
+            p[axis] = start.corner[axis] + k * size[axis];
+            p
+        };
+        let (p0, p1) = (self.apply(at(fixed)), self.apply(at(moving)));
+        let d = [p1[0] - p0[0], p1[1] - p0[1]];
+        let dd = d[0] * d[0] + d[1] * d[1];
+        if dd < 1e-300 || !(to[0].is_finite() && to[1].is_finite()) {
+            return *self;
+        }
+        let mut s = ((to[0] - p0[0]) * d[0] + (to[1] - p0[1]) * d[1]) / dd;
+        if s.abs() < 1e-3 {
+            s = 1e-3_f64.copysign(s);
+        }
+        // x -> a + s (x - a) along the axis, with a the fixed side.
+        let a = start.corner[axis] + fixed * size[axis];
+        let mut m = *self;
+        for row in 0..3 {
+            m.m[row][axis] *= s;
+            m.t[row] += self.m[row][axis] * a * (1.0 - s);
+        }
+        m
+    }
+
+    /// The copy of `start` mirrored about its centre, left to right
+    /// (`across_x`) or top to bottom.
+    pub fn flipped(&self, start: &Parallelogram, across_x: bool) -> Self {
+        let axis = if across_x { 0 } else { 1 };
+        let c0 = start.centre();
+        let mut m = *self;
+        for row in 0..3 {
+            m.m[row][axis] = -self.m[row][axis];
+            // Keep the centre where it was.
+            m.t[row] += 2.0 * self.m[row][axis] * c0[axis];
+        }
+        m
+    }
+
     /// The most the map stretches a distance: the largest singular value
     /// of its linear part. Below 1 the map is a contraction, which is what
     /// makes the picture a union of smaller copies of itself.
@@ -110,7 +203,37 @@ pub struct Parallelogram {
     pub v: [f64; 3],
 }
 
+/// A side of a parallelogram, as it was in the starting box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// x min.
+    Left,
+    /// x max.
+    Right,
+    /// y min.
+    Bottom,
+    /// y max.
+    Top,
+}
+
 impl Parallelogram {
+    /// Its centre.
+    pub fn centre(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.corner[i] + (self.u[i] + self.v[i]) / 2.0)
+    }
+
+    /// The middle of `side`, seen from the front.
+    pub fn side_middle(&self, side: Side) -> [f64; 2] {
+        let c = self.centre();
+        let h = |v: [f64; 3], k: f64| [c[0] + k * v[0] / 2.0, c[1] + k * v[1] / 2.0];
+        match side {
+            Side::Left => h(self.u, -1.0),
+            Side::Right => h(self.u, 1.0),
+            Side::Bottom => h(self.v, -1.0),
+            Side::Top => h(self.v, 1.0),
+        }
+    }
+
     /// The rectangle `bounds` (x min, x max, y min, y max), at z = 0.
     pub fn from_bounds(b: [f64; 4]) -> Self {
         Self {
@@ -540,6 +663,86 @@ mod tests {
             one.last_copies(&start, MAX_COPIES, 1e-9),
             MAX_COPY_GENERATIONS
         );
+    }
+
+    fn close_maps(a: &IfsMap, b: &IfsMap) -> bool {
+        (0..3).all(|i| {
+            (a.t[i] - b.t[i]).abs() < 1e-9 && (0..3).all(|j| (a.m[i][j] - b.m[i][j]).abs() < 1e-9)
+        })
+    }
+
+    /// M11c: "Each handle changes only the numbers it should (move: e, f;
+    /// corner: the 2×2 part as a rotation and uniform scale; edge: one
+    /// direction), tested on the triangle's maps".
+    #[test]
+    fn handles_change_only_their_numbers() {
+        let s = sierpinski();
+        let start = Parallelogram::from_bounds([0.0, 2.0, 0.0, 2.0]);
+        for map in &s.maps {
+            let copy = map.apply_box(&start);
+            // Move: e and f only.
+            let m = map.moved([0.3, -0.2]);
+            assert_eq!(m.m, map.m);
+            assert!((m.t[0] - map.t[0] - 0.3).abs() < 1e-12);
+            assert!((m.t[1] - map.t[1] + 0.2).abs() < 1e-12);
+            // Corner: turn the top right corner a quarter turn about the
+            // centre and double its distance.
+            let c = copy.centre();
+            let corner = copy.corners()[2];
+            let off = [corner[0] - c[0], corner[1] - c[1]];
+            let to = [c[0] - 2.0 * off[1], c[1] + 2.0 * off[0]];
+            let m = map.turned(&start, corner, to);
+            // The 2×2 part is [[0, -2], [2, 0]] times the old one.
+            let want = |r: usize, col: usize| match r {
+                0 => -2.0 * map.m[1][col],
+                _ => 2.0 * map.m[0][col],
+            };
+            for r in 0..2 {
+                for col in 0..2 {
+                    assert!((m.m[r][col] - want(r, col)).abs() < 1e-12);
+                }
+            }
+            let moved = m.apply_box(&start);
+            let got = moved.corners()[2];
+            assert!((got[0] - to[0]).abs() < 1e-9 && (got[1] - to[1]).abs() < 1e-9);
+            let mc = moved.centre();
+            assert!(
+                (mc[0] - c[0]).abs() < 1e-9 && (mc[1] - c[1]).abs() < 1e-9,
+                "turns about its centre"
+            );
+            // Edge: drag the top side's middle up by half the copy's
+            // height; the y column grows, the x column stays, the bottom
+            // stays put.
+            let top = copy.side_middle(Side::Top);
+            let m = map.stretched(&start, Side::Top, [top[0], top[1] + copy.v[1] / 2.0]);
+            for r in 0..3 {
+                assert_eq!(m.m[r][0], map.m[r][0]);
+                assert!((m.m[r][1] - 1.5 * map.m[r][1]).abs() < 1e-12);
+            }
+            let after = m.apply_box(&start);
+            let (b0, b1) = (
+                copy.side_middle(Side::Bottom),
+                after.side_middle(Side::Bottom),
+            );
+            assert!((b0[0] - b1[0]).abs() < 1e-9 && (b0[1] - b1[1]).abs() < 1e-9);
+            // And the left side squashed: only the x column changes.
+            let left = copy.side_middle(Side::Left);
+            let m = map.stretched(&start, Side::Left, [left[0] + copy.u[0] / 2.0, left[1]]);
+            for r in 0..3 {
+                assert_eq!(m.m[r][1], map.m[r][1]);
+            }
+            assert!((m.m[0][0] - 0.5 * map.m[0][0]).abs() < 1e-12);
+            // Flips mirror the copy in place; twice is no flip.
+            let f = map.flipped(&start, true);
+            assert!((f.m[0][0] + map.m[0][0]).abs() < 1e-12);
+            let fc = f.apply_box(&start).centre();
+            assert!((fc[0] - c[0]).abs() < 1e-9 && (fc[1] - c[1]).abs() < 1e-9);
+            assert!(close_maps(&f.flipped(&start, true), map));
+            assert!(close_maps(
+                &map.flipped(&start, false).flipped(&start, false),
+                map
+            ));
+        }
     }
 
     #[test]

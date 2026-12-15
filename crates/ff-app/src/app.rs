@@ -73,6 +73,8 @@ pub enum Tab {
     Explain,
     /// The formula editor.
     Formula,
+    /// The Rules panel: change an L-system or IFS.
+    Rules,
 }
 
 impl Tab {
@@ -83,6 +85,7 @@ impl Tab {
             Self::Inspector => "Inspector",
             Self::Explain => "Explain",
             Self::Formula => "Formula",
+            Self::Rules => "Rules",
         }
     }
 }
@@ -179,6 +182,23 @@ fn add_formula(dock: &mut DockState<Tab>) {
     }
 }
 
+/// Share of the canvas's row the canvas keeps beside the Rules panel.
+const RULES_SPLIT: f32 = 0.62;
+
+/// Puts the Rules panel beside the canvas, where the picture it changes
+/// stays in view.
+fn add_rules(dock: &mut DockState<Tab>) {
+    match dock.find_tab(&Tab::Canvas) {
+        Some(path) => {
+            dock[path.surface].split_right(path.node, RULES_SPLIT, vec![Tab::Rules]);
+        }
+        None => {
+            dock.main_surface_mut()
+                .split_right(NodeIndex::root(), RULES_SPLIT, vec![Tab::Rules]);
+        }
+    }
+}
+
 /// Thumbnail tag for a bookmark being made.
 const BOOKMARK_THUMB: u64 = u64::MAX;
 
@@ -256,6 +276,10 @@ pub struct ForgeApp {
     learn: Learn,
     /// The formula editor's file and state (kept while its tab is hidden).
     formula: FormulaEditor,
+    /// The Rules panel.
+    rules: crate::rules::RulesPanel,
+    /// The canvas showed the Rules panel's rule at the start of the frame.
+    rules_shown: bool,
     stats: FrameStats,
     /// The demo playing, if any, and where it came from.
     player: Option<Player>,
@@ -318,6 +342,8 @@ mod harness;
 mod probe_tests;
 #[cfg(test)]
 mod record_tests;
+#[cfg(test)]
+mod rules_tests;
 #[cfg(test)]
 mod showcase_tests;
 #[cfg(test)]
@@ -397,9 +423,11 @@ impl ForgeApp {
         }
         let mut library = Library {
             mine_dir: formula::mine::dir(),
+            rules_dir: crate::rules::mine::dir(),
             ..Library::default()
         };
         library.reload_mine();
+        library.reload_rules();
         for folder in &settings.library_folders {
             library.add_folder(folder.clone());
         }
@@ -474,6 +502,8 @@ impl ForgeApp {
             focus_search: false,
             learn: Learn::default(),
             formula: FormulaEditor::default(),
+            rules: crate::rules::RulesPanel::default(),
+            rules_shown: false,
             stats: FrameStats::default(),
             player: None,
             player_source: None,
@@ -929,6 +959,20 @@ impl ForgeApp {
                     .copy_formula(&name, &definition, false, dir.as_deref());
                 self.show_formula_editor();
             }
+            LibraryAction::EditRule(path, name) => match self.rules.open_file(&path, &name) {
+                Ok(d) => {
+                    if let Some(d) = d {
+                        self.show_rule(d, false);
+                    }
+                    self.show_rules_panel();
+                }
+                Err(e) => self.library.message = Some(Message::Error(e)),
+            },
+            LibraryAction::CopyRule(r) => {
+                self.library.apply(r.pick(), &mut self.doc);
+                self.copy_rule();
+            }
+            LibraryAction::NewRule(kind) => self.new_rule(kind),
             LibraryAction::CopyIndexed(path, name) => {
                 let copied = ff_formats::disk::read_text(&path)
                     .map_err(|e| format!("{}: {e}", path.display()))
@@ -948,6 +992,177 @@ impl ForgeApp {
                     Err(e) => self.library.message = Some(Message::Error(e)),
                 }
             }
+        }
+    }
+
+    /// Opens the Rules panel's tab, if it is not open.
+    fn show_rules_panel(&mut self) {
+        match self.dock.find_tab(&Tab::Rules) {
+            None => add_rules(&mut self.dock),
+            Some(path) => {
+                let _ = self.dock.set_active_tab(path);
+            }
+        }
+    }
+
+    /// Opens or closes the Rules panel's tab. Its rule stays open.
+    fn toggle_rules_panel(&mut self) {
+        if self.dock.find_tab(&Tab::Rules).is_some() {
+            self.hide_rules_panel();
+        } else {
+            add_rules(&mut self.dock);
+        }
+    }
+
+    fn hide_rules_panel(&mut self) {
+        if let Some(path) = self.dock.find_tab(&Tab::Rules) {
+            self.dock.remove_tab(path);
+        }
+        self.rules.focused = false;
+    }
+
+    /// Shows the Rules panel's rule on the canvas: in place of the same
+    /// picture (keeping the view and Step mode's step), or as a new one.
+    fn show_rule(&mut self, drawn: ff_core::drawn::Drawn, settled: bool) {
+        let same_kind = matches!(
+            (self.doc.drawn(), &drawn),
+            (
+                Some(ff_core::drawn::Drawn::LSystem { .. }),
+                ff_core::drawn::Drawn::LSystem { .. }
+            ) | (
+                Some(ff_core::drawn::Drawn::Ifs { .. }),
+                ff_core::drawn::Drawn::Ifs { .. }
+            )
+        );
+        let same_name = |a: &ff_core::drawn::Drawn, b: &ff_core::drawn::Drawn| {
+            use ff_core::drawn::Drawn;
+            match (a, b) {
+                (Drawn::LSystem { system: x, .. }, Drawn::LSystem { system: y, .. }) => {
+                    x.name.eq_ignore_ascii_case(&y.name)
+                }
+                (Drawn::Ifs { system: x, .. }, Drawn::Ifs { system: y, .. }) => {
+                    x.name.eq_ignore_ascii_case(&y.name)
+                }
+                _ => false,
+            }
+        };
+        let follows = same_kind
+            && (self.rules_shown || self.doc.drawn().is_some_and(|d| same_name(d, &drawn)));
+        if follows {
+            self.doc.edit_drawn(drawn);
+            self.view.step.adopt(&mut self.doc, !settled);
+        } else {
+            self.doc.set_drawn(drawn);
+        }
+        self.rules_shown = true;
+    }
+
+    /// Edit a copy of the L-system or IFS on the canvas.
+    fn copy_rule(&mut self) {
+        let Some(drawn) = self.doc.drawn().cloned() else {
+            return;
+        };
+        let dir = self.library.rules_dir.clone();
+        if let Some(d) = self.rules.copy_of(&drawn, dir.as_deref()) {
+            // The same picture under the copy's name.
+            self.doc.edit_drawn(d);
+            self.view.step.adopt(&mut self.doc, false);
+            self.rules_shown = true;
+        }
+        self.show_rules_panel();
+    }
+
+    /// A new rule in the Rules panel, shown on the canvas.
+    fn new_rule(&mut self, kind: crate::rules::Kind) {
+        let dir = self.library.rules_dir.clone();
+        if let Some(d) = self.rules.new_rule(kind, dir.as_deref()) {
+            self.doc.set_drawn(d);
+            self.rules_shown = true;
+        }
+        self.show_rules_panel();
+    }
+
+    /// Does what the Rules panel asks.
+    fn rules_out(&mut self, out: crate::rules::RulesOut) {
+        if let Some((d, settled)) = out.apply {
+            self.show_rule(d, settled);
+        }
+        if out.saved {
+            self.library.reload_rules();
+        }
+        if out.copy {
+            self.copy_rule();
+        }
+        if let Some(kind) = out.new {
+            self.new_rule(kind);
+        }
+        if out.close {
+            self.hide_rules_panel();
+        }
+    }
+
+    /// Asks about an unsaved rule before quitting.
+    fn rules_confirm(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.rules.dirty()
+            && !self.formula.quitting
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.rules.quitting = true;
+            self.show_rules_panel();
+        }
+        if !self.rules.quitting {
+            return;
+        }
+        let name = self
+            .rules
+            .buffer
+            .as_ref()
+            .map_or_else(String::new, |b| b.rule.name());
+        let mut answer = None;
+        egui::Window::new("Save your rule?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{name} has changes that are not saved in My rules."
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        answer = Some(0);
+                    }
+                    if ui.button("Don't save").clicked() {
+                        answer = Some(1);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(2);
+                    }
+                });
+            });
+        match answer {
+            Some(0) => {
+                let dir = self.library.rules_dir.clone();
+                match self.rules.save(dir.as_deref()) {
+                    Ok(_) => {
+                        self.rules.quitting = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        self.rules.status = Some((e, false));
+                        self.rules.quitting = false;
+                    }
+                }
+            }
+            Some(1) => {
+                self.rules.quitting = false;
+                if let Some(b) = self.rules.buffer.as_mut() {
+                    b.saved = b.rule.text();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(_) => self.rules.quitting = false,
+            None => {}
         }
     }
 
@@ -1191,6 +1406,7 @@ impl ForgeApp {
             }
             Action::Explain => self.toggle_explain(),
             Action::FormulaEditor => self.toggle_formula_editor(),
+            Action::RulesPanel => self.toggle_rules_panel(),
             Action::NewFormula => {
                 if self.formula.buffer.is_some() {
                     let dir = self.library.mine_dir.clone();
@@ -1433,6 +1649,10 @@ impl ForgeApp {
             let now = self.now();
             let calm = self.settings.calmer(self.reduce_motion);
             self.view.step.open(&mut self.doc, calm, now);
+            // The rules beside the steps they make.
+            if self.view.step.is_lsystem() || self.view.step.is_ifs() {
+                self.show_rules_panel();
+            }
         }
     }
 
@@ -1484,6 +1704,7 @@ impl ForgeApp {
             Action::Crosshair => self.view.crosshair,
             Action::Explain => self.explain_open(),
             Action::FormulaEditor => self.dock.find_tab(&Tab::Formula).is_some(),
+            Action::RulesPanel => self.dock.find_tab(&Tab::Rules).is_some(),
             Action::PartLabels => self.view.part_labels,
             Action::ToolProbe => self.view.tool == Tool::Probe,
             Action::ProbePlay => self.view.probe.stepper.playing,
@@ -2523,6 +2744,15 @@ impl ForgeApp {
         let mut history_pick = None;
         let mut learn_out = PanelOut::default();
         let mut formula_out = EditorOut::default();
+        let mut rules_out = crate::rules::RulesOut::default();
+        // The canvas's handles edit the panel's IFS while it is on the
+        // canvas.
+        self.rules.follow(self.doc.drawn());
+        self.rules_shown = self.rules.on_canvas(self.doc.drawn());
+        self.view.rule_handles = (self.rules.ifs().is_some()
+            && self.rules.on_canvas(self.doc.drawn())
+            && self.dock.find_tab(&Tab::Rules).is_some())
+        .then_some(self.rules.selected);
         if stage {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let live = match (self.live.as_mut(), &self.renderer, self.player.as_mut()) {
@@ -2554,6 +2784,7 @@ impl ForgeApp {
             let values = self.live_values();
             let calm = self.settings.calmer(self.reduce_motion);
             let mine_dir = self.library.mine_dir.clone();
+            let rules_dir = self.library.rules_dir.clone();
             let mut viewer = Viewer {
                 doc: &mut self.doc,
                 library: &mut self.library,
@@ -2579,6 +2810,9 @@ impl ForgeApp {
                 formula: &mut self.formula,
                 formula_out: &mut formula_out,
                 mine_dir: mine_dir.as_deref(),
+                rules: &mut self.rules,
+                rules_out: &mut rules_out,
+                rules_dir: rules_dir.as_deref(),
             };
             let style = DockStyle::from_egui(ui.style().as_ref());
             egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -2601,6 +2835,17 @@ impl ForgeApp {
             self.learn_action(learn_out);
             self.formula_out(formula_out);
             self.formula_confirm(&ctx);
+            self.rules_out(rules_out);
+            if let Some(i) = self.canvas.select_map.take() {
+                self.rules.selected = i;
+            }
+            if let Some((i, map, done)) = self.canvas.handle_edit.take() {
+                let now = self.now();
+                if let Some((d, settled)) = self.rules.set_map(i, map, done, now) {
+                    self.show_rule(d, settled);
+                }
+            }
+            self.rules_confirm(&ctx);
             if let Some(pick) = self.canvas.dropped.take() {
                 self.library.apply(pick, &mut self.doc);
             }
@@ -2799,6 +3044,9 @@ struct Viewer<'a> {
     formula: &'a mut FormulaEditor,
     formula_out: &'a mut EditorOut,
     mine_dir: Option<&'a std::path::Path>,
+    rules: &'a mut crate::rules::RulesPanel,
+    rules_out: &'a mut crate::rules::RulesOut,
+    rules_dir: Option<&'a std::path::Path>,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -2811,6 +3059,7 @@ impl TabViewer for Viewer<'_> {
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
         match tab {
             Tab::Formula => self.formula.title().into(),
+            Tab::Rules => self.rules.title().into(),
             _ => tab.title().into(),
         }
     }
@@ -2942,6 +3191,21 @@ impl TabViewer for Viewer<'_> {
                     self.formula_out.preview = out.preview;
                 }
             }
+            Tab::Rules => {
+                let out = self
+                    .rules
+                    .ui(ui, self.doc.drawn(), self.rules_dir, self.now);
+                let r = &mut *self.rules_out;
+                if out.apply.is_some() {
+                    r.apply = out.apply;
+                }
+                r.saved |= out.saved;
+                r.close |= out.close;
+                r.copy |= out.copy;
+                if out.new.is_some() {
+                    r.new = out.new;
+                }
+            }
             Tab::Explain => {
                 let about = self.learn_out.guide;
                 *self.learn_out = learn::panel_ui(
@@ -2963,15 +3227,17 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
-    /// Only the formula editor has a ×: closing it is the same as
-    /// Cmd+Shift+U, and its file stays open.
+    /// Only the formula editor and the Rules panel have a ×: closing one
+    /// is the same as its shortcut, and its file stays open.
     fn is_closeable(&self, tab: &Tab) -> bool {
-        *tab == Tab::Formula
+        matches!(tab, Tab::Formula | Tab::Rules)
     }
 
     fn on_close(&mut self, tab: &mut Tab) -> egui_dock::tab_viewer::OnCloseResponse {
-        if *tab == Tab::Formula {
-            self.formula.focused = false;
+        match tab {
+            Tab::Formula => self.formula.focused = false,
+            Tab::Rules => self.rules.focused = false,
+            _ => {}
         }
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
@@ -2984,6 +3250,7 @@ impl TabViewer for Viewer<'_> {
         match tab {
             // The Library and the Explain panel scroll their own panes.
             Tab::Canvas | Tab::Library | Tab::Explain | Tab::Formula => [false, false],
+            Tab::Rules => [false, true],
             Tab::Inspector => [false, true],
         }
     }
