@@ -149,6 +149,65 @@ pub fn visible_slowdown(first: &[FirstImage]) -> Option<f64> {
     (!ratios.is_empty()).then(|| percentile(&ratios, 0.5))
 }
 
+/// The time limits `bench-pan` holds a run to; `None` holds it to nothing.
+#[derive(Debug, Default)]
+pub struct TimeLimits {
+    /// The median frame, in milliseconds.
+    pub median_ms: Option<f64>,
+    /// The 95th-percentile frame, in milliseconds.
+    pub p95_ms: Option<f64>,
+    /// How long part of the image may be missing, in milliseconds.
+    pub gap_ms: Option<f64>,
+    /// How soon after the zoom its preview must show, in milliseconds.
+    pub preview_ms: Option<f64>,
+    /// How much longer, in percent, the visible image may take with the margin.
+    pub visible_slowdown: Option<f64>,
+}
+
+/// The time limits `report` misses, a sentence each; the drags' limits
+/// apply to the medians over the drags.
+pub fn missed_limits(report: &Report, limits: &TimeLimits) -> Vec<String> {
+    let of_drags = if report.drags.len() > 1 {
+        format!(" (the median of {} drags)", report.drags.len())
+    } else {
+        String::new()
+    };
+    let mut missed = Vec::new();
+    let median = report.median(|d| percentile(&d.frame_ms, 0.5));
+    if let Some(limit) = limits.median_ms.filter(|l| median > *l) {
+        missed.push(format!(
+            "median frame {median:.2} ms{of_drags} exceeds the {limit} ms limit"
+        ));
+    }
+    let p95_ms = report.median(p95);
+    if let Some(limit) = limits.p95_ms.filter(|l| p95_ms > *l) {
+        missed.push(format!(
+            "95th-percentile frame {p95_ms:.2} ms{of_drags} exceeds the {limit} ms limit"
+        ));
+    }
+    let gap = report.median(|d| d.longest_behind_ms);
+    if let Some(limit) = limits.gap_ms.filter(|l| gap > *l) {
+        missed.push(format!(
+            "the canvas lacked part of the image for {gap:.0} ms{of_drags}, over the {limit} ms limit"
+        ));
+    }
+    let preview = report.median(|d| d.preview_ms.unwrap_or(f64::INFINITY));
+    if let Some(limit) = limits.preview_ms.filter(|l| preview > *l) {
+        missed.push(format!(
+            "the preview showed {preview:.0} ms after the zoom{of_drags}, over the {limit} ms limit"
+        ));
+    }
+    let slowdown = visible_slowdown(&report.first);
+    if let (Some(limit), Some(s)) = (limits.visible_slowdown, slowdown) {
+        if s > limit {
+            missed.push(format!(
+                "the visible image took {s:.1}% longer with the margin, over the {limit}% limit"
+            ));
+        }
+    }
+    missed
+}
+
 /// The value below which `p` of `v` lie.
 pub fn percentile(v: &[f64], p: f64) -> f64 {
     let mut s = v.to_vec();
@@ -375,5 +434,52 @@ mod tests {
         let two = report(vec![drag(7.0, 0.0), drag(34.0, 300.0)]);
         assert_eq!(two.median(p95), 34.0);
         assert_eq!(report(vec![drag(9.0, 4.0)]).median(p95), 9.0);
+    }
+
+    #[test]
+    fn missed_limits_are_named_one_by_one_on_the_medians() {
+        let drag = |frame: f64, gap: f64, preview: f64| PanBench {
+            frame_ms: vec![frame; 20],
+            longest_behind_ms: gap,
+            preview_ms: Some(preview),
+            ..PanBench::default()
+        };
+        let report = Report {
+            drags: vec![
+                drag(5.0, 300.0, 90.0),
+                drag(40.0, 900.0, 200.0),
+                drag(6.0, 280.0, 95.0),
+            ],
+            first: Vec::new(),
+            title: String::new(),
+            adapter: String::new(),
+        };
+        // The medians: a 6 ms frame and p95, a 300 ms gap, a 95 ms preview.
+        let held = TimeLimits {
+            median_ms: Some(16.7),
+            p95_ms: Some(33.4),
+            gap_ms: Some(300.0),
+            preview_ms: Some(100.0),
+            visible_slowdown: Some(5.0),
+        };
+        assert_eq!(missed_limits(&report, &held), Vec::<String>::new());
+        assert_eq!(
+            missed_limits(&report, &TimeLimits::default()),
+            Vec::<String>::new()
+        );
+        let tight = TimeLimits {
+            median_ms: Some(5.5),
+            gap_ms: Some(250.0),
+            preview_ms: Some(90.0),
+            ..TimeLimits::default()
+        };
+        assert_eq!(
+            missed_limits(&report, &tight),
+            [
+                "median frame 6.00 ms (the median of 3 drags) exceeds the 5.5 ms limit",
+                "the canvas lacked part of the image for 300 ms (the median of 3 drags), over the 250 ms limit",
+                "the preview showed 95 ms after the zoom (the median of 3 drags), over the 90 ms limit",
+            ]
+        );
     }
 }
