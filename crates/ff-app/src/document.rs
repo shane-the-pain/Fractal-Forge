@@ -487,6 +487,37 @@ impl Document {
         .view();
     }
 
+    /// Shows a formula from the formula editor. With `keep_view`, the
+    /// view, parameters and functions stay as they are, so an edit (or a
+    /// copy of what is on the canvas) redraws in place; a built-in type's
+    /// rules (its bailout and Mandelbrot form) carry over as plain
+    /// parameters. Otherwise it opens at Fractint's formula view.
+    pub fn preview_formula(
+        &mut self,
+        program: Arc<Program>,
+        file: String,
+        definition: &str,
+        keep_view: bool,
+    ) {
+        if !keep_view || self.drawn().is_some() {
+            self.set_formula(program, file, definition);
+            return;
+        }
+        if let Source::Builtin(t) = self.source {
+            let mut p = t.effective_params(&self.params);
+            // The cardioid shortcut is the type's alone; the smoothing degree
+            // stays, so the copy looks the same until its power is changed.
+            p.interior_shortcut = false;
+            self.params = p;
+        }
+        self.origin = None;
+        self.source = Source::Formula {
+            program,
+            file,
+            definition: definition.into(),
+        };
+    }
+
     /// Switches to an L-system, IFS or attractor with its default
     /// parameters, framed to fit. Lines and per-map colors use Fractint's
     /// palette; densities keep a gradient.

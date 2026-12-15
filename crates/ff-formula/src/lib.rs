@@ -16,14 +16,17 @@
 //!   reader).
 
 pub mod builtins;
+pub mod classic;
 pub mod cmath;
 pub mod fmath;
 pub mod interp;
 mod lexer;
 mod parse;
 pub mod source;
+pub mod templates;
 #[doc(hidden)]
 pub mod testgen;
+pub mod vocab;
 
 use std::fmt;
 
@@ -31,6 +34,7 @@ use ff_core::ir::{Program, Symmetry};
 
 pub use builtins::{BuiltinType, BUILTIN_TYPES};
 pub use interp::{Interpreter, PixelInput, PixelOutcome, Walk};
+pub use lexer::function_names;
 
 /// A position in a file: 1-based line and column (columns count characters).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

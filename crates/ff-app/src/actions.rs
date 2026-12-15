@@ -105,6 +105,10 @@ pub enum Action {
     RecordDemo,
     /// While recording a demo: a step boundary here.
     MarkStep,
+    /// A new formula in the formula editor.
+    NewFormula,
+    /// Show or hide the formula editor.
+    FormulaEditor,
 }
 
 /// Where a command lives in the menu bar.
@@ -209,6 +213,7 @@ macro_rules! action {
 /// Every command, in menu order.
 pub const ACTIONS: &[ActionInfo] = &[
     action!(Open, "Open…", "Open a .par, .frm, .map, .l or .ifs file, or a saved PNG", File, true, key(CMD, Key::O), key(NONE, Key::R)),
+    action!(NewFormula, "New formula", "Write a fractal formula of your own, starting from a template, with a live preview", File, false, key(CMD, Key::N), None),
     action!(SavePar, "Save parameters…", "Save this image as a .par entry", File, true, key(CMD, Key::S), key(NONE, Key::B)),
     action!(SaveImage, "Save image…", "Save the canvas as a PNG with its parameters inside", File, true, key(CMD_SHIFT, Key::S), key(NONE, Key::S)),
     action!(Export, "Export…", "Render a large image (up to 16K) to a PNG file", File, true, key(CMD_SHIFT, Key::E), None),
@@ -233,6 +238,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action!(Orbits, "Orbits", "Trace the orbit of the point under the cursor", View, true, None, key(NONE, Key::O)),
     action!(Crosshair, "Crosshair", "Lines through the centre of the canvas", View, false, None, key(NONE, Key::K)),
     action!(Explain, "Explain panel", "What am I looking at? A panel that explains the view in words, and follows you as you explore", View, true, key(CMD_SHIFT, Key::I), None),
+    action!(FormulaEditor, "Formula editor", "Write and edit .frm formulas with a live preview, error underlines, autocomplete and help on every word", View, false, key(CMD_SHIFT, Key::U), None),
     action!(PartLabels, "Label the set's parts", "Outline the Mandelbrot set's main cardioid and label its bulbs with the length of their cycles", View, false, key(CMD_SHIFT, Key::L), None),
     action!(ProbeBack, "Probe: step back", "The probe's orbit, one step back", View, false, key(NONE, Key::Comma), None),
     action!(ProbeForward, "Probe: step forward", "The probe's orbit, one step forward", View, false, key(NONE, Key::Period), None),

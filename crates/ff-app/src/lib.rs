@@ -15,6 +15,7 @@ pub mod demo;
 pub mod document;
 pub mod evolve;
 pub mod export;
+pub mod formula;
 pub mod history;
 pub mod icon;
 pub mod learn;

@@ -28,6 +28,7 @@ use crate::demo::{self, anchors, Command, Exit, Player, Stage, Then};
 use crate::document::Document;
 use crate::evolve::Evolver;
 use crate::export::ExportDialog;
+use crate::formula::{self, Confirmed, EditorEnv, EditorOut, FormulaEditor};
 use crate::history::{History, THUMB_SIZE};
 use crate::learn::{self, probe_view, Learn, Panel, PanelOut};
 use crate::library::{Library, LibraryAction, Message};
@@ -69,6 +70,8 @@ pub enum Tab {
     Inspector,
     /// What am I looking at? The view explained in words.
     Explain,
+    /// The formula editor.
+    Formula,
 }
 
 impl Tab {
@@ -78,6 +81,7 @@ impl Tab {
             Self::Library => "Library",
             Self::Inspector => "Inspector",
             Self::Explain => "Explain",
+            Self::Formula => "Formula",
         }
     }
 }
@@ -150,6 +154,26 @@ fn add_explain(dock: &mut DockState<Tab>) {
         None => {
             dock.main_surface_mut()
                 .split_right(NodeIndex::root(), 0.75, vec![Tab::Explain]);
+        }
+    }
+}
+
+/// Share of the canvas's column the canvas keeps above the formula editor.
+const FORMULA_SPLIT: f32 = 0.58;
+
+/// Puts the formula editor below the canvas, where the preview stays in
+/// full view.
+fn add_formula(dock: &mut DockState<Tab>) {
+    match dock.find_tab(&Tab::Canvas) {
+        Some(path) => {
+            dock[path.surface].split_below(path.node, FORMULA_SPLIT, vec![Tab::Formula]);
+        }
+        None => {
+            dock.main_surface_mut().split_below(
+                NodeIndex::root(),
+                FORMULA_SPLIT,
+                vec![Tab::Formula],
+            );
         }
     }
 }
@@ -229,6 +253,8 @@ pub struct ForgeApp {
     focus_search: bool,
     /// The Explain panel, the glossary and their pictures.
     learn: Learn,
+    /// The formula editor's file and state (kept while its tab is hidden).
+    formula: FormulaEditor,
     stats: FrameStats,
     /// The demo playing, if any, and where it came from.
     player: Option<Player>,
@@ -266,6 +292,9 @@ pub struct ForgeApp {
     #[cfg(test)]
     test_on_battery: Option<Option<bool>>,
 }
+
+/// The Blank template: Cmd+N with a formula already open starts one.
+const TEMPLATE_BLANK: usize = 3;
 
 /// The bundled Tour's id.
 const TOUR: &str = "tour";
@@ -363,7 +392,11 @@ impl ForgeApp {
         if settings.light_theme {
             cc.egui_ctx.set_theme(Theme::Light);
         }
-        let mut library = Library::default();
+        let mut library = Library {
+            mine_dir: formula::mine::dir(),
+            ..Library::default()
+        };
+        library.reload_mine();
         for folder in &settings.library_folders {
             library.add_folder(folder.clone());
         }
@@ -437,6 +470,7 @@ impl ForgeApp {
             inspector_tab: InspectorTab::default(),
             focus_search: false,
             learn: Learn::default(),
+            formula: FormulaEditor::default(),
             stats: FrameStats::default(),
             player: None,
             player_source: None,
@@ -859,6 +893,116 @@ impl ForgeApp {
                 self.library.open_image_entry(&path, &mut self.doc);
             }
             LibraryAction::Guide(page) => self.learn.guide.show(Some(page)),
+            LibraryAction::NewFormula(k) => {
+                let dir = self.library.mine_dir.clone();
+                self.formula.new_from_template(k, dir.as_deref());
+                self.show_formula_editor();
+            }
+            LibraryAction::EditFormula(path, entry) => {
+                match formula::mine::open(&path, Some(&entry)) {
+                    Ok(b) => {
+                        self.formula.open(b);
+                        self.show_formula_editor();
+                    }
+                    Err(e) => self.library.message = Some(Message::Error(e)),
+                }
+            }
+            LibraryAction::CopyBuiltin(name) => {
+                if let Some(t) = ff_formula::builtins::find(name) {
+                    // A copy of what is on the canvas keeps its view and
+                    // parameters; another type opens first, then is copied.
+                    if self.doc.builtin().map(|b| b.name) != Some(t.name) {
+                        self.doc.set_builtin(t);
+                    }
+                    let dir = self.library.mine_dir.clone();
+                    self.formula
+                        .copy_builtin(t, &self.doc.params, dir.as_deref());
+                    self.show_formula_editor();
+                }
+            }
+            LibraryAction::CopyFormula { name, definition } => {
+                let dir = self.library.mine_dir.clone();
+                self.formula
+                    .copy_formula(&name, &definition, false, dir.as_deref());
+                self.show_formula_editor();
+            }
+            LibraryAction::CopyIndexed(path, name) => {
+                let copied = ff_formats::disk::read_text(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+                    .and_then(|text| {
+                        let f = ff_formula::FrmFile::parse(None, &text);
+                        f.find(&name)
+                            .map(|e| f.definition(e).to_string())
+                            .ok_or_else(|| format!("no formula `{name}` in {}", path.display()))
+                    });
+                match copied {
+                    Ok(definition) => {
+                        let dir = self.library.mine_dir.clone();
+                        self.formula
+                            .copy_formula(&name, &definition, false, dir.as_deref());
+                        self.show_formula_editor();
+                    }
+                    Err(e) => self.library.message = Some(Message::Error(e)),
+                }
+            }
+        }
+    }
+
+    /// Opens the formula editor's tab, if it is not open.
+    fn show_formula_editor(&mut self) {
+        if self.dock.find_tab(&Tab::Formula).is_none() {
+            add_formula(&mut self.dock);
+        } else if let Some(path) = self.dock.find_tab(&Tab::Formula) {
+            let _ = self.dock.set_active_tab(path);
+        }
+    }
+
+    /// Opens or closes the formula editor's tab. Its file stays open.
+    fn toggle_formula_editor(&mut self) {
+        match self.dock.find_tab(&Tab::Formula) {
+            Some(path) => {
+                self.dock.remove_tab(path);
+                self.formula.focused = false;
+            }
+            None => add_formula(&mut self.dock),
+        }
+    }
+
+    /// Asks about unsaved formula changes before a switch or quitting.
+    fn formula_confirm(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.formula.dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.formula.quitting = true;
+            self.show_formula_editor();
+        }
+        let quitting = self.formula.quitting;
+        let dir = self.library.mine_dir.clone();
+        let (answer, saved) = self.formula.confirm_ui(ctx, dir.as_deref());
+        if saved {
+            self.library.reload_mine();
+        }
+        if quitting && answer == Confirmed::Proceed {
+            self.formula.quitting = false;
+            // Don't ask again on the way out.
+            if let Some(b) = self.formula.buffer.as_mut() {
+                b.saved = b.text.clone();
+                if b.path.is_none() {
+                    self.formula.buffer = None;
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Shows what the formula editor asks for.
+    fn formula_out(&mut self, out: EditorOut) {
+        if let Some(p) = out.preview {
+            self.doc
+                .preview_formula(p.program, p.file, &p.definition, p.keep_view);
+            self.library.message = None;
+        }
+        if out.saved {
+            self.library.reload_mine();
         }
     }
 
@@ -1034,6 +1178,15 @@ impl ForgeApp {
                 self.save_settings();
             }
             Action::Explain => self.toggle_explain(),
+            Action::FormulaEditor => self.toggle_formula_editor(),
+            Action::NewFormula => {
+                if self.formula.buffer.is_some() {
+                    let dir = self.library.mine_dir.clone();
+                    self.formula
+                        .new_from_template(TEMPLATE_BLANK, dir.as_deref());
+                }
+                self.show_formula_editor();
+            }
             Action::PartLabels => {
                 self.view.part_labels = !self.view.part_labels;
                 self.settings.part_labels = self.view.part_labels;
@@ -1268,6 +1421,7 @@ impl ForgeApp {
             Action::Orbits => self.view.orbits,
             Action::Crosshair => self.view.crosshair,
             Action::Explain => self.explain_open(),
+            Action::FormulaEditor => self.dock.find_tab(&Tab::Formula).is_some(),
             Action::PartLabels => self.view.part_labels,
             Action::ToolProbe => self.view.tool == Tool::Probe,
             Action::ProbePlay => self.view.probe.stepper.playing,
@@ -2165,6 +2319,11 @@ impl ForgeApp {
             } else if self.view.zoom_box.is_some() {
                 skip.extend([Action::ProbePlay, Action::ProbeClear]);
             }
+            // The formula editor's text field keeps its own Undo, Redo and
+            // Save keys while it has the keyboard.
+            if self.formula.focused {
+                skip.extend([Action::Undo, Action::Redo, Action::SavePar]);
+            }
             for action in actions::pressed(&ctx, &skip) {
                 if self.enabled(action) {
                     self.run(action);
@@ -2291,6 +2450,7 @@ impl ForgeApp {
         let mut bookmark_action = BookmarkAction::None;
         let mut history_pick = None;
         let mut learn_out = PanelOut::default();
+        let mut formula_out = EditorOut::default();
         if stage {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let live = match (self.live.as_mut(), &self.renderer, self.player.as_mut()) {
@@ -2321,6 +2481,7 @@ impl ForgeApp {
             self.follow_view(&ctx, now);
             let values = self.live_values();
             let calm = self.settings.calmer(self.reduce_motion);
+            let mine_dir = self.library.mine_dir.clone();
             let mut viewer = Viewer {
                 doc: &mut self.doc,
                 library: &mut self.library,
@@ -2343,6 +2504,9 @@ impl ForgeApp {
                 learn_out: &mut learn_out,
                 now,
                 calm,
+                formula: &mut self.formula,
+                formula_out: &mut formula_out,
+                mine_dir: mine_dir.as_deref(),
             };
             let style = DockStyle::from_egui(ui.style().as_ref());
             egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -2360,6 +2524,8 @@ impl ForgeApp {
                 self.view.probe.pin(at, self.view.calm, now);
             }
             self.learn_action(learn_out);
+            self.formula_out(formula_out);
+            self.formula_confirm(&ctx);
             if let Some(pick) = self.canvas.dropped.take() {
                 self.library.apply(pick, &mut self.doc);
             }
@@ -2555,6 +2721,9 @@ struct Viewer<'a> {
     learn_out: &'a mut PanelOut,
     now: Instant,
     calm: bool,
+    formula: &'a mut FormulaEditor,
+    formula_out: &'a mut EditorOut,
+    mine_dir: Option<&'a std::path::Path>,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -2565,7 +2734,10 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
-        tab.title().into()
+        match tab {
+            Tab::Formula => self.formula.title().into(),
+            _ => tab.title().into(),
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
@@ -2664,6 +2836,18 @@ impl TabViewer for Viewer<'_> {
                     InspectorTab::Palette => self.colors.palette_ui(ui, self.doc),
                 }
             }
+            Tab::Formula => {
+                let env = EditorEnv {
+                    gpu: self.renderer.is_some(),
+                    dir: self.mine_dir,
+                    now: self.now,
+                };
+                let out = self.formula.ui(ui, env);
+                self.formula_out.saved |= out.saved;
+                if out.preview.is_some() {
+                    self.formula_out.preview = out.preview;
+                }
+            }
             Tab::Explain => {
                 let about = self.learn_out.guide;
                 *self.learn_out = learn::panel_ui(
@@ -2696,7 +2880,7 @@ impl TabViewer for Viewer<'_> {
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
             // The Library and the Explain panel scroll their own panes.
-            Tab::Canvas | Tab::Library | Tab::Explain => [false, false],
+            Tab::Canvas | Tab::Library | Tab::Explain | Tab::Formula => [false, false],
             Tab::Inspector => [false, true],
         }
     }
