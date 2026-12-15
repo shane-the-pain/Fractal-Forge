@@ -27,6 +27,7 @@ Each milestone is one squash commit on `main`, so any of them can be checked out
 | M9c Learn: the Field guide | `1e3841b` | [#22](https://github.com/shane-the-pain/Fractal-Forge/pull/22) |
 | M10a The formula editor | `64126b0` | [#26](https://github.com/shane-the-pain/Fractal-Forge/pull/26) |
 | M11a Step mode: the Step bar, L-systems and formulas | `d340fe3` | [#28](https://github.com/shane-the-pain/Fractal-Forge/pull/28) |
+| M11b Step mode: IFS copies and points | `5ee2b4e` | [#29](https://github.com/shane-the-pain/Fractal-Forge/pull/29) |
 
 To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`, then `m7a` and so on) can be added by the owner; this repository's automation cannot push tags.
 
@@ -513,6 +514,36 @@ Scope (`docs/specs/step.md`, Option B, chosen by the owner): see what a simple r
 - [x] Formula editor: the tab's × and the Close button close it like Cmd+Shift+U
   - Evidence: `ff-app` `app::step_tests::the_formula_editor_closes_from_its_toolbar_and_keys`.
 - [x] Privacy pass: the diff was read for secrets, personal data and private paths; `gitleaks` passes.
+
+## M11c Step mode: the Rules panel
+
+Scope (`docs/specs/step.md`): change an L-system's rules or an IFS's maps and see every generation redraw. The Rules panel (View > Rules panel, Cmd/Ctrl+Shift+Y, and opened beside the canvas when Step mode opens on an L-system or IFS) starts from Edit a copy of the rule on the canvas, a new L-system or a new IFS, or a rule saved in My rules (`rules/` in the settings folder, listed in the Library under "My rules").
+
+| Scope item | Evidence |
+| --- | --- |
+| L-systems | The whole `.l` entry in one code editor with line numbers, keyword colors, red and yellow underlines with the problem on hover, and hover help for each turtle command (also listed under "Turtle commands"); the canvas redraws 300 ms after typing stops, keeping Step mode's generation and frame. Screenshot `docs/screenshots/m11c-sapling-rules.png` |
+| IFS | A table of maps (`a b c d`, `e f` and the weight `w`, each with its letter) with duplicate, delete, Add map, flips and a "does not shrink" warning; in Step mode's copies view the selected map's copy has handles: drag inside to move, a corner to turn and resize, a side's middle to stretch; a click on a copy selects its map. Screenshots `docs/screenshots/m11c-fern-handles.png`, `m11c-fern-points.png` |
+| My rules, Undo | Save (and Cmd/Ctrl+S in the panel) writes one plain `.l` or `.ifs` file per rule into My rules, in place when the rule came from there (other rules in the file are kept); a dot on the tab marks unsaved changes and quitting asks. The panel's ⟲ ⟳ undo each settled edit (a whole drag is one step) |
+| In the app | Linux, lavapipe, 1280×800 and 2560×1600 (2× scale): G on Sapling and on Barnsley's fern opens the panel beside Step mode; Edit a copy, typing, dragging a copy of the fern and the points view |
+
+- [x] Edit a copy of every L-system and IFS in the Field guide's Try-its; the copy renders the same as the original (golden comparison)
+  - Evidence: `ff-cli` `tests/rules.rs` `copies_of_the_field_guide_rules_render_the_same` (Snowflake, Dragon, Sapling, Fern, Triangle, Spiral: every copy renders pixel for pixel as its Try-it on lavapipe; the test asks for SSIM above 0.999); `ff-app` `rules::tests::copies_of_the_field_guide_rules_are_the_same_rules` (renamed away from My rules, the same rule, saved and read back unchanged).
+- [x] Typing an L-system error underlines the right place and keeps the last good drawing (test per error case in `lsys.rs`)
+  - Evidence: `ff-app` `rules::tests::each_lsystem_problem_is_underlined_where_it_is` (a rule for a command, an unknown word, extra text, an angle out of 3 to 50, no axiom, no angle, a bad angle, text before the entry with a non-ASCII letter), `a_broken_lsystem_keeps_the_last_good_drawing`.
+- [x] Each handle changes only the numbers it should (move: `e`, `f`; corner: the 2×2 part as a rotation and uniform scale; edge: one direction), tested on the triangle's maps
+  - Evidence: `ff-core` `ifs::tests::handles_change_only_their_numbers`; in the whole app `app::rules_tests::handles_change_the_rule_beside_step_mode` (a mouse drag inside a copy changes only that map's `e` and `f`, Step mode keeps its generation and frame, and the panel's Undo puts the map back on the canvas).
+- [x] The "does not shrink" warning appears exactly when `stretch() >= 1` (test)
+  - Evidence: `ff-app` `rules::tests::the_shrink_warning_follows_the_stretch` (5,000 random maps, a turn, and a turn scaled by 0.999).
+- [x] Saved rules in My rules reload after a restart, show in the Library, and round-trip through a saved `.par`
+  - Evidence: `ff-app` `rules::tests::saved_rules_reload_show_in_the_library_and_round_trip` (a fresh Library lists both files, picking each shows it, a `.par` saved from each carries `lsys:` or `ifs:` and loads back the same rule; edits are saved to the same file), `saving_keeps_the_other_rules_in_a_file`, `app::rules_tests::handles_change_the_rule_beside_step_mode` (saved from the app, listed under My rules).
+- [x] Files opened from outside My rules are never written (test)
+  - Evidence: `ff-app` `rules::tests::files_outside_my_rules_are_never_written`.
+- [x] The panel's editor survives 10,000 random edits (fuzzer over the `.l` and `.ifs` grammars) without a panic
+  - Evidence: `ff-app` `rules::tests::survives_random_edits` (5,000 edits of the `.l` text with turtle commands, keywords, braces, huge numbers and non-ASCII letters, every underline inside the text; 5,000 edits of the table with NaN, infinities and huge numbers, adds, deletes, duplicates, Undo and Redo).
+- [x] Screenshots at 1280×800 and 2560×1600 of Sapling stepping, fern copies with handles, and fern points
+  - Evidence: `docs/screenshots/m11c-sapling-rules.png`, `m11c-fern-handles.png`, `m11c-fern-points.png` and their `-2560x1600` versions (2× scale), from the app on Linux (Xvfb, lavapipe) with a scratch settings folder.
+- [x] Privacy pass: My rules lives in the user's settings folder and nothing from it is written into the repository or its tests
+  - Evidence: tests write only to folders of their own under the system's temporary folder; the diff was read for secrets, personal data and private paths; `gitleaks` passes.
 
 ## M11b Step mode: IFS copies and points
 

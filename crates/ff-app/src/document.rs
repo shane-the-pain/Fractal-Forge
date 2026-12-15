@@ -533,6 +533,13 @@ impl Document {
         self.source = Source::Drawn(drawn);
     }
 
+    /// Shows a changed version of the L-system or IFS on the canvas (from
+    /// the Rules panel), keeping the view, its parameters and colors.
+    pub fn edit_drawn(&mut self, drawn: Drawn) {
+        self.origin = None;
+        self.source = Source::Drawn(drawn);
+    }
+
     /// The colors a drawn fractal opens with (see [`ColorSettings::drawn`]).
     fn use_drawn_colors(&mut self, drawn: &Drawn, params: [f64; 4]) {
         let inside_color = self.colors.inside_color;

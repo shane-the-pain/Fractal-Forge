@@ -31,6 +31,9 @@ use crate::stepper::{buttons, Labels, Pressed, Stepper};
 /// Generations a second when an L-system plays.
 pub const GENERATION_SPEED: f32 = 1.0;
 
+/// Most generations of copies drawn while a handle is being dragged.
+pub const DRAG_GENERATIONS: u32 = 6;
+
 /// Chaos-game steps a second when an IFS's points play.
 pub const POINT_SPEED: f32 = 2.0;
 
@@ -194,6 +197,8 @@ pub struct StepState {
     shades: Option<(Palette, ColorSettings, Shades)>,
     /// A note about the step shown, such as why there is no further step.
     pub note: Option<String>,
+    /// While a handle is dragged: the most generations drawn.
+    cap: Option<u32>,
 }
 
 impl Default for StepState {
@@ -210,6 +215,7 @@ impl Default for StepState {
             next_id: 1,
             shades: None,
             note: None,
+            cap: None,
         }
     }
 }
@@ -389,6 +395,76 @@ pub fn step_lines(
 }
 
 impl StepState {
+    /// Takes the rule the document shows now, after the Rules panel
+    /// changed it: the same step and frame, with the new rule (an IFS
+    /// keeps its starting box). `dragging` draws at most
+    /// [`DRAG_GENERATIONS`] of an IFS's copies, until the drag ends.
+    pub fn adopt(&mut self, doc: &mut Document, dragging: bool) {
+        let fit_each = self.fit_each;
+        match (&mut self.subject, doc.drawn()) {
+            (
+                Some(Subject::LSystem {
+                    system,
+                    last,
+                    cache,
+                    framed,
+                    ..
+                }),
+                Some(Drawn::LSystem { system: s, .. }),
+            ) => {
+                *system = Arc::clone(s);
+                *last = s.last_order(MAX_SEGMENTS);
+                cache.clear();
+                if fit_each {
+                    *framed = None;
+                }
+            }
+            (
+                Some(Subject::Ifs {
+                    system,
+                    start,
+                    last_copies,
+                    from,
+                    walk,
+                    version,
+                    cache,
+                    ..
+                }),
+                Some(Drawn::Ifs { system: s, .. }),
+            ) => {
+                *system = Arc::clone(s);
+                let pixel = start.size() / std::f64::consts::SQRT_2 / PIXELS_ACROSS;
+                *last_copies = s.last_copies(start, MAX_COPIES, pixel);
+                *walk = Arc::new(s.walk(*from, MAX_POINTS, POINT_SEED));
+                *version += 1;
+                cache.clear();
+            }
+            _ => return,
+        }
+        self.cap = dragging.then_some(DRAG_GENERATIONS);
+        self.scene = None;
+        self.trace = None;
+        let last = self.last();
+        if self.stepper.step > last {
+            self.stepper.step = last;
+        }
+        self.apply(doc);
+    }
+
+    /// The IFS's starting box and system while Step mode shows its copies:
+    /// where the Rules panel's handles go.
+    pub fn copies_box(&self) -> Option<(Arc<Ifs>, Parallelogram)> {
+        match &self.subject {
+            Some(Subject::Ifs {
+                points: false,
+                system,
+                start,
+                ..
+            }) => Some((Arc::clone(system), *start)),
+            _ => None,
+        }
+    }
+
     /// Whether Step mode is open.
     pub fn is_open(&self) -> bool {
         self.subject.is_some()
@@ -646,7 +722,10 @@ impl StepState {
                 s
             }
         };
-        let g = self.stepper.step.min(self.last()) as u32;
+        let mut g = self.stepper.step.min(self.last()) as u32;
+        if let Some(cap) = self.cap {
+            g = g.min(cap);
+        }
         let (points, version) = match &self.subject {
             Some(Subject::Ifs {
                 points, version, ..
@@ -1143,6 +1222,12 @@ fn set_frame(doc: &mut Document, bounds: [f64; 4]) {
     b[2] -= (b[3] - b[2]) * BAR_ROOM;
     doc.view = location_for(b).view();
     doc.sync_precise_center();
+}
+
+/// The box an IFS's copies start from (see [`start_box`]); the Rules
+/// panel's flips turn a copy about its centre in this box.
+pub fn start_box_of(system: &Ifs) -> Parallelogram {
+    start_box(system)
 }
 
 /// The box an IFS's copies start from: its attractor's outline, padded

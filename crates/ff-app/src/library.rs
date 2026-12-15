@@ -233,6 +233,11 @@ pub struct Library {
     pub mine: Vec<LoadedFile>,
     /// Where My formulas lives; `None` lists none (tests, no settings folder).
     pub mine_dir: Option<PathBuf>,
+    /// The files of My rules (see [`crate::rules::mine`]), with their rule
+    /// names.
+    pub rules: Vec<(PathBuf, Vec<String>)>,
+    /// Where My rules lives; `None` lists none (tests, no settings folder).
+    pub rules_dir: Option<PathBuf>,
 }
 
 /// Most search results listed at once.
@@ -262,6 +267,27 @@ impl Library {
                     log::info!("My formulas: {e}");
                     None
                 }
+            })
+            .collect();
+    }
+
+    /// Reads the files of My rules again.
+    pub fn reload_rules(&mut self) {
+        self.rules = self
+            .rules_dir
+            .as_deref()
+            .map(crate::rules::mine::files)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| {
+                let text = disk::read_text(&p).ok()?;
+                let kind = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ifs")) {
+                    FileKind::Ifs
+                } else {
+                    FileKind::LSystem
+                };
+                let names = disk::entry_names(kind, &text);
+                (!names.is_empty()).then_some((p, names))
             })
             .collect();
     }
@@ -698,6 +724,7 @@ impl Library {
             Source::Formula { .. } | Source::Drawn(_) => None,
         };
         self.mine_ui(ui, &mut pick, &mut action);
+        self.rules_ui(ui, &mut pick, &mut action);
         // Opened files and library folders come first once there are any:
         // they are what the user came for.
         let files_first = !self.files.is_empty() || !self.folders.is_empty();
@@ -841,6 +868,82 @@ impl Library {
             });
         header.header_response.on_hover_text(
             self.mine_dir
+                .as_ref()
+                .map_or_else(String::new, |d| d.display().to_string()),
+        );
+    }
+
+    /// My rules: L-systems and IFS saved from the Rules panel.
+    fn rules_ui(&self, ui: &mut egui::Ui, pick: &mut Option<Pick>, action: &mut LibraryAction) {
+        let header = egui::CollapsingHeader::new("My rules")
+            .default_open(true)
+            .show(ui, |ui| {
+                if self.rules.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "L-systems and IFS you change in the Rules panel are kept here. \
+                             Right-click one and choose Edit a copy, or start a new one:",
+                        )
+                        .weak()
+                        .italics(),
+                    );
+                }
+                for (path, names) in &self.rules {
+                    let ifs = path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ifs"));
+                    let (icon, kind) = if ifs {
+                        ("🍃", FileKind::Ifs)
+                    } else {
+                        ("🌿", FileKind::LSystem)
+                    };
+                    for name in names {
+                        let entry = Pick::Indexed(path.clone(), kind, Some(name.clone()));
+                        let r = ui
+                            .selectable_label(false, format!("{icon} {name}"))
+                            .interact(egui::Sense::drag())
+                            .on_hover_text(format!(
+                                "{}\nClick to show it; double-click or right-click to edit",
+                                path.file_name()
+                                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                            ));
+                        r.dnd_set_drag_payload(entry.clone());
+                        if r.double_clicked() {
+                            *action = LibraryAction::EditRule(path.clone(), name.clone());
+                        } else if r.clicked() {
+                            *pick = Some(entry.clone());
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Edit").clicked() {
+                                *action = LibraryAction::EditRule(path.clone(), name.clone());
+                                ui.close();
+                            }
+                            if ui.button("Edit a copy").clicked() {
+                                *action = LibraryAction::CopyRule(RuleRef::File(
+                                    path.clone(),
+                                    kind,
+                                    name.clone(),
+                                ));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+                ui.menu_button("➕ New rule", |ui| {
+                    if ui.button("L-system").clicked() {
+                        *action = LibraryAction::NewRule(crate::rules::Kind::LSystem);
+                        ui.close();
+                    }
+                    if ui.button("IFS").clicked() {
+                        *action = LibraryAction::NewRule(crate::rules::Kind::Ifs);
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text("Write an L-system or IFS of your own in the Rules panel");
+            });
+        header.header_response.on_hover_text(
+            self.rules_dir
                 .as_ref()
                 .map_or_else(String::new, |d| d.display().to_string()),
         );
@@ -1152,6 +1255,7 @@ impl Library {
                                         if r.clicked() {
                                             *pick = Some(Pick::Drawn(i, j));
                                         }
+                                        rule_copy_menu(&r, RuleRef::Opened(i, j), action);
                                         if let Some(page) =
                                             about_button(ui, field_guide::page_id(kind))
                                         {
@@ -1247,6 +1351,31 @@ pub enum LibraryAction {
     },
     /// Edit a copy of formula `name` of a `.frm` file in a library folder.
     CopyIndexed(PathBuf, String),
+    /// Edit rule `name` of a file in My rules.
+    EditRule(PathBuf, String),
+    /// Show this L-system or IFS, then edit a copy of it.
+    CopyRule(RuleRef),
+    /// A new rule in the Rules panel.
+    NewRule(crate::rules::Kind),
+}
+
+/// An L-system or IFS in the Library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleRef {
+    /// Entry `j` of opened `.l` or `.ifs` file `i`.
+    Opened(usize, usize),
+    /// An entry of a `.l` or `.ifs` file on disk.
+    File(PathBuf, FileKind, String),
+}
+
+impl RuleRef {
+    /// What to pick to show it.
+    pub fn pick(&self) -> Pick {
+        match self {
+            RuleRef::Opened(i, j) => Pick::Drawn(*i, *j),
+            RuleRef::File(p, k, n) => Pick::Indexed(p.clone(), *k, Some(n.clone())),
+        }
+    }
 }
 
 /// A search result.
@@ -1330,9 +1459,30 @@ fn file_ui(
                             ui.close();
                         }
                     });
+                } else if matches!(file.kind, FileKind::LSystem | FileKind::Ifs) {
+                    rule_copy_menu(
+                        &r,
+                        RuleRef::File(file.path.clone(), file.kind, name.clone()),
+                        action,
+                    );
                 }
             }
         });
+}
+
+/// The right-click menu of an L-system or IFS: Edit a copy, in the Rules
+/// panel.
+fn rule_copy_menu(r: &egui::Response, entry: RuleRef, action: &mut LibraryAction) {
+    r.context_menu(|ui| {
+        if ui
+            .button("Edit a copy")
+            .on_hover_text("Copy this rule into My rules and change it in the Rules panel")
+            .clicked()
+        {
+            *action = LibraryAction::CopyRule(entry.clone());
+            ui.close();
+        }
+    });
 }
 
 /// The right-click menu of a formula in a file that is not in My

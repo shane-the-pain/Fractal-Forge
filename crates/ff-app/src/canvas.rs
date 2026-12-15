@@ -1888,6 +1888,33 @@ pub struct CanvasState {
     /// The part of a pixel panned but not applied yet: pans move the view by
     /// whole pixels, so the image on screen can be moved instead of redone.
     pan_carry: [f64; 2],
+    /// The Rules panel edits the IFS on the canvas: the map whose copy has
+    /// handles (in Step mode's copies view).
+    pub rule_handles: Option<usize>,
+    /// A handle being dragged.
+    handle_drag: Option<HandleDrag>,
+}
+
+/// What a handle on an IFS map's copy does when dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Grip {
+    /// Inside the copy: move it.
+    Move,
+    /// A corner (its position at the start): turn and resize the copy.
+    Corner([f64; 2]),
+    /// A side's middle: stretch the copy across it.
+    Side(ff_core::ifs::Side),
+}
+
+/// A handle drag under way.
+#[derive(Clone, Copy, Debug)]
+struct HandleDrag {
+    map: usize,
+    grip: Grip,
+    /// The map as it was when the drag started.
+    start: ff_core::ifs::IfsMap,
+    /// Where the drag started, in the plane.
+    from: [f64; 2],
 }
 
 impl CanvasState {
@@ -1940,6 +1967,11 @@ pub struct CanvasInfo {
     pub box_applied: bool,
     /// The Probe tool clicked here.
     pub probe_at: Option<BigComplex>,
+    /// A handle changed an IFS map: which, its new numbers, and whether
+    /// the drag ended.
+    pub handle_edit: Option<(usize, ff_core::ifs::IfsMap, bool)>,
+    /// A click picked this IFS map for the handles.
+    pub select_map: Option<usize>,
 }
 
 /// Most orbit points traced.
@@ -1988,10 +2020,18 @@ pub fn canvas_ui(
     let mut probe_click = None;
     let mut step_click = None;
 
+    let input = !state.locked;
+    // The Rules panel's handles on an IFS's copies come before the tool.
+    let (handle_edit, select_map) = if input {
+        rule_handles(ui, &response, doc, &frame, state, &to_px, &from_px)
+    } else {
+        (None, None)
+    };
+    let handling = state.handle_drag.is_some() || handle_edit.is_some();
+
     // Right and middle drags always pan; a left drag does what the tool says
     // (the Probe tool's clicks pin the probe, and its drags pan).
-    let input = !state.locked;
-    let left_pans = matches!(state.tool, Tool::Pan | Tool::Probe);
+    let left_pans = matches!(state.tool, Tool::Pan | Tool::Probe) && !handling;
     let pan_drag = input
         && (response.dragged_by(PointerButton::Secondary)
             || response.dragged_by(PointerButton::Middle)
@@ -2006,7 +2046,7 @@ pub fn canvas_ui(
         );
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
-    if input && state.tool == Tool::Box {
+    if input && state.tool == Tool::Box && !handling {
         if response.drag_started_by(PointerButton::Primary) {
             state.drag_start = ui.input(|i| i.pointer.press_origin());
         }
@@ -2064,14 +2104,16 @@ pub fn canvas_ui(
         if pinch != 1.0 {
             frame.zoom_at(px, py, f64::from(pinch));
         }
-        if state.step.takes_clicks() && response.clicked_by(PointerButton::Primary) {
+        if select_map.is_some() {
+            // The click picked a map for the handles.
+        } else if state.step.takes_clicks() && response.clicked_by(PointerButton::Primary) {
             // Step mode's points view: a new start point for the chaos game.
             step_click = Some((px, py));
         } else if state.tool == Tool::Probe && response.clicked_by(PointerButton::Primary) {
             probe_click = Some((px, py));
         }
         // Step mode's clicks are its own: no zoom on a click or double click.
-        let own = state.step.takes_clicks();
+        let own = state.step.takes_clicks() || select_map.is_some();
         if state.tool == Tool::Click && !own && response.clicked_by(PointerButton::Primary) {
             let out = modifiers.alt || modifiers.ctrl;
             frame.zoom_at(px, py, if out { 1.0 / STEP_ZOOM } else { STEP_ZOOM });
@@ -2223,6 +2265,7 @@ pub fn canvas_ui(
     }
     let probe_at = probe_ui(ui, doc, &frame, rect, state, probe_click, from_px);
     step_points(&painter, doc, &frame, state, step_click, &from_px);
+    paint_rule_handles(&painter, doc, &frame, state, &from_px);
     step_bar(ui, doc, rect, state);
 
     // A Library entry dragged onto the canvas.
@@ -2246,6 +2289,176 @@ pub fn canvas_ui(
         rect: Some(rect),
         box_applied,
         probe_at,
+        handle_edit,
+        select_map,
+    }
+}
+
+/// Grabbing distance of a handle, in points.
+const HANDLE_REACH: f32 = 9.0;
+
+/// The Rules panel's handles on the copies of an IFS's maps, in Step
+/// mode's copies view: the selected map's copy gets a handle at each
+/// corner (turn and resize) and each side's middle (stretch), and can be
+/// dragged from inside (move); a click inside another copy selects it.
+/// Returns an edit to a map, and a map picked by a click.
+fn rule_handles(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    doc: &Document,
+    frame: &LocalFrame,
+    state: &mut CanvasState,
+    to_px: &impl Fn(Pos2) -> (f64, f64),
+    from_px: &impl Fn(f64, f64) -> Pos2,
+) -> (Option<(usize, ff_core::ifs::IfsMap, bool)>, Option<usize>) {
+    use ff_core::ifs::Side;
+    let (Some(selected), Some((system, start))) = (state.rule_handles, state.step.copies_box())
+    else {
+        state.handle_drag = None;
+        return (None, None);
+    };
+    let map = frame.map();
+    let world = |p: Pos2| {
+        let (x, y) = to_px(p);
+        let z = doc.view.center + frame.point(x, y);
+        [z.re, z.im]
+    };
+    let screen = |p: [f64; 2]| {
+        crate::navigate::to_pixel(&map, Complex::new(p[0], p[1]) - doc.view.center)
+            .map(|(x, y)| from_px(x, y))
+    };
+    let copies: Vec<_> = system.maps.iter().map(|m| m.apply_box(&start)).collect();
+    let sides = [Side::Left, Side::Right, Side::Bottom, Side::Top];
+    let mut edit = None;
+    let mut select = None;
+    // Start a drag on a handle, or inside a copy.
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+            let near = |q: Option<Pos2>| q.is_some_and(|q| q.distance(p) <= HANDLE_REACH);
+            let grip = copies.get(selected).and_then(|c| {
+                c.corners()
+                    .into_iter()
+                    .find(|k| near(screen(*k)))
+                    .map(Grip::Corner)
+                    .or_else(|| {
+                        sides
+                            .into_iter()
+                            .find(|s| near(screen(c.side_middle(*s))))
+                            .map(Grip::Side)
+                    })
+            });
+            let at = world(p);
+            let target = match grip {
+                Some(g) => Some((selected, g)),
+                None => {
+                    // Inside: the selected copy first, then the last drawn.
+                    let inside = |i: usize| copies[i].contains(at, 0.0);
+                    (selected < copies.len() && inside(selected))
+                        .then_some(selected)
+                        .or_else(|| (0..copies.len()).rev().find(|&i| inside(i)))
+                        .map(|i| (i, Grip::Move))
+                }
+            };
+            if let Some((i, grip)) = target {
+                state.handle_drag = Some(HandleDrag {
+                    map: i,
+                    grip,
+                    start: system.maps[i],
+                    from: at,
+                });
+                if i != selected {
+                    select = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(d) = state.handle_drag {
+        let done = !response.dragged_by(egui::PointerButton::Primary);
+        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let to = world(p);
+            let new = match d.grip {
+                Grip::Move => d.start.moved([to[0] - d.from[0], to[1] - d.from[1]]),
+                Grip::Corner(corner) => d.start.turned(&start, corner, to),
+                Grip::Side(side) => d.start.stretched(&start, side, to),
+            };
+            edit = Some((d.map, new, done));
+        }
+        if done {
+            state.handle_drag = None;
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(p) = response.interact_pointer_pos() {
+            let at = world(p);
+            select = (0..copies.len())
+                .rev()
+                .find(|&i| copies[i].contains(at, 0.0));
+        }
+    }
+    // The cursor over the selected copy's handles (drawn after the picture,
+    // by `paint_rule_handles`).
+    if let Some(c) = copies.get(selected) {
+        if let Some(h) = response.hover_pos() {
+            let near = |q: Option<Pos2>| q.is_some_and(|q| q.distance(h) <= HANDLE_REACH);
+            let at = world(h);
+            if c.corners().into_iter().any(|k| near(screen(k))) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Alias);
+            } else if sides.into_iter().any(|s| near(screen(c.side_middle(s)))) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            } else if c.contains(at, 0.0) && state.handle_drag.is_none() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            }
+        }
+    }
+    (edit, select)
+}
+
+/// The selected copy's outline and handles, over the picture.
+fn paint_rule_handles(
+    painter: &egui::Painter,
+    doc: &Document,
+    frame: &LocalFrame,
+    state: &CanvasState,
+    from_px: &impl Fn(f64, f64) -> Pos2,
+) {
+    use ff_core::ifs::Side;
+    let (Some(selected), Some((system, start))) = (state.rule_handles, state.step.copies_box())
+    else {
+        return;
+    };
+    let Some(c) = system.maps.get(selected).map(|m| m.apply_box(&start)) else {
+        return;
+    };
+    let map = frame.map();
+    let screen = |p: [f64; 2]| {
+        crate::navigate::to_pixel(&map, Complex::new(p[0], p[1]) - doc.view.center)
+            .map(|(x, y)| from_px(x, y))
+    };
+    // White on a dark edge stands out on any palette's colors.
+    let accent = Color32::WHITE;
+    let pts: Vec<Pos2> = c.corners().iter().filter_map(|k| screen(*k)).collect();
+    if pts.len() != 4 {
+        return;
+    }
+    let shadow = Color32::from_black_alpha(160);
+    painter.add(egui::Shape::closed_line(
+        pts.clone(),
+        Stroke::new(4.0, shadow),
+    ));
+    painter.add(egui::Shape::closed_line(
+        pts.clone(),
+        Stroke::new(2.0, accent),
+    ));
+    for q in &pts {
+        let r = Rect::from_center_size(*q, egui::vec2(9.0, 9.0));
+        painter.rect_filled(r.expand(1.0), 2.0, shadow);
+        painter.rect_filled(r, 1.0, accent);
+    }
+    for side in [Side::Left, Side::Right, Side::Bottom, Side::Top] {
+        if let Some(q) = screen(c.side_middle(side)) {
+            painter.circle_filled(q, 6.0, shadow);
+            painter.circle_filled(q, 4.5, accent);
+        }
     }
 }
 

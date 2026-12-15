@@ -325,7 +325,7 @@ flowchart LR
 
 **M9 Learn (v1.4, proposed 2026-12-14).** An Explain panel that describes the current view from computed facts, a point probe with an orbit stepper, a Field guide page for every fractal type, and hands-on lessons run by the demo player. Full spec and acceptance criteria: [`docs/specs/learn.md`](docs/specs/learn.md). Built as four pull requests: M9a Explain panel and facts engine, M9b probe, M9c Field guide, M9d lessons.
 
-**M11 Step mode and the rule playground (v1.6, proposed 2026-12-15).** A Step bar that shows any rule one iteration at a time (L-system generations growing in place with the newest lines lit, IFS as copies of a starting box or as single chaos-game points, escape-time formulas by iteration count), and a Rules panel to edit L-systems and IFS maps, with handles on the canvas, while every generation redraws live. Full spec and acceptance criteria: [`docs/specs/step.md`](docs/specs/step.md). Built as three pull requests: M11a Step bar, L-systems and formulas; M11b IFS steps; M11c Rules panel.
+**M11 Step mode and the rule playground (v1.6, built 2026-12-15).** A Step bar that shows any rule one iteration at a time (L-system generations growing in place with the newest lines lit, IFS as copies of a starting box or as single chaos-game points, escape-time formulas by iteration count), and a Rules panel to edit L-systems and IFS maps, with handles on the canvas, while every generation redraws live. Full spec and acceptance criteria: [`docs/specs/step.md`](docs/specs/step.md). Built as three pull requests: M11a Step bar, L-systems and formulas; M11b IFS steps; M11c Rules panel.
 
 ## Testing
 

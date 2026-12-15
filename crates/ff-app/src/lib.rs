@@ -23,6 +23,7 @@ pub mod library;
 pub mod movie;
 pub mod navigate;
 pub mod preview;
+pub mod rules;
 pub mod saving;
 pub mod scrub;
 pub mod settings;
