@@ -34,6 +34,8 @@ ff-app = { path = "crates/ff-app" }
 wgpu = "30"
 eframe = "0.38"
 egui_dock = "0.23"
+# The formula editor's text widget: line numbers, coloring, autocomplete (MIT).
+egui_code_editor = "0.5.1"
 
 # Everything else
 anyhow = "1"

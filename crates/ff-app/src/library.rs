@@ -154,6 +154,8 @@ pub enum Pick {
     Drawn(usize, usize),
     /// An attractor.
     Attractor(&'static AttractorType),
+    /// Formula `j` of file `i` of My formulas.
+    Mine(usize, usize),
 }
 
 /// A folder the Library indexes, with what was found in it.
@@ -227,6 +229,10 @@ pub struct Library {
     pub message: Option<Message>,
     /// The highlighted search result (Up/Down move it, Enter opens it).
     pub selected: usize,
+    /// The files of My formulas (see [`crate::formula::mine`]).
+    pub mine: Vec<LoadedFile>,
+    /// Where My formulas lives; `None` lists none (tests, no settings folder).
+    pub mine_dir: Option<PathBuf>,
 }
 
 /// Most search results listed at once.
@@ -238,6 +244,26 @@ impl Library {
         if !self.folders.iter().any(|f| f.root == root) {
             self.folders.push(Folder::index(root));
         }
+    }
+
+    /// Reads the files of My formulas again.
+    pub fn reload_mine(&mut self) {
+        self.mine = self
+            .mine_dir
+            .as_deref()
+            .map(crate::formula::mine::files)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| match load(p) {
+                Ok(f) => Some(f),
+                // An empty file (being written, or a formula deleted from
+                // it) is not an error worth a message.
+                Err(e) => {
+                    log::info!("My formulas: {e}");
+                    None
+                }
+            })
+            .collect();
     }
 
     /// Picks up finished indexing; returns true while any is still running.
@@ -472,14 +498,21 @@ impl Library {
                     self.open_and_apply(&path, entry.as_deref(), doc);
                 }
             },
-            Pick::Formula(i, j) | Pick::Embedded(i, j) => {
-                let file = &self.files[i];
+            Pick::Formula(i, j) | Pick::Embedded(i, j) | Pick::Mine(i, j) => {
+                let files = if matches!(pick, Pick::Mine(..)) {
+                    &self.mine
+                } else {
+                    &self.files
+                };
+                let Some(file) = files.get(i) else { return };
                 let (frm, text) = match &file.content {
                     FileContent::Frm(f) => (f, f.text.as_str()),
                     FileContent::Par(p) => (&p.formulas, p.formulas.text.as_str()),
                     FileContent::Drawn(_) => return,
                 };
-                let entry = &frm.entries[j];
+                let Some(entry) = frm.entries.get(j) else {
+                    return;
+                };
                 match frm.compile(entry) {
                     Ok(program) => {
                         doc.set_formula(Arc::new(program), file.name.clone(), frm.definition(entry))
@@ -664,6 +697,7 @@ impl Library {
             Source::Drawn(ff_core::drawn::Drawn::Attractor(t)) => Some(t.name),
             Source::Formula { .. } | Source::Drawn(_) => None,
         };
+        self.mine_ui(ui, &mut pick, &mut action);
         // Opened files and library folders come first once there are any:
         // they are what the user came for.
         let files_first = !self.files.is_empty() || !self.folders.is_empty();
@@ -683,13 +717,22 @@ impl Library {
                 .show(ui, |ui| {
                     for t in BUILTIN_TYPES.iter().filter(|t| t.group == group) {
                         ui.horizontal(|ui| {
-                            if ui
+                            let r = ui
                                 .selectable_label(current == Some(t.name), t.name)
-                                .on_hover_text(type_hover(t.title, t.name))
-                                .clicked()
-                            {
+                                .on_hover_text(type_hover(t.title, t.name));
+                            if r.clicked() {
                                 pick = Some(Pick::Builtin(t));
                             }
+                            r.context_menu(|ui| {
+                                if ui
+                                    .button("Edit a copy")
+                                    .on_hover_text("Open this type as a formula of your own in the formula editor")
+                                    .clicked()
+                                {
+                                    action = LibraryAction::CopyBuiltin(t.name);
+                                    ui.close();
+                                }
+                            });
                             if let Some(page) = about_button(ui, field_guide::page_id(t.name)) {
                                 action = LibraryAction::Guide(page);
                             }
@@ -735,6 +778,74 @@ impl Library {
         action
     }
 
+    /// My formulas: the user's own, saved from the formula editor.
+    fn mine_ui(&self, ui: &mut egui::Ui, pick: &mut Option<Pick>, action: &mut LibraryAction) {
+        let header = egui::CollapsingHeader::new("My formulas")
+            .default_open(true)
+            .show(ui, |ui| {
+                if self.mine.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Formulas you write in the formula editor are kept here. \
+                             Right-click any type or formula and choose Edit a copy, \
+                             or start a new one:",
+                        )
+                        .weak()
+                        .italics(),
+                    );
+                }
+                for (i, file) in self.mine.iter().enumerate() {
+                    let FileContent::Frm(f) = &file.content else {
+                        continue;
+                    };
+                    for (j, e) in f.entries.iter().enumerate() {
+                        let r = ui
+                            .selectable_label(false, format!("ƒ {}", e.name))
+                            .interact(egui::Sense::drag())
+                            .on_hover_text(format!(
+                                "{}\nClick to show it; double-click or right-click to edit",
+                                file.name
+                            ));
+                        r.dnd_set_drag_payload(Pick::Mine(i, j));
+                        if r.double_clicked() {
+                            *action = LibraryAction::EditFormula(file.path.clone(), e.name.clone());
+                        } else if r.clicked() {
+                            *pick = Some(Pick::Mine(i, j));
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Edit").clicked() {
+                                *action =
+                                    LibraryAction::EditFormula(file.path.clone(), e.name.clone());
+                                ui.close();
+                            }
+                            if ui.button("Edit a copy").clicked() {
+                                *action = LibraryAction::CopyFormula {
+                                    name: e.name.clone(),
+                                    definition: f.definition(e).to_string(),
+                                };
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+                ui.menu_button("➕ New formula", |ui| {
+                    for (k, t) in ff_formula::templates::TEMPLATES.iter().enumerate() {
+                        if ui.button(t.title).on_hover_text(t.about).clicked() {
+                            *action = LibraryAction::NewFormula(k);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Write a formula of your own, from a template");
+            });
+        header.header_response.on_hover_text(
+            self.mine_dir
+                .as_ref()
+                .map_or_else(String::new, |d| d.display().to_string()),
+        );
+    }
+
     /// Indexed folders, their files and entries.
     fn folders_ui(
         &mut self,
@@ -763,7 +874,7 @@ impl Library {
                         .default_open(self.folders.len() == 1)
                         .show(ui, |ui| {
                             for (j, file) in folder.files.iter().enumerate() {
-                                file_ui(ui, file, (i, j), pick);
+                                file_ui(ui, file, (i, j), pick, action);
                             }
                         });
                     header.header_response.context_menu(|ui| {
@@ -825,6 +936,18 @@ impl Library {
                 format!("🧭 {}  ·  Field guide", page.title),
                 Hit::Guide(Shown::Page(page.id.clone())),
             ));
+        }
+        for (i, file) in self.mine.iter().enumerate() {
+            if let FileContent::Frm(f) = &file.content {
+                for (j, e) in f.entries.iter().enumerate() {
+                    if hit(&e.name) {
+                        hits.push((
+                            format!("{}  ·  My formulas", e.name),
+                            Hit::Pick(Pick::Mine(i, j)),
+                        ));
+                    }
+                }
+            }
         }
         for (i, file) in self.files.iter().enumerate() {
             let names: Vec<(String, Pick)> = match &file.content {
@@ -955,6 +1078,7 @@ impl Library {
                                         if r.clicked() {
                                             *pick = Some(Pick::Formula(i, j));
                                         }
+                                        copy_menu(&r, f, e, action);
                                         // Its own page needs it on screen; until
                                         // then, how formulas work.
                                         if let Some(page) =
@@ -992,12 +1116,11 @@ impl Library {
                                     });
                                 }
                                 for (j, e) in p.formulas.entries.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(false, format!("frm:{}", e.name))
-                                        .clicked()
-                                    {
+                                    let r = ui.selectable_label(false, format!("frm:{}", e.name));
+                                    if r.clicked() {
                                         *pick = Some(Pick::Embedded(i, j));
                                     }
+                                    copy_menu(&r, &p.formulas, e, action);
                                 }
                                 for e in p
                                     .embedded
@@ -1109,6 +1232,21 @@ pub enum LibraryAction {
     /// Open the Field guide at a page ("About this type", or a search
     /// result).
     Guide(Shown),
+    /// A new formula from template `n` in the formula editor.
+    NewFormula(usize),
+    /// Edit formula `name` of a file in My formulas.
+    EditFormula(PathBuf, String),
+    /// Edit a copy of the built-in type with this name.
+    CopyBuiltin(&'static str),
+    /// Edit a copy of a formula from an opened file.
+    CopyFormula {
+        /// Its name.
+        name: String,
+        /// Its text.
+        definition: String,
+    },
+    /// Edit a copy of formula `name` of a `.frm` file in a library folder.
+    CopyIndexed(PathBuf, String),
 }
 
 /// A search result.
@@ -1148,7 +1286,13 @@ fn type_hover(title: &str, name: &str) -> String {
 }
 
 /// One indexed file: a header with its entries, or a palette.
-fn file_ui(ui: &mut egui::Ui, file: &IndexedFile, id: (usize, usize), pick: &mut Option<Pick>) {
+fn file_ui(
+    ui: &mut egui::Ui,
+    file: &IndexedFile,
+    id: (usize, usize),
+    pick: &mut Option<Pick>,
+    action: &mut LibraryAction,
+) {
     let icon = match file.kind {
         FileKind::Par => "🖼",
         FileKind::Frm => "ƒ",
@@ -1179,8 +1323,39 @@ fn file_ui(ui: &mut egui::Ui, file: &IndexedFile, id: (usize, usize), pick: &mut
                 if r.clicked() {
                     *pick = Some(entry);
                 }
+                if file.kind == FileKind::Frm {
+                    r.context_menu(|ui| {
+                        if ui.button("Edit a copy").clicked() {
+                            *action = LibraryAction::CopyIndexed(file.path.clone(), name.clone());
+                            ui.close();
+                        }
+                    });
+                }
             }
         });
+}
+
+/// The right-click menu of a formula in a file that is not in My
+/// formulas: Edit a copy.
+fn copy_menu(
+    r: &egui::Response,
+    file: &FrmFile,
+    entry: &ff_formula::FormulaEntry,
+    action: &mut LibraryAction,
+) {
+    r.context_menu(|ui| {
+        if ui
+            .button("Edit a copy")
+            .on_hover_text("Copy this formula into My formulas and open it in the formula editor")
+            .clicked()
+        {
+            *action = LibraryAction::CopyFormula {
+                name: entry.name.clone(),
+                definition: file.definition(entry).to_string(),
+            };
+            ui.close();
+        }
+    });
 }
 
 #[cfg(test)]

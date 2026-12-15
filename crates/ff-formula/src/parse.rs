@@ -574,9 +574,7 @@ impl Lowerer<'_> {
                         }
                         other => match Func::callable(other, self.builtin) {
                             Some(f) => Op::Call(f, a),
-                            None => {
-                                return Err(err(pos, format!("`{other}` is not a known function")))
-                            }
+                            None => return Err(err(pos, crate::lexer::unknown_function(other))),
                         },
                     }
                 }
