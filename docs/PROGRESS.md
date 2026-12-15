@@ -27,6 +27,7 @@ Each milestone is one squash commit on `main`, so any of them can be checked out
 | M9c Learn: the Field guide | `1e3841b` | [#22](https://github.com/shane-the-pain/Fractal-Forge/pull/22) |
 | M10a The formula editor | `64126b0` | [#26](https://github.com/shane-the-pain/Fractal-Forge/pull/26) |
 | M11a Step mode: the Step bar, L-systems and formulas | `d340fe3` | [#28](https://github.com/shane-the-pain/Fractal-Forge/pull/28) |
+| M11b Step mode: IFS copies and points | `5ee2b4e` | [#29](https://github.com/shane-the-pain/Fractal-Forge/pull/29) |
 
 To go back to one: `git checkout <commit>` to look, or `git revert` the later milestones' commits on `main`. Tags (`m0` to `m6`, then `m7a` and so on) can be added by the owner; this repository's automation cannot push tags.
 
